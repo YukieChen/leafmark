@@ -1,3 +1,4 @@
+pub use crate::core::model::{read_disk_fingerprint, DiskFingerprint};
 use crate::core::model::{normalize_path, LineEnding, WorkspaceState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -303,7 +304,7 @@ pub fn save_tab_as(
 pub fn save_all_tabs(ws: &mut WorkspaceState) -> SaveAllSummary {
     let mut summary = SaveAllSummary::default();
 
-    let candidates: Vec<(u64, String, Option<PathBuf>, String, LineEnding)> = ws
+    let candidates: Vec<(u64, String, Option<PathBuf>, String, LineEnding, bool)> = ws
         .tabs
         .iter()
         .filter(|tab| tab.is_dirty())
@@ -314,16 +315,25 @@ pub fn save_all_tabs(ws: &mut WorkspaceState) -> SaveAllSummary {
                 tab.path.clone(),
                 tab.content.clone(),
                 tab.line_ending,
+                tab.has_external_conflict(),
             )
         })
         .collect();
 
-    for (tab_id, title, path_opt, content, line_ending) in candidates {
+    for (tab_id, title, path_opt, content, line_ending, has_conflict) in candidates {
         match path_opt {
             None => {
                 summary
                     .needs_save_as
                     .push(UntitledTabEntry { tab_id, title });
+            }
+            Some(path) if has_conflict => {
+                summary.failed.push(FailedSaveEntry {
+                    tab_id,
+                    title,
+                    path: path.to_string_lossy().into_owned(),
+                    error: "EXTERNAL_CONFLICT: 檔案已在外部被修改".to_string(),
+                });
             }
             Some(path) => match atomic_write_utf8(&path, &content, line_ending) {
                 Ok(()) => {
@@ -505,5 +515,50 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].tab_id, fail_id);
         assert!(ws.tab(fail_id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn save_all_refuses_external_conflict_and_saves_other_tabs() {
+        let dir = TestDir::new("save-all-conflict");
+        let ok_file = dir.path.join("ok.md");
+        let mod_file = dir.path.join("conflict.md");
+        let recreated_file = dir.path.join("recreated.md");
+
+        fs::write(&ok_file, "ok v1").unwrap();
+        fs::write(&mod_file, "mod v1").unwrap();
+        fs::write(&recreated_file, "rec v1").unwrap();
+
+        let mut ws = WorkspaceState::empty();
+        let ok_id = open_file_into_workspace(&mut ws, &ok_file).unwrap();
+        let mod_id = open_file_into_workspace(&mut ws, &mod_file).unwrap();
+        let rec_id = open_file_into_workspace(&mut ws, &recreated_file).unwrap();
+
+        ws.update_tab_content(ok_id, "ok local".to_string()).unwrap();
+        ws.update_tab_content(mod_id, "mod local".to_string()).unwrap();
+        ws.update_tab_content(rec_id, "rec local".to_string()).unwrap();
+
+        // Externally modify `mod_file` and delete+dismiss+recreate `recreated_file`.
+        fs::write(&mod_file, "mod external longer").unwrap();
+        fs::remove_file(&recreated_file).unwrap();
+        ws.dismiss_external_change(rec_id, None);
+        fs::write(&recreated_file, "rec external").unwrap();
+
+        let report = save_all_tabs(&mut ws);
+
+        assert_eq!(report.saved.len(), 1);
+        assert_eq!(report.saved[0].tab_id, ok_id);
+        assert_eq!(fs::read_to_string(&ok_file).unwrap(), "ok local");
+        assert!(!ws.tab(ok_id).unwrap().is_dirty());
+
+        assert_eq!(report.failed.len(), 2);
+        let mod_fail = report.failed.iter().find(|f| f.tab_id == mod_id).unwrap();
+        assert!(mod_fail.error.starts_with("EXTERNAL_CONFLICT:"));
+        assert_eq!(fs::read_to_string(&mod_file).unwrap(), "mod external longer");
+        assert!(ws.tab(mod_id).unwrap().is_dirty());
+
+        let rec_fail = report.failed.iter().find(|f| f.tab_id == rec_id).unwrap();
+        assert!(rec_fail.error.starts_with("EXTERNAL_CONFLICT:"));
+        assert_eq!(fs::read_to_string(&recreated_file).unwrap(), "rec external");
+        assert!(ws.tab(rec_id).unwrap().is_dirty());
     }
 }

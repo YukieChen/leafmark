@@ -17,6 +17,12 @@
         <button id="btn-open" class="tb-btn" type="button" title="開啟檔案 (Ctrl+O)">
           <span class="tb-icon">📂</span><span>開啟</span>
         </button>
+        <div class="recent-dropdown-wrap">
+          <button id="btn-recent-files" class="tb-btn" type="button" title="近期開啟的檔案" aria-haspopup="menu" aria-expanded="false">
+            <span>近期 ▾</span>
+          </button>
+          <div id="recent-files-menu" class="recent-files-menu hidden" role="menu" aria-label="近期開啟的檔案"></div>
+        </div>
         <button id="btn-save" class="tb-btn" type="button" title="存檔 (Ctrl+S)">
           <span class="tb-icon">💾</span><span>存檔</span>
         </button>
@@ -117,6 +123,10 @@
       <div id="editor-split-wrap" class="editor-split-wrap">
         <!-- Editor Pane -->
         <section id="editor-pane" class="pane editor-pane" aria-label="Markdown 編輯器">
+          <div id="external-change-banner" class="external-change-banner hidden" role="alert">
+            <span id="external-change-text" class="external-change-text"></span>
+            <div id="external-change-actions" class="external-change-actions"></div>
+          </div>
           <div id="editor-host" class="editor-host"></div>
         </section>
 
@@ -422,6 +432,10 @@
         <label class="export-check-row">
           <input id="ds-scroll-sync" type="checkbox" />
           <span>編輯區與預覽區同步捲動</span>
+        </label>
+        <label class="export-check-row">
+          <input id="ds-restore-session" type="checkbox" checked />
+          <span>啟動時還原上次開啟的頁籤</span>
         </label>
       </div>
 

@@ -130,6 +130,41 @@ pub fn extract_title(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskFingerprint {
+    pub modified_ms: Option<u128>,
+    pub len: u64,
+}
+
+/// Read the disk fingerprint (modification timestamp in ms and byte length) for a regular file.
+/// Returns `None` if the path does not exist, is not a file, or cannot be read.
+pub fn read_disk_fingerprint(path: &Path) -> Option<DiskFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis());
+    Some(DiskFingerprint {
+        modified_ms,
+        len: meta.len(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalChange {
+    pub tab_id: u64,
+    pub title: String,
+    pub path: String,
+    pub status: String, // "modified" | "deleted"
+    pub is_dirty: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentTab {
     pub id: u64,
@@ -139,6 +174,8 @@ pub struct DocumentTab {
     pub saved_content_hash: u64,
     pub line_ending: LineEnding,
     pub saved_line_ending: LineEnding,
+    pub disk_fingerprint: Option<DiskFingerprint>,
+    pub disk_deleted_dismissed: bool,
     pub revision: u64,
     undo_stack: VecDeque<String>,
     redo_stack: VecDeque<String>,
@@ -156,6 +193,8 @@ impl DocumentTab {
             saved_content_hash,
             line_ending: LineEnding::Lf,
             saved_line_ending: LineEnding::Lf,
+            disk_fingerprint: None,
+            disk_deleted_dismissed: false,
             revision: 0,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
@@ -172,6 +211,7 @@ impl DocumentTab {
         let normalized_content = content.replace("\r\n", "\n").replace('\r', "\n");
         let saved_content_hash = hash_content(&normalized_content);
         let title = extract_title(&clean_path);
+        let disk_fingerprint = read_disk_fingerprint(&clean_path);
         Self {
             id,
             path: Some(clean_path),
@@ -180,6 +220,8 @@ impl DocumentTab {
             saved_content_hash,
             line_ending,
             saved_line_ending: line_ending,
+            disk_fingerprint,
+            disk_deleted_dismissed: false,
             revision: 0,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
@@ -269,6 +311,24 @@ impl DocumentTab {
         }
         self.saved_content_hash = hash_content(&self.content);
         self.saved_line_ending = self.line_ending;
+        self.disk_fingerprint = self.path.as_deref().and_then(read_disk_fingerprint);
+        self.disk_deleted_dismissed = false;
+    }
+
+    /// Returns true if the file on disk diverged from the recorded fingerprint,
+    /// or reappeared after the user dismissed a deletion warning.
+    pub fn has_external_conflict(&self) -> bool {
+        let Some(ref path) = self.path else {
+            return false;
+        };
+        let current_fp = read_disk_fingerprint(path);
+        if self.disk_deleted_dismissed {
+            return current_fp.is_some();
+        }
+        match (self.disk_fingerprint, current_fp) {
+            (Some(recorded_fp), Some(current)) => current != recorded_fp,
+            _ => false,
+        }
     }
 
     pub fn to_summary(&self) -> TabSummary {
@@ -548,6 +608,77 @@ impl WorkspaceState {
             .filter(|t| t.is_dirty())
             .map(|t| t.title.clone())
             .collect()
+    }
+
+    pub fn check_external_changes(&self) -> Vec<ExternalChange> {
+        let mut changes = Vec::new();
+        for tab in &self.tabs {
+            let Some(ref path) = tab.path else {
+                continue;
+            };
+            let status = if tab.disk_deleted_dismissed {
+                if read_disk_fingerprint(path).is_some() {
+                    "modified"
+                } else {
+                    continue;
+                }
+            } else {
+                let Some(recorded_fp) = tab.disk_fingerprint else {
+                    continue;
+                };
+                match read_disk_fingerprint(path) {
+                    None => "deleted",
+                    Some(current_fp) if current_fp != recorded_fp => "modified",
+                    Some(_) => continue,
+                }
+            };
+            changes.push(ExternalChange {
+                tab_id: tab.id,
+                title: tab.title.clone(),
+                path: path.to_string_lossy().into_owned(),
+                status: status.to_string(),
+                is_dirty: tab.is_dirty(),
+            });
+        }
+        changes
+    }
+
+    pub fn reload_tab_from_disk(
+        &mut self,
+        tab_id: u64,
+        content: String,
+        line_ending: LineEnding,
+        fp: Option<DiskFingerprint>,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let tab = self
+            .tab_mut(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        let changed = normalized != tab.content || line_ending != tab.line_ending;
+        if normalized != tab.content {
+            let prev = std::mem::replace(&mut tab.content, normalized);
+            tab.push_undo_snapshot(prev);
+        }
+        tab.saved_content_hash = hash_content(&tab.content);
+        tab.line_ending = line_ending;
+        tab.saved_line_ending = line_ending;
+        tab.disk_fingerprint = fp;
+        tab.disk_deleted_dismissed = false;
+        if changed {
+            tab.revision += 1;
+        }
+        Ok(self.snapshot())
+    }
+
+    pub fn dismiss_external_change(&mut self, tab_id: u64, fp: Option<DiskFingerprint>) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            if fp.is_some() {
+                tab.disk_fingerprint = fp;
+                tab.disk_deleted_dismissed = false;
+            } else {
+                tab.disk_deleted_dismissed = true;
+            }
+        }
     }
 
     pub fn snapshot(&self) -> WorkspaceSnapshot {
@@ -868,5 +999,78 @@ mod tests {
 
         // Missing tab returns Err.
         assert!(ws.set_tab_line_ending(999, LineEnding::Lf).is_err());
+    }
+
+    #[test]
+    fn external_changes_detect_modified_deleted_reload_and_dismiss() {
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "leafmark-ext-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mod_path = dir.join("mod.md");
+        let del_path = dir.join("del.md");
+        std::fs::write(&mod_path, "v1").unwrap();
+        std::fs::write(&del_path, "keep").unwrap();
+
+        let mut ws = WorkspaceState::empty();
+        let mod_id = ws.open_loaded_document(mod_path.clone(), "v1".to_string(), LineEnding::Lf);
+        let del_id = ws.open_loaded_document(del_path.clone(), "keep".to_string(), LineEnding::Lf);
+        assert!(ws.check_external_changes().is_empty());
+
+        // Modify one file (different length guarantees fingerprint change) and delete the other.
+        std::fs::write(&mod_path, "v2 external longer").unwrap();
+        std::fs::remove_file(&del_path).unwrap();
+
+        let changes = ws.check_external_changes();
+        assert_eq!(changes.len(), 2);
+        let mod_change = changes.iter().find(|c| c.tab_id == mod_id).unwrap();
+        assert_eq!(mod_change.status, "modified");
+        assert!(!mod_change.is_dirty);
+
+        let del_change = changes.iter().find(|c| c.tab_id == del_id).unwrap();
+        assert_eq!(del_change.status, "deleted");
+        assert!(!del_change.is_dirty);
+
+        // Local edit marks dirty; reload clears dirty AND preserves undo snapshot.
+        ws.update_tab_content(mod_id, "local draft".to_string()).unwrap();
+        assert!(ws.tab(mod_id).unwrap().is_dirty());
+        let new_fp = read_disk_fingerprint(&mod_path);
+        let snap = ws
+            .reload_tab_from_disk(mod_id, "v2 external longer".to_string(), LineEnding::Crlf, new_fp)
+            .unwrap();
+        let reloaded = snap.tabs.iter().find(|t| t.id == mod_id).unwrap();
+        assert!(!reloaded.dirty);
+        assert_eq!(reloaded.line_ending, LineEnding::Crlf);
+        assert!(reloaded.can_undo);
+        assert_eq!(ws.tab(mod_id).unwrap().content, "v2 external longer");
+
+        // Undo restores the pre-reload local draft!
+        assert!(ws.undo_tab(mod_id).unwrap());
+        assert_eq!(ws.tab(mod_id).unwrap().content, "local draft");
+        assert!(ws.tab(mod_id).unwrap().is_dirty());
+
+        // Dismiss clears external change until modified again.
+        ws.dismiss_external_change(del_id, None);
+        assert!(ws.tab(del_id).unwrap().disk_deleted_dismissed);
+        assert!(ws.tab(del_id).unwrap().disk_fingerprint.is_some());
+        let remaining = ws.check_external_changes();
+        assert!(remaining.is_empty());
+        assert!(!ws.tab(del_id).unwrap().has_external_conflict());
+
+        // Recreating the dismissed deleted file must report `modified` and trigger conflict protection.
+        std::fs::write(&del_path, "recreated externally").unwrap();
+        let recreated_changes = ws.check_external_changes();
+        assert_eq!(recreated_changes.len(), 1);
+        assert_eq!(recreated_changes[0].tab_id, del_id);
+        assert_eq!(recreated_changes[0].status, "modified");
+        assert!(ws.tab(del_id).unwrap().has_external_conflict());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

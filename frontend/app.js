@@ -41,6 +41,7 @@ const DEFAULT_DISPLAY_PREFS = {
   wordWrap: true,
   scrollSync: false,
   outlineOpen: false,
+  restoreSession: true,
   zoomPercent: 100,
   editorFontFamily: '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace',
   editorFontSizePx: 14,
@@ -97,6 +98,9 @@ const state = {
   searchDebounceTimer: null,
   statusClearTimer: null,
   renderSeq: 0,
+  externalChanges: new Map(),
+  lastExternalCheckAt: 0,
+  recentMenuOpen: false,
 };
 
 let editorView = null;
@@ -108,6 +112,8 @@ const dom = {
   toolbar: document.getElementById("toolbar"),
   btnNew: document.getElementById("btn-new"),
   btnOpen: document.getElementById("btn-open"),
+  btnRecentFiles: document.getElementById("btn-recent-files"),
+  recentFilesMenu: document.getElementById("recent-files-menu"),
   btnSave: document.getElementById("btn-save"),
   btnSaveAs: document.getElementById("btn-save-as"),
   btnSaveAll: document.getElementById("btn-save-all"),
@@ -161,6 +167,9 @@ const dom = {
   btnEmptyOpen: document.getElementById("btn-empty-open"),
   editorSplitWrap: document.getElementById("editor-split-wrap"),
   editorPane: document.getElementById("editor-pane"),
+  externalChangeBanner: document.getElementById("external-change-banner"),
+  externalChangeText: document.getElementById("external-change-text"),
+  externalChangeActions: document.getElementById("external-change-actions"),
   editorHost: document.getElementById("editor-host"),
   splitter: document.getElementById("splitter"),
   previewPane: document.getElementById("preview-pane"),
@@ -256,6 +265,7 @@ const dom = {
   dsZoomPercent: document.getElementById("ds-zoom-percent"),
   dsWordWrap: document.getElementById("ds-word-wrap"),
   dsScrollSync: document.getElementById("ds-scroll-sync"),
+  dsRestoreSession: document.getElementById("ds-restore-session"),
   displayStatus: document.getElementById("display-status"),
 
   modalBackdrop: document.getElementById("modal-backdrop"),
@@ -1187,6 +1197,7 @@ function loadDisplayPrefs() {
       wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
       scrollSync: typeof parsed.scrollSync === "boolean" ? parsed.scrollSync : DEFAULT_DISPLAY_PREFS.scrollSync,
       outlineOpen: typeof parsed.outlineOpen === "boolean" ? parsed.outlineOpen : DEFAULT_DISPLAY_PREFS.outlineOpen,
+      restoreSession: typeof parsed.restoreSession === "boolean" ? parsed.restoreSession : DEFAULT_DISPLAY_PREFS.restoreSession,
       zoomPercent: Math.round(clampNumber(parsed.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent) / 10) * 10,
       editorFontFamily: safeCssFontFamily(parsed.editorFontFamily) || DEFAULT_DISPLAY_PREFS.editorFontFamily,
       editorFontSizePx: Math.round(clampNumber(parsed.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
@@ -1219,6 +1230,7 @@ function toBackendDisplayPrefs(prefs) {
     wordWrap: Boolean(prefs.wordWrap),
     scrollSync: Boolean(prefs.scrollSync),
     outlineOpen: Boolean(prefs.outlineOpen),
+    restoreSession: typeof prefs.restoreSession === "boolean" ? prefs.restoreSession : DEFAULT_DISPLAY_PREFS.restoreSession,
     zoom: Math.round(clampNumber(prefs.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent)),
     editorFont: toBackendFontValue(prefs.editorFontFamily, DEFAULT_DISPLAY_PREFS.editorFontFamily),
     editorFontSizePx: Math.round(clampNumber(prefs.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
@@ -1232,6 +1244,7 @@ function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
     scrollSync: typeof backendPrefs.scrollSync === "boolean" ? backendPrefs.scrollSync : basePrefs.scrollSync,
     outlineOpen: typeof backendPrefs.outlineOpen === "boolean" ? backendPrefs.outlineOpen : basePrefs.outlineOpen,
+    restoreSession: typeof backendPrefs.restoreSession === "boolean" ? backendPrefs.restoreSession : basePrefs.restoreSession,
     zoomPercent: Math.round(clampNumber(backendPrefs.zoom, 70, 220, basePrefs.zoomPercent) / 10) * 10,
     editorFontFamily: fromBackendFontValue(backendPrefs.editorFont, DEFAULT_DISPLAY_PREFS.editorFontFamily),
     editorFontSizePx: Math.round(clampNumber(backendPrefs.editorFontSizePx, 11, 28, basePrefs.editorFontSizePx)),
@@ -1405,6 +1418,7 @@ function fillDisplaySettingsForm() {
   dom.dsZoomPercent.value = String(p.zoomPercent);
   dom.dsWordWrap.checked = p.wordWrap;
   if (dom.dsScrollSync) dom.dsScrollSync.checked = p.scrollSync;
+  if (dom.dsRestoreSession) dom.dsRestoreSession.checked = Boolean(p.restoreSession);
 }
 
 function openDisplayModal() {
@@ -1698,6 +1712,8 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
     dom.statusEol.textContent = "-";
     updateCursorAndCounts();
     renderOutline("");
+    state.externalChanges.clear();
+    renderExternalChangeBanner();
     return;
   }
 
@@ -1726,6 +1742,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
   updateCursorAndCounts();
   renderOutline(active.content);
   refreshPreview(active.content);
+  renderExternalChangeBanner();
 
   if (preserveEditorFocus) {
     focusEditor();
@@ -1757,6 +1774,7 @@ function syncLocalTabMeta(tabId, dirty, revision, canUndo, canRedo, content) {
   if (dirtyChanged) {
     renderTabs();
     updateWindowTitle();
+    renderExternalChangeBanner();
   }
   updateUndoRedoButtons();
 }
@@ -1903,14 +1921,15 @@ async function handleSelectTab(tabId) {
   }
 }
 
-async function saveTabById(tabId, forceSaveAs = false) {
+async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
   await flushPendingEdit();
   const tabSummary = state.workspace.tabs.find((t) => t.id === tabId);
   if (!tabSummary) return false;
 
   try {
     if (!forceSaveAs && tabSummary.path) {
-      const res = await invoke("save_tab", { tabId });
+      const res = await invoke("save_tab", { tabId, forceOverwrite });
+      state.externalChanges.delete(tabId);
       applyWorkspace(res.workspace);
       setStatusMessage(`已儲存：${res.path}`);
       return true;
@@ -1926,12 +1945,272 @@ async function saveTabById(tabId, forceSaveAs = false) {
     }
 
     const res = await invoke("save_tab_as", { tabId, path: chosenPath });
+    state.externalChanges.delete(tabId);
     applyWorkspace(res.workspace);
     setStatusMessage(`已另存：${res.path}`);
     return true;
   } catch (err) {
-    setStatusMessage(`存檔失敗：${err}`, true, 7000);
+    const msg = String(err);
+    if (!forceSaveAs && !forceOverwrite && msg.includes("EXTERNAL_CONFLICT")) {
+      checkExternalChanges({ force: true });
+      const choice = await showModal({
+        title: "檔案外部修改衝突",
+        body: `「${tabSummary.title}」已在外部被其他程式修改。直接存檔將覆蓋外部變更，請問要如何處理？`,
+        buttons: [
+          { label: "取消", value: "cancel" },
+          { label: "另存新檔", value: "save_as" },
+          { label: "重新載入（放棄本地）", value: "reload" },
+          { label: "覆蓋寫入", value: "overwrite", variant: "danger" },
+        ],
+      });
+      if (choice === "overwrite") {
+        return saveTabById(tabId, false, true);
+      }
+      if (choice === "save_as") {
+        return saveTabById(tabId, true);
+      }
+      if (choice === "reload") {
+        await handleReloadTabFromDisk(tabId);
+        return false;
+      }
+      setStatusMessage("已取消覆蓋寫入");
+      return false;
+    }
+    setStatusMessage(`存檔失敗：${msg}`, true, 7000);
     return false;
+  }
+}
+
+// ---------- External File Change Detection (Issue #18) ----------
+
+async function handleReloadTabFromDisk(tabId) {
+  await flushPendingEdit();
+  try {
+    const snapshot = await invoke("reload_tab_from_disk", { tabId });
+    state.externalChanges.delete(tabId);
+    applyWorkspace(snapshot, { preserveEditorFocus: true });
+    setStatusMessage("已從磁碟重新載入（可按 Ctrl+Z 復原）");
+    if (state.searchOpen) {
+      runSearch();
+    }
+  } catch (err) {
+    setStatusMessage(`重新載入失敗：${err}`, true, 7000);
+  }
+}
+
+async function handleDismissExternalChange(tabId) {
+  try {
+    await invoke("dismiss_external_change", { tabId });
+  } catch {
+    // ignore IPC errors during dismiss
+  }
+  state.externalChanges.delete(tabId);
+  renderExternalChangeBanner();
+}
+
+function renderExternalChangeBanner() {
+  if (!dom.externalChangeBanner || !dom.externalChangeText || !dom.externalChangeActions) {
+    return;
+  }
+  const active = state.workspace.activeTab;
+  const change = active ? state.externalChanges.get(active.id) : null;
+  if (!active || !change) {
+    dom.externalChangeBanner.classList.add("hidden");
+    dom.externalChangeText.textContent = "";
+    dom.externalChangeActions.textContent = "";
+    return;
+  }
+
+  const isDirty = Boolean(active.dirty);
+  dom.externalChangeActions.textContent = "";
+
+  if (change.status === "deleted") {
+    dom.externalChangeText.textContent = `「${active.title}」已在外部被刪除或移動。`;
+    const resaveBtn = document.createElement("button");
+    resaveBtn.type = "button";
+    resaveBtn.className = "action-btn primary";
+    resaveBtn.textContent = "重新存檔";
+    resaveBtn.addEventListener("click", () => saveTabById(active.id, false, true));
+
+    const ignoreBtn = document.createElement("button");
+    ignoreBtn.type = "button";
+    ignoreBtn.className = "action-btn";
+    ignoreBtn.textContent = "忽略";
+    ignoreBtn.addEventListener("click", () => handleDismissExternalChange(active.id));
+
+    dom.externalChangeActions.appendChild(resaveBtn);
+    dom.externalChangeActions.appendChild(ignoreBtn);
+  } else if (isDirty) {
+    dom.externalChangeText.textContent = `「${active.title}」已在外部被修改，且您有未儲存的本地變更。`;
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.className = "action-btn danger";
+    reloadBtn.textContent = "重新載入（放棄本地）";
+    reloadBtn.addEventListener("click", () => handleReloadTabFromDisk(active.id));
+
+    const keepBtn = document.createElement("button");
+    keepBtn.type = "button";
+    keepBtn.className = "action-btn";
+    keepBtn.textContent = "保留本地";
+    keepBtn.addEventListener("click", () => handleDismissExternalChange(active.id));
+
+    dom.externalChangeActions.appendChild(reloadBtn);
+    dom.externalChangeActions.appendChild(keepBtn);
+  } else {
+    dom.externalChangeText.textContent = `「${active.title}」已在外部被修改。`;
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.className = "action-btn primary";
+    reloadBtn.textContent = "重新載入";
+    reloadBtn.addEventListener("click", () => handleReloadTabFromDisk(active.id));
+
+    const ignoreBtn = document.createElement("button");
+    ignoreBtn.type = "button";
+    ignoreBtn.className = "action-btn";
+    ignoreBtn.textContent = "忽略";
+    ignoreBtn.addEventListener("click", () => handleDismissExternalChange(active.id));
+
+    dom.externalChangeActions.appendChild(reloadBtn);
+    dom.externalChangeActions.appendChild(ignoreBtn);
+  }
+
+  dom.externalChangeBanner.classList.remove("hidden");
+}
+
+async function checkExternalChanges({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && now - state.lastExternalCheckAt < 800) {
+    return;
+  }
+  state.lastExternalCheckAt = now;
+  try {
+    const changes = await invoke("check_external_changes");
+    const nextMap = new Map();
+    if (Array.isArray(changes)) {
+      for (const item of changes) {
+        nextMap.set(item.tabId, item);
+      }
+    }
+    state.externalChanges = nextMap;
+    renderExternalChangeBanner();
+  } catch {
+    // ignore transient background check errors
+  }
+}
+
+// ---------- Recent Files Dropdown (Issue #19) ----------
+
+function closeRecentFilesMenu() {
+  if (!state.recentMenuOpen) return;
+  state.recentMenuOpen = false;
+  if (dom.recentFilesMenu) {
+    dom.recentFilesMenu.classList.add("hidden");
+  }
+  if (dom.btnRecentFiles) {
+    dom.btnRecentFiles.setAttribute("aria-expanded", "false");
+  }
+}
+
+function splitFileDisplay(fullPath) {
+  const raw = String(fullPath || "");
+  const lastSep = Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\"));
+  if (lastSep === -1) {
+    return { name: raw, dir: "" };
+  }
+  const name = raw.slice(lastSep + 1) || raw;
+  const dir = raw.slice(0, lastSep);
+  return { name, dir };
+}
+
+function shortenPathForDisplay(dirPath, maxLen = 48) {
+  if (!dirPath || dirPath.length <= maxLen) return dirPath;
+  return "…" + dirPath.slice(-(maxLen - 1));
+}
+
+async function renderRecentFilesMenu() {
+  if (!dom.recentFilesMenu) return;
+  dom.recentFilesMenu.textContent = "";
+
+  let files = [];
+  try {
+    const res = await invoke("get_recent_files");
+    files = Array.isArray(res) ? res : [];
+  } catch {
+    files = [];
+  }
+
+  if (files.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "recent-menu-empty";
+    empty.textContent = "尚無近期檔案";
+    dom.recentFilesMenu.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const fullPath of files.slice(0, 15)) {
+    const { name, dir } = splitFileDisplay(fullPath);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "recent-file-item";
+    btn.setAttribute("role", "menuitem");
+    btn.title = fullPath;
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "recent-file-name";
+    nameEl.textContent = name;
+    btn.appendChild(nameEl);
+
+    if (dir) {
+      const pathEl = document.createElement("span");
+      pathEl.className = "recent-file-path";
+      pathEl.textContent = shortenPathForDisplay(dir);
+      btn.appendChild(pathEl);
+    }
+
+    btn.addEventListener("click", () => {
+      closeRecentFilesMenu();
+      openFilePaths([fullPath]);
+    });
+    frag.appendChild(btn);
+  }
+
+  const sep = document.createElement("div");
+  sep.className = "recent-menu-sep";
+  frag.appendChild(sep);
+
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.className = "recent-menu-clear";
+  clearBtn.setAttribute("role", "menuitem");
+  clearBtn.textContent = "清除近期紀錄";
+  clearBtn.addEventListener("click", async () => {
+    try {
+      await invoke("clear_recent_files");
+      setStatusMessage("已清除近期檔案紀錄");
+    } catch (err) {
+      setStatusMessage(`清除失敗：${err}`, true);
+    }
+    closeRecentFilesMenu();
+  });
+  frag.appendChild(clearBtn);
+
+  dom.recentFilesMenu.appendChild(frag);
+}
+
+async function toggleRecentFilesMenu() {
+  if (state.recentMenuOpen) {
+    closeRecentFilesMenu();
+    return;
+  }
+  state.recentMenuOpen = true;
+  await renderRecentFilesMenu();
+  if (!state.recentMenuOpen) return;
+  if (dom.recentFilesMenu) {
+    dom.recentFilesMenu.classList.remove("hidden");
+  }
+  if (dom.btnRecentFiles) {
+    dom.btnRecentFiles.setAttribute("aria-expanded", "true");
   }
 }
 
@@ -1949,8 +2228,15 @@ async function handleSaveAll() {
   await flushPendingEdit();
   try {
     const res = await invoke("save_all_tabs");
+    for (const entry of res.saved || []) {
+      state.externalChanges.delete(entry.tabId);
+    }
     applyWorkspace(res.workspace);
+    renderExternalChangeBanner();
 
+    const conflictEntries = (res.failed || []).filter((f) =>
+      String(f.error || "").includes("EXTERNAL_CONFLICT")
+    );
     const parts = [];
     if (res.saved.length > 0) {
       parts.push(`已儲存 ${res.saved.length} 個檔案`);
@@ -1959,14 +2245,29 @@ async function handleSaveAll() {
       const names = res.needsSaveAs.map((t) => t.title).join("、");
       parts.push(`${res.needsSaveAs.length} 個未命名頁籤需另存新檔（${names}）`);
     }
-    if (res.failed.length > 0) {
-      parts.push(`${res.failed.length} 個檔案存檔失敗`);
+    if (conflictEntries.length > 0) {
+      const names = conflictEntries.map((f) => f.title).join("、");
+      parts.push(`${conflictEntries.length} 個檔案因外部衝突未覆蓋（${names}）`);
+    }
+    const otherFailedCount = (res.failed || []).length - conflictEntries.length;
+    if (otherFailedCount > 0) {
+      parts.push(`${otherFailedCount} 個檔案存檔失敗`);
     }
 
     if (parts.length === 0) {
       setStatusMessage("所有頁籤皆已儲存，無需變更");
     } else {
       setStatusMessage(parts.join("；"), res.failed.length > 0, 7000);
+    }
+
+    if (conflictEntries.length > 0) {
+      checkExternalChanges({ force: true });
+      await showModal({
+        title: "部分檔案發生外部修改衝突",
+        body: "以下檔案已在外部被修改，為避免覆蓋外部變更，全部存檔已跳過這些檔案，請逐一處理：",
+        listItems: conflictEntries.map((f) => f.title),
+        buttons: [{ label: "知道了", value: "ok", variant: "primary" }],
+      });
     }
 
     // If there are untitled dirty tabs, switch to the first one and offer Save As
@@ -2002,7 +2303,9 @@ async function handleCloseTab(tabId) {
   try {
     const res = await invoke("close_tab", { tabId, force: false });
     if (res.closed) {
+      state.externalChanges.delete(tabId);
       applyWorkspace(res.workspace, { preserveEditorFocus: true });
+      renderExternalChangeBanner();
       if (state.searchOpen) runSearch();
       return;
     }
@@ -2020,13 +2323,17 @@ async function handleCloseTab(tabId) {
 
       if (choice === "discard") {
         const forced = await invoke("close_tab", { tabId, force: true });
+        state.externalChanges.delete(tabId);
         applyWorkspace(forced.workspace, { preserveEditorFocus: true });
+        renderExternalChangeBanner();
         if (state.searchOpen) runSearch();
       } else if (choice === "save") {
         const ok = await saveTabById(tabId, false);
         if (ok) {
           const closed = await invoke("close_tab", { tabId, force: false });
+          state.externalChanges.delete(tabId);
           applyWorkspace(closed.workspace, { preserveEditorFocus: true });
+          renderExternalChangeBanner();
           if (state.searchOpen) runSearch();
         }
       }
@@ -3199,6 +3506,9 @@ function setupShortcuts() {
       } else {
         handleUndo();
       }
+    } else if (e.key === "Escape" && state.recentMenuOpen) {
+      e.preventDefault();
+      closeRecentFilesMenu();
     } else if (e.key === "Escape" && state.gotoLineOpen && !state.modalOpen) {
       e.preventDefault();
       closeGotoLineDialog();
@@ -3232,6 +3542,28 @@ async function setupTauriEvents() {
     if (Array.isArray(paths) && paths.length > 0) {
       openFilePaths(paths);
     }
+  });
+
+  // Single-instance secondary launch updates workspace live (Issue #17)
+  await listen("leafmark://workspace-updated", async (event) => {
+    if (!event?.payload) return;
+    let snapshot = event.payload;
+    if (state.editDebounceTimer || state.editFlushPromise) {
+      await flushPendingEdit();
+      try {
+        snapshot = await invoke("get_workspace");
+      } catch {
+        // fall back to event payload if refresh fails
+      }
+    }
+    const anyModalOpen =
+      state.modalOpen ||
+      state.gotoLineOpen ||
+      state.exportModalOpen ||
+      state.themeModalOpen ||
+      state.displayModalOpen;
+    applyWorkspace(snapshot, { preserveEditorFocus: !anyModalOpen });
+    checkExternalChanges({ force: true });
   });
 
   // Window close interception when unsaved tabs exist
@@ -3291,6 +3623,20 @@ function bindUI() {
 
   dom.btnOpen.addEventListener("click", handleOpenFiles);
   dom.btnEmptyOpen.addEventListener("click", handleOpenFiles);
+  dom.btnRecentFiles?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleRecentFilesMenu();
+  });
+  document.addEventListener("click", (e) => {
+    if (
+      state.recentMenuOpen &&
+      dom.recentFilesMenu &&
+      !dom.recentFilesMenu.contains(e.target) &&
+      !dom.btnRecentFiles?.contains(e.target)
+    ) {
+      closeRecentFilesMenu();
+    }
+  });
 
   dom.btnSave.addEventListener("click", handleSaveActive);
   dom.btnSaveAs.addEventListener("click", handleSaveAsActive);
@@ -3354,6 +3700,10 @@ function bindUI() {
   });
   dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
   dom.dsScrollSync.addEventListener("change", () => setScrollSync(dom.dsScrollSync.checked));
+  dom.dsRestoreSession?.addEventListener("change", () => {
+    state.displayPrefs.restoreSession = Boolean(dom.dsRestoreSession.checked);
+    saveDisplayPrefs({ immediate: true });
+  });
   dom.statusZoom.addEventListener("click", () => setZoomPercent(100, { immediate: true }));
   dom.statusCursor?.addEventListener("click", openGotoLineDialog);
   dom.statusEol?.addEventListener("click", handleToggleLineEnding);
@@ -3373,6 +3723,7 @@ function bindUI() {
   dom.editorPane.addEventListener("wheel", onZoomWheel, { passive: false });
   dom.previewPane.addEventListener("wheel", onZoomWheel, { passive: false });
   window.addEventListener("resize", requestEditorMeasure);
+  window.addEventListener("focus", () => checkExternalChanges());
 
   dom.btnExportPdf.addEventListener("click", openExportModal);
   dom.btnPrint.addEventListener("click", () => handlePrintDocument());

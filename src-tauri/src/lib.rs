@@ -9,18 +9,22 @@ use crate::core::marketplace::{
     download_vsix, search_marketplace_themes as marketplace_search, InstallThemeResult,
     MarketplaceThemeSummary, ThemeStore,
 };
-use crate::core::model::{CloseTabOutcome, LineEnding, WorkspaceSnapshot, WorkspaceState};
-use crate::core::paths::resolve_app_data_dir;
+use crate::core::model::{
+    read_disk_fingerprint, CloseTabOutcome, ExternalChange, LineEnding, WorkspaceSnapshot,
+    WorkspaceState,
+};
+use crate::core::paths::{parse_cli_file_args, resolve_app_data_dir};
 use crate::core::prefs::{
     resolve_window_placement, DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore, MonitorRect,
-    WindowState,
+    SessionState, WindowState,
 };
 use crate::core::search::{
     replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
 };
 use crate::core::storage::{
-    open_file_into_workspace, save_all_tabs as storage_save_all_tabs, save_tab as storage_save_tab,
-    save_tab_as as storage_save_tab_as, FailedSaveEntry, SavedTabEntry, UntitledTabEntry,
+    open_file_into_workspace, read_utf8_file, save_all_tabs as storage_save_all_tabs,
+    save_tab as storage_save_tab, save_tab_as as storage_save_tab_as, FailedSaveEntry,
+    SavedTabEntry, UntitledTabEntry,
 };
 use crate::core::theme::{load_themes_from_vsix_bytes, LeafmarkTheme};
 use serde::Serialize;
@@ -117,6 +121,134 @@ fn persist_window_state(state: &AppState) {
     if let Ok(mut store) = state.display_prefs.lock() {
         if let Err(err) = store.save_window_state(ws) {
             eprintln!("[leafmark] 無法儲存視窗狀態：{err}");
+        }
+    }
+}
+
+fn persist_session_state(state: &AppState) {
+    let restore_enabled = state
+        .display_prefs
+        .lock()
+        .ok()
+        .map(|store| store.get().prefs.restore_session)
+        .unwrap_or(true);
+    if !restore_enabled {
+        if let Ok(mut store) = state.display_prefs.lock() {
+            if let Err(err) = store.save_session(SessionState::default()) {
+                eprintln!("[leafmark] 無法清空上次頁籤狀態：{err}");
+            }
+        }
+        return;
+    }
+    let session = state.workspace.lock().ok().map(|ws| {
+        let open_files = ws
+            .tabs
+            .iter()
+            .filter_map(|t| t.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            .collect();
+        let active_file = ws
+            .active_tab()
+            .and_then(|t| t.path.as_ref().map(|p| p.to_string_lossy().into_owned()));
+        SessionState {
+            open_files,
+            active_file,
+        }
+    });
+    let Some(session) = session else {
+        return;
+    };
+    if let Ok(mut store) = state.display_prefs.lock() {
+        if let Err(err) = store.save_session(session) {
+            eprintln!("[leafmark] 無法儲存上次頁籤狀態：{err}");
+        }
+    }
+}
+
+fn persist_exit_state(state: &AppState) {
+    persist_window_state(state);
+    persist_session_state(state);
+}
+
+fn record_recent_paths(state: &AppState, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Ok(mut store) = state.display_prefs.lock() {
+        for path in paths {
+            if let Err(err) = store.record_recent_file(path) {
+                eprintln!("[leafmark] 無法更新近期檔案紀錄：{err}");
+            }
+        }
+    }
+}
+
+fn open_paths_and_record_recent(state: &AppState, paths: &[PathBuf]) -> Option<WorkspaceSnapshot> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut opened_paths = Vec::new();
+    let snapshot = {
+        let Ok(mut ws) = state.workspace.lock() else {
+            return None;
+        };
+        for p in paths {
+            match open_file_into_workspace(&mut ws, p) {
+                Ok(id) => {
+                    if let Some(tab_path) = ws
+                        .tab(id)
+                        .and_then(|t| t.path.as_ref().map(|tp| tp.to_string_lossy().into_owned()))
+                    {
+                        opened_paths.push(tab_path);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[leafmark] 無法開啟檔案 '{}'：{err}", p.display());
+                }
+            }
+        }
+        if opened_paths.is_empty() {
+            return None;
+        }
+        ws.snapshot()
+    };
+    record_recent_paths(state, &opened_paths);
+    Some(snapshot)
+}
+
+fn restore_session_tabs(state: &AppState) {
+    let (enabled, session) = {
+        let Ok(store) = state.display_prefs.lock() else {
+            return;
+        };
+        (store.get().prefs.restore_session, store.get_session())
+    };
+    if !enabled {
+        return;
+    }
+    let Some(session) = session else {
+        return;
+    };
+    let existing_paths: Vec<PathBuf> = session
+        .open_files
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    if existing_paths.is_empty() {
+        return;
+    }
+    let Ok(mut ws) = state.workspace.lock() else {
+        return;
+    };
+    for p in &existing_paths {
+        if let Err(err) = open_file_into_workspace(&mut ws, p) {
+            eprintln!("[leafmark] 還原頁籤失敗 '{}'：{err}", p.display());
+        }
+    }
+    if let Some(active_raw) = session.active_file {
+        let active_path = Path::new(&active_raw);
+        if let Some(id) = ws.find_tab_by_path(active_path) {
+            let _ = ws.set_active_tab(id);
         }
     }
 }
@@ -303,27 +435,94 @@ fn new_tab(state: State<'_, AppState>) -> Result<WorkspaceSnapshot, String> {
 }
 
 #[tauri::command]
+fn get_recent_files(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let store = lock_display_prefs(&state)?;
+    Ok(store.get_recent_files())
+}
+
+#[tauri::command]
+fn clear_recent_files(state: State<'_, AppState>) -> Result<(), String> {
+    let mut store = lock_display_prefs(&state)?;
+    store.clear_recent_files()
+}
+
+#[tauri::command]
+fn check_external_changes(state: State<'_, AppState>) -> Result<Vec<ExternalChange>, String> {
+    let ws = lock_workspace(&state)?;
+    Ok(ws.check_external_changes())
+}
+
+#[tauri::command]
+fn reload_tab_from_disk(
+    tab_id: u64,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let path = {
+        let ws = lock_workspace(&state)?;
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        tab.path
+            .clone()
+            .ok_or_else(|| "未命名頁籤沒有對應的磁碟檔案".to_string())?
+    };
+    let loaded = read_utf8_file(&path)?;
+    let fp = read_disk_fingerprint(&loaded.path);
+    let mut ws = lock_workspace(&state)?;
+    ws.reload_tab_from_disk(tab_id, loaded.content, loaded.line_ending, fp)
+}
+
+#[tauri::command]
+fn dismiss_external_change(
+    tab_id: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let path = {
+        let ws = lock_workspace(&state)?;
+        ws.tab(tab_id).and_then(|t| t.path.clone())
+    };
+    let fp = path.as_deref().and_then(read_disk_fingerprint);
+    let mut ws = lock_workspace(&state)?;
+    ws.dismiss_external_change(tab_id, fp);
+    Ok(())
+}
+
+#[tauri::command]
 fn open_files(
     paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<OpenFilesResult, String> {
-    let mut ws = lock_workspace(&state)?;
     let mut opened_tab_ids = Vec::new();
+    let mut opened_paths = Vec::new();
     let mut errors = Vec::new();
 
-    for raw_path in paths {
-        let p = Path::new(&raw_path);
-        match open_file_into_workspace(&mut ws, p) {
-            Ok(id) => opened_tab_ids.push(id),
-            Err(message) => errors.push(FileError {
-                path: raw_path,
-                message,
-            }),
+    let snapshot = {
+        let mut ws = lock_workspace(&state)?;
+        for raw_path in paths {
+            let p = Path::new(&raw_path);
+            match open_file_into_workspace(&mut ws, p) {
+                Ok(id) => {
+                    opened_tab_ids.push(id);
+                    if let Some(tab_path) = ws
+                        .tab(id)
+                        .and_then(|t| t.path.as_ref().map(|tp| tp.to_string_lossy().into_owned()))
+                    {
+                        opened_paths.push(tab_path);
+                    }
+                }
+                Err(message) => errors.push(FileError {
+                    path: raw_path,
+                    message,
+                }),
+            }
         }
-    }
+        ws.snapshot()
+    };
+
+    record_recent_paths(&state, &opened_paths);
 
     Ok(OpenFilesResult {
-        workspace: ws.snapshot(),
+        workspace: snapshot,
         opened_tab_ids,
         errors,
     })
@@ -422,8 +621,19 @@ fn close_tab(
 }
 
 #[tauri::command]
-fn save_tab(tab_id: u64, state: State<'_, AppState>) -> Result<SaveTabResult, String> {
+fn save_tab(
+    tab_id: u64,
+    force_overwrite: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<SaveTabResult, String> {
     let mut ws = lock_workspace(&state)?;
+    if !force_overwrite.unwrap_or(false) {
+        if let Some(tab) = ws.tab(tab_id) {
+            if tab.has_external_conflict() {
+                return Err("EXTERNAL_CONFLICT: 檔案已在外部被修改".to_string());
+            }
+        }
+    }
     let saved_path = storage_save_tab(&mut ws, tab_id)?;
     Ok(SaveTabResult {
         tab_id,
@@ -438,12 +648,16 @@ fn save_tab_as(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<SaveTabResult, String> {
-    let mut ws = lock_workspace(&state)?;
-    let saved_path = storage_save_tab_as(&mut ws, tab_id, PathBuf::from(path))?;
+    let (saved_path_str, snapshot) = {
+        let mut ws = lock_workspace(&state)?;
+        let saved_path = storage_save_tab_as(&mut ws, tab_id, PathBuf::from(path))?;
+        (saved_path.to_string_lossy().into_owned(), ws.snapshot())
+    };
+    record_recent_paths(&state, std::slice::from_ref(&saved_path_str));
     Ok(SaveTabResult {
         tab_id,
-        path: saved_path.to_string_lossy().into_owned(),
-        workspace: ws.snapshot(),
+        path: saved_path_str,
+        workspace: snapshot,
     })
 }
 
@@ -580,7 +794,7 @@ fn confirm_close_window(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    persist_window_state(&state);
+    persist_exit_state(&state);
     state.allow_close.store(true, Ordering::SeqCst);
     window.close().map_err(|e| e.to_string())
 }
@@ -840,12 +1054,33 @@ async fn export_tab_to_pdf(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let cli_paths = parse_cli_file_args(&argv, Some(Path::new(&cwd)));
+            if !cli_paths.is_empty() {
+                let state = app.state::<AppState>();
+                if let Some(snapshot) = open_paths_and_record_recent(&state, &cli_paths) {
+                    let _ = app.emit("leafmark://workspace-updated", snapshot);
+                }
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
         .setup(|app| {
+            let state = app.state::<AppState>();
             if let Some(window) = app.get_webview_window("main") {
-                let state = app.state::<AppState>();
                 restore_window_state(&window, &state);
+            }
+            restore_session_tabs(&state);
+            let args: Vec<String> = std::env::args().collect();
+            let cwd = std::env::current_dir().ok();
+            let cli_paths = parse_cli_file_args(&args, cwd.as_deref());
+            if !cli_paths.is_empty() {
+                let _ = open_paths_and_record_recent(&state, &cli_paths);
             }
             Ok(())
         })
@@ -857,7 +1092,7 @@ pub fn run() {
             WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<AppState>();
                 if state.allow_close.load(Ordering::SeqCst) {
-                    persist_window_state(&state);
+                    persist_exit_state(&state);
                     return;
                 }
                 let dirty_titles = state
@@ -869,12 +1104,12 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.emit("leafmark://close-requested", dirty_titles);
                 } else {
-                    persist_window_state(&state);
+                    persist_exit_state(&state);
                 }
             }
             WindowEvent::Destroyed => {
                 let state = window.state::<AppState>();
-                persist_window_state(&state);
+                persist_exit_state(&state);
             }
             _ => {}
         })
@@ -891,6 +1126,11 @@ pub fn run() {
             save_tab,
             save_tab_as,
             save_all_tabs,
+            check_external_changes,
+            reload_tab_from_disk,
+            dismiss_external_change,
+            get_recent_files,
+            clear_recent_files,
             search_documents,
             replace_single,
             replace_all_documents,

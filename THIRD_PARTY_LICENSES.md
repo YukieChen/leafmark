@@ -41,6 +41,7 @@ THE SOFTWARE.
 | :--- | :--- | :--- | :--- |
 | `tauri` | 2 | MIT OR Apache-2.0 | 跨平台原生視窗與 WebView 執行階段 |
 | `tauri-plugin-dialog` | 2 | MIT OR Apache-2.0 | 原生開檔／存檔對話框 |
+| `tauri-plugin-single-instance` | 2 | MIT OR Apache-2.0 | 單實例鎖定與命令列開檔轉送 |
 | `pulldown-cmark` | 0.12 | MIT | Markdown（GFM）解析與 HTML 渲染 |
 | `ammonia` | 4 | MIT OR Apache-2.0 | HTML 淨化與 XSS 防護 |
 | `serde` | 1 | MIT OR Apache-2.0 | 序列化／反序列化框架 |

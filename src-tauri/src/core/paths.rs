@@ -1,6 +1,8 @@
 //! Unified application data directory resolution (portable-first with safe fallback)
 //! and one-way first-run migration from the legacy OS config directory.
 
+use crate::core::model::{canonical_path_key, normalize_path};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -208,6 +210,55 @@ fn migrate_legacy_config_if_needed(fallback_dir: &Path, portable_dir: &Path) {
     }
 }
 
+/// Parse file path arguments from a CLI invocation (`argv`).
+/// - Skips `args[0]` (executable path).
+/// - Respects `--` separator: every argument after `--` is treated as a file path.
+/// - Before `--`, skips option flags starting with `-`.
+/// - Resolves relative paths against `cwd`.
+/// - Keeps only existing regular files (`is_file()`).
+/// - Deduplicates by canonical path key (case-insensitive on Windows).
+pub fn parse_cli_file_args(args: &[String], cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut after_sep = false;
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+
+    for raw in args.iter().skip(1) {
+        if raw.is_empty() {
+            continue;
+        }
+        if !after_sep {
+            if raw == "--" {
+                after_sep = true;
+                continue;
+            }
+            if raw.starts_with('-') {
+                continue;
+            }
+        }
+
+        let p = Path::new(raw);
+        let candidate = if p.is_relative() {
+            match cwd {
+                Some(base) => base.join(p),
+                None => p.to_path_buf(),
+            }
+        } else {
+            p.to_path_buf()
+        };
+
+        if !candidate.is_file() {
+            continue;
+        }
+
+        let key = canonical_path_key(&candidate);
+        if seen.insert(key) {
+            result.push(normalize_path(&candidate));
+        }
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +441,43 @@ mod tests {
             fs::read_to_string(resolved.join("export-styles").join("custom.json")).unwrap(),
             r#"{"name":"Custom"}"#
         );
+    }
+
+    #[test]
+    fn parse_cli_file_args_filters_flags_dirs_missing_and_deduplicates() {
+        let root = TestDir::new("cli-args");
+        let sub = root.path.join("notes");
+        fs::create_dir_all(&sub).unwrap();
+
+        let file_a = root.path.join("a.md");
+        let file_b = sub.join("b.md");
+        let dash_file = root.path.join("-weird.md");
+        fs::write(&file_a, "# A").unwrap();
+        fs::write(&file_b, "# B").unwrap();
+        fs::write(&dash_file, "# Dash").unwrap();
+
+        let args = vec![
+            "leafmark.exe".to_string(),
+            "--some-flag".to_string(),
+            "-x".to_string(),
+            "notes".to_string(), // directory -> skip
+            "missing.md".to_string(), // nonexistent -> skip
+            "".to_string(), // empty -> skip
+            "a.md".to_string(), // relative -> keep
+            "./notes/../a.md".to_string(), // duplicate of a.md -> skip
+            file_b.to_string_lossy().into_owned(), // absolute -> keep
+            "--".to_string(),
+            "-weird.md".to_string(), // after `--` -> treated as file path, keep
+        ];
+
+        let parsed = parse_cli_file_args(&args, Some(&root.path));
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], normalize_path(&file_a));
+        assert_eq!(parsed[1], normalize_path(&file_b));
+        assert_eq!(parsed[2], normalize_path(&dash_file));
+
+        // When no args other than executable are passed, returns empty.
+        let empty = parse_cli_file_args(&["leafmark".to_string()], Some(&root.path));
+        assert!(empty.is_empty());
     }
 }

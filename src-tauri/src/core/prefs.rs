@@ -1,12 +1,14 @@
 //! Persistent display preferences stored in `<app_data_dir>/preferences.json`.
 
 use crate::core::export::validate_css_font_family;
+use crate::core::model::canonical_path_key;
 use crate::core::storage::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const PREFERENCES_FILE: &str = "preferences.json";
+pub const MAX_RECENT_FILES: usize = 15;
 pub const DEFAULT_FONT_VALUE: &str = "system";
 pub const MIN_ZOOM: u16 = 70;
 pub const MAX_ZOOM: u16 = 220;
@@ -22,6 +24,7 @@ const DISPLAY_PREF_KEYS: &[&str] = &[
     "wordWrap",
     "scrollSync",
     "outlineOpen",
+    "restoreSession",
     "zoom",
     "editorFont",
     "editorFontSizePx",
@@ -39,6 +42,10 @@ fn default_scroll_sync() -> bool {
 
 fn default_outline_open() -> bool {
     false
+}
+
+fn default_restore_session() -> bool {
+    true
 }
 
 fn default_zoom() -> u16 {
@@ -76,6 +83,8 @@ pub struct DisplayPrefs {
     pub scroll_sync: bool,
     #[serde(default = "default_outline_open")]
     pub outline_open: bool,
+    #[serde(default = "default_restore_session")]
+    pub restore_session: bool,
     pub zoom: u16,
     pub editor_font: String,
     pub editor_font_size_px: u16,
@@ -89,6 +98,7 @@ impl Default for DisplayPrefs {
             word_wrap: default_word_wrap(),
             scroll_sync: default_scroll_sync(),
             outline_open: default_outline_open(),
+            restore_session: default_restore_session(),
             zoom: default_zoom(),
             editor_font: default_font(),
             editor_font_size_px: default_editor_font_size_px(),
@@ -194,6 +204,38 @@ pub fn resolve_window_placement(saved: &WindowState, monitors: &[MonitorRect]) -
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionState {
+    #[serde(default)]
+    pub open_files: Vec<String>,
+    #[serde(default)]
+    pub active_file: Option<String>,
+}
+
+fn recent_file_key(raw: &str) -> String {
+    canonical_path_key(Path::new(raw.trim()))
+}
+
+fn sanitize_recent_files(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = recent_file_key(trimmed);
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_RECENT_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrefsFile {
@@ -201,6 +243,10 @@ struct PrefsFile {
     display: Option<DisplayPrefs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window: Option<WindowState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<SessionState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,6 +262,8 @@ pub struct DisplayPrefsStore {
     corrupt: bool,
     prefs: DisplayPrefs,
     window: Option<WindowState>,
+    recent_files: Vec<String>,
+    session: Option<SessionState>,
 }
 
 impl DisplayPrefsStore {
@@ -228,6 +276,8 @@ impl DisplayPrefsStore {
                 corrupt: false,
                 prefs: DisplayPrefs::default(),
                 window: None,
+                recent_files: Vec::new(),
+                session: None,
             };
         }
 
@@ -259,18 +309,50 @@ impl DisplayPrefsStore {
                     },
                     _ => None,
                 };
-                Ok((has_display, prefs, window))
+                let recent_files = match obj.get("recentFiles") {
+                    Some(v) if !v.is_null() => {
+                        match serde_json::from_value::<Vec<String>>(v.clone()) {
+                            Ok(items) => sanitize_recent_files(items),
+                            Err(err) => {
+                                eprintln!(
+                                    "[leafmark] 無法載入近期檔案清單 '{}'，已略過：{err}",
+                                    path.display()
+                                );
+                                Vec::new()
+                            }
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                let session = match obj.get("session") {
+                    Some(v) if !v.is_null() => {
+                        match serde_json::from_value::<SessionState>(v.clone()) {
+                            Ok(s) => Some(s),
+                            Err(err) => {
+                                eprintln!(
+                                    "[leafmark] 無法載入上次頁籤狀態 '{}'，已略過：{err}",
+                                    path.display()
+                                );
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                Ok((has_display, prefs, window, recent_files, session))
             }) {
-            Ok((has_display, prefs, window)) => Self {
+            Ok((has_display, prefs, window, recent_files, session)) => Self {
                 path,
                 exists: has_display,
                 corrupt: false,
                 prefs,
                 window,
+                recent_files,
+                session,
             },
             Err(err) => {
                 // Keep exists = true so frontend does not silently overwrite a corrupt file on boot,
-                // and corrupt = true so save_window_state() leaves the damaged file untouched.
+                // and corrupt = true so background saves leave the damaged file untouched.
                 eprintln!(
                     "[leafmark] 無法載入顯示偏好 '{}'，暫時使用預設值（保留原檔不覆蓋）：{err}",
                     path.display()
@@ -281,6 +363,8 @@ impl DisplayPrefsStore {
                     corrupt: true,
                     prefs: DisplayPrefs::default(),
                     window: None,
+                    recent_files: Vec::new(),
+                    session: None,
                 }
             }
         }
@@ -297,14 +381,26 @@ impl DisplayPrefsStore {
         self.window.clone()
     }
 
+    pub fn get_recent_files(&self) -> Vec<String> {
+        self.recent_files.clone()
+    }
+
+    pub fn get_session(&self) -> Option<SessionState> {
+        self.session.clone()
+    }
+
     fn write_file(
         &self,
         display: Option<&DisplayPrefs>,
         window: Option<&WindowState>,
+        recent_files: &[String],
+        session: Option<&SessionState>,
     ) -> Result<(), String> {
         let payload = PrefsFile {
             display: display.cloned(),
             window: window.cloned(),
+            recent_files: recent_files.to_vec(),
+            session: session.cloned(),
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| format!("Failed to serialize display preferences: {e}"))?;
@@ -313,7 +409,12 @@ impl DisplayPrefsStore {
 
     pub fn save(&mut self, incoming: DisplayPrefs) -> Result<DisplayPrefs, String> {
         let sanitized = incoming.sanitize();
-        self.write_file(Some(&sanitized), self.window.as_ref())?;
+        self.write_file(
+            Some(&sanitized),
+            self.window.as_ref(),
+            &self.recent_files,
+            self.session.as_ref(),
+        )?;
         self.prefs = sanitized.clone();
         self.exists = true;
         self.corrupt = false;
@@ -330,9 +431,74 @@ impl DisplayPrefsStore {
             return Ok(sanitized);
         }
         let display = if self.exists { Some(&self.prefs) } else { None };
-        self.write_file(display, Some(&sanitized))?;
+        self.write_file(
+            display,
+            Some(&sanitized),
+            &self.recent_files,
+            self.session.as_ref(),
+        )?;
         self.window = Some(sanitized.clone());
         Ok(sanitized)
+    }
+
+    pub fn record_recent_file(&mut self, path: &str) -> Result<Vec<String>, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Ok(self.recent_files.clone());
+        }
+        let target_key = recent_file_key(trimmed);
+        let mut next = self.recent_files.clone();
+        next.retain(|item| recent_file_key(item) != target_key);
+        next.insert(0, trimmed.to_string());
+        next.truncate(MAX_RECENT_FILES);
+
+        if self.corrupt {
+            self.recent_files = next.clone();
+            return Ok(next);
+        }
+        let display = if self.exists { Some(&self.prefs) } else { None };
+        self.write_file(display, self.window.as_ref(), &next, self.session.as_ref())?;
+        self.recent_files = next.clone();
+        Ok(next)
+    }
+
+    pub fn clear_recent_files(&mut self) -> Result<(), String> {
+        if self.corrupt {
+            self.recent_files.clear();
+            return Ok(());
+        }
+        if self.recent_files.is_empty() && self.path.exists() {
+            return Ok(());
+        }
+        let empty: Vec<String> = Vec::new();
+        let display = if self.exists { Some(&self.prefs) } else { None };
+        self.write_file(display, self.window.as_ref(), &empty, self.session.as_ref())?;
+        self.recent_files = empty;
+        Ok(())
+    }
+
+    pub fn save_session(&mut self, session: SessionState) -> Result<(), String> {
+        let next = if session.open_files.is_empty() {
+            None
+        } else {
+            Some(session)
+        };
+        if self.corrupt {
+            self.session = next;
+            return Ok(());
+        }
+        if self.session == next && self.path.exists() {
+            return Ok(());
+        }
+        let display = if self.exists { Some(&self.prefs) } else { None };
+        self.write_file(
+            display,
+            self.window.as_ref(),
+            &self.recent_files,
+            next.as_ref(),
+        )?;
+        self.session = next;
+        Ok(())
     }
 }
 
@@ -378,6 +544,7 @@ mod tests {
                 word_wrap: false,
                 scroll_sync: true,
                 outline_open: true,
+                restore_session: false,
                 zoom: 130,
                 editor_font: "Cascadia Mono, monospace".to_string(),
                 editor_font_size_px: 18,
@@ -390,6 +557,7 @@ mod tests {
         assert!(!saved.word_wrap);
         assert!(saved.scroll_sync);
         assert!(saved.outline_open);
+        assert!(!saved.restore_session);
         assert_eq!(saved.zoom, 130);
         assert_eq!(saved.editor_font_size_px, 18);
         assert_eq!(
@@ -413,6 +581,7 @@ mod tests {
                 word_wrap: true,
                 scroll_sync: false,
                 outline_open: false,
+                restore_session: true,
                 zoom: 10,
                 editor_font: "JetBrains Mono; background: red".to_string(),
                 editor_font_size_px: 4,
@@ -431,6 +600,7 @@ mod tests {
                 word_wrap: false,
                 scroll_sync: true,
                 outline_open: false,
+                restore_session: true,
                 zoom: 999,
                 editor_font: r#""Noto Sans TC", "PingFang TC", sans-serif"#.to_string(),
                 editor_font_size_px: 99,
@@ -483,6 +653,7 @@ mod tests {
         assert!(!res.prefs.word_wrap);
         assert!(!res.prefs.scroll_sync);
         assert!(!res.prefs.outline_open);
+        assert!(res.prefs.restore_session);
         assert_eq!(res.prefs.zoom, 120);
         assert_eq!(res.prefs.editor_font_size_px, 14);
         assert_eq!(res.prefs.preview_font_size_px, 15);
@@ -518,6 +689,7 @@ mod tests {
             word_wrap: false,
             scroll_sync: false,
             outline_open: false,
+            restore_session: true,
             zoom: 115,
             editor_font: "system".to_string(),
             editor_font_size_px: 15,
@@ -593,6 +765,7 @@ mod tests {
             word_wrap: false,
             scroll_sync: true,
             outline_open: true,
+            restore_session: true,
             zoom: 125,
             editor_font: "Cascadia Mono, monospace".to_string(),
             editor_font_size_px: 16,
@@ -755,5 +928,115 @@ mod tests {
                 maximized: false,
             }
         );
+    }
+
+    #[test]
+    fn recent_files_dedup_move_to_front_cap_and_clear() {
+        let dir = TestDir::new("recent-files");
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(store.get_recent_files().is_empty());
+
+        for i in 0..20 {
+            let p = dir.path.join(format!("doc-{i}.md"));
+            store.record_recent_file(&p.to_string_lossy()).unwrap();
+        }
+        let recent = store.get_recent_files();
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        assert!(recent[0].ends_with("doc-19.md"));
+        assert!(recent[14].ends_with("doc-5.md"));
+
+        // Re-recording an existing entry moves it to front without duplicating.
+        let existing = dir.path.join("doc-10.md").to_string_lossy().into_owned();
+        let after = store.record_recent_file(&existing).unwrap();
+        assert_eq!(after.len(), MAX_RECENT_FILES);
+        assert_eq!(after[0], existing);
+        assert_eq!(
+            after.iter().filter(|p| p.ends_with("doc-10.md")).count(),
+            1
+        );
+
+        let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert_eq!(reloaded.get_recent_files(), after);
+
+        let mut store = reloaded;
+        store.clear_recent_files().unwrap();
+        assert!(store.get_recent_files().is_empty());
+        let reloaded2 = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded2.get_recent_files().is_empty());
+    }
+
+    #[test]
+    fn session_and_recent_coexist_with_display_and_window_and_respect_corrupt() {
+        let dir = TestDir::new("session-coexist");
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+
+        let ws = WindowState {
+            x: 50,
+            y: 60,
+            width: 1200,
+            height: 780,
+            maximized: false,
+        };
+        store.save_window_state(ws.clone()).unwrap();
+
+        let prefs = DisplayPrefs {
+            restore_session: false,
+            zoom: 110,
+            ..DisplayPrefs::default()
+        };
+        store.save(prefs.clone()).unwrap();
+
+        let recent_path = dir.path.join("note.md").to_string_lossy().into_owned();
+        store.record_recent_file(&recent_path).unwrap();
+
+        let session = SessionState {
+            open_files: vec![recent_path.clone()],
+            active_file: Some(recent_path.clone()),
+        };
+        store.save_session(session.clone()).unwrap();
+
+        let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded.get().exists);
+        assert_eq!(reloaded.get().prefs, prefs);
+        assert_eq!(reloaded.get_window_state(), Some(ws.clone()));
+        assert_eq!(reloaded.get_recent_files(), vec![recent_path.clone()]);
+        assert_eq!(reloaded.get_session(), Some(session));
+
+        // Corrupt file must NOT be overwritten by record_recent_file, clear_recent_files, or save_session.
+        let corrupt_dir = TestDir::new("session-corrupt");
+        let prefs_path = corrupt_dir.path.join(PREFERENCES_FILE);
+        fs::write(&prefs_path, b"{{broken").unwrap();
+        let mut cstore = DisplayPrefsStore::load_in_dir(corrupt_dir.path.clone());
+        cstore.record_recent_file("/tmp/a.md").unwrap();
+        cstore.save_session(SessionState {
+            open_files: vec!["/tmp/a.md".to_string()],
+            active_file: Some("/tmp/a.md".to_string()),
+        }).unwrap();
+        cstore.clear_recent_files().unwrap();
+        assert_eq!(fs::read_to_string(&prefs_path).unwrap(), "{{broken");
+    }
+
+    #[test]
+    fn save_empty_session_removes_session_field_from_preferences_json() {
+        let dir = TestDir::new("session-clear");
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        let file_path = dir.path.join("doc.md").to_string_lossy().into_owned();
+
+        store
+            .save_session(SessionState {
+                open_files: vec![file_path.clone()],
+                active_file: Some(file_path),
+            })
+            .unwrap();
+        let prefs_path = dir.path.join(PREFERENCES_FILE);
+        assert!(fs::read_to_string(&prefs_path).unwrap().contains("\"session\""));
+
+        store.save_session(SessionState::default()).unwrap();
+        assert_eq!(store.get_session(), None);
+        let raw = fs::read_to_string(&prefs_path).unwrap();
+        assert!(!raw.contains("\"session\""), "unexpected session field: {raw}");
+
+        let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert_eq!(reloaded.get_session(), None);
     }
 }
