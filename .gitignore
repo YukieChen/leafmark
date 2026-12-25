@@ -1,0 +1,7 @@
+/target/
+/src-tauri/target/
+*.pdb
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
