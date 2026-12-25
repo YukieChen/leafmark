@@ -12,6 +12,20 @@ pub const MIN_ZOOM: u16 = 70;
 pub const MAX_ZOOM: u16 = 220;
 pub const MIN_FONT_SIZE_PX: u16 = 11;
 pub const MAX_FONT_SIZE_PX: u16 = 28;
+pub const MIN_WINDOW_WIDTH: u32 = 640;
+pub const MIN_WINDOW_HEIGHT: u32 = 420;
+pub const MAX_WINDOW_SIZE: u32 = 16384;
+const TITLEBAR_PROBE_HEIGHT: i64 = 48;
+const MIN_VISIBLE_WIDTH: i64 = 80;
+const MIN_VISIBLE_HEIGHT: i64 = 32;
+const DISPLAY_PREF_KEYS: &[&str] = &[
+    "wordWrap",
+    "zoom",
+    "editorFont",
+    "editorFontSizePx",
+    "previewFont",
+    "previewFontSizePx",
+];
 
 fn default_word_wrap() -> bool {
     true
@@ -85,6 +99,96 @@ impl DisplayPrefs {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowState {
+    pub fn sanitize(mut self) -> Self {
+        self.width = self.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_SIZE);
+        self.height = self.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_SIZE);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub position: Option<(i32, i32)>,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+/// Resolves a saved window state against currently attached monitors using physical pixels.
+/// If the saved title bar area (top 48px) overlaps any monitor by at least 80x32px,
+/// keep the saved position; otherwise return `position: None` so the caller can center.
+pub fn resolve_window_placement(saved: &WindowState, monitors: &[MonitorRect]) -> WindowPlacement {
+    let sanitized = saved.clone().sanitize();
+    let title_left = i64::from(sanitized.x);
+    let title_top = i64::from(sanitized.y);
+    let title_right = title_left + i64::from(sanitized.width);
+    let title_bottom = title_top + TITLEBAR_PROBE_HEIGHT;
+
+    let matched_monitor = monitors.iter().find(|m| {
+        let mon_left = i64::from(m.x);
+        let mon_top = i64::from(m.y);
+        let mon_right = mon_left + i64::from(m.width);
+        let mon_bottom = mon_top + i64::from(m.height);
+
+        let overlap_w = title_right.min(mon_right) - title_left.max(mon_left);
+        let overlap_h = title_bottom.min(mon_bottom) - title_top.max(mon_top);
+        overlap_w >= MIN_VISIBLE_WIDTH && overlap_h >= MIN_VISIBLE_HEIGHT
+    });
+
+    if let Some(mon) = matched_monitor {
+        WindowPlacement {
+            position: Some((sanitized.x, sanitized.y)),
+            width: sanitized.width.min(mon.width.max(1)),
+            height: sanitized.height.min(mon.height.max(1)),
+            maximized: sanitized.maximized,
+        }
+    } else {
+        let (width, height) = if let Some(primary) = monitors.first() {
+            (
+                sanitized.width.min(primary.width.max(1)),
+                sanitized.height.min(primary.height.max(1)),
+            )
+        } else {
+            (sanitized.width, sanitized.height)
+        };
+        WindowPlacement {
+            position: None,
+            width,
+            height,
+            maximized: sanitized.maximized,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrefsFile {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    display: Option<DisplayPrefs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<WindowState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct DisplayPrefsResponse {
     pub exists: bool,
     pub prefs: DisplayPrefs,
@@ -93,7 +197,9 @@ pub struct DisplayPrefsResponse {
 pub struct DisplayPrefsStore {
     path: PathBuf,
     exists: bool,
+    corrupt: bool,
     prefs: DisplayPrefs,
+    window: Option<WindowState>,
 }
 
 impl DisplayPrefsStore {
@@ -103,21 +209,52 @@ impl DisplayPrefsStore {
             return Self {
                 path,
                 exists: false,
+                corrupt: false,
                 prefs: DisplayPrefs::default(),
+                window: None,
             };
         }
 
         match fs::read_to_string(&path)
             .map_err(|e| format!("{e}"))
-            .and_then(|raw| serde_json::from_str::<DisplayPrefs>(&raw).map_err(|e| format!("{e}")))
-        {
-            Ok(parsed) => Self {
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| format!("{e}")))
+            .and_then(|value| {
+                let obj = value
+                    .as_object()
+                    .ok_or_else(|| "preferences.json root must be an object".to_string())?;
+                let has_display = DISPLAY_PREF_KEYS.iter().any(|k| obj.contains_key(*k));
+                let prefs = if has_display {
+                    serde_json::from_value::<DisplayPrefs>(value.clone())
+                        .map_err(|e| format!("{e}"))?
+                        .sanitize()
+                } else {
+                    DisplayPrefs::default()
+                };
+                let window = match obj.get("window") {
+                    Some(v) if !v.is_null() => match serde_json::from_value::<WindowState>(v.clone()) {
+                        Ok(ws) => Some(ws.sanitize()),
+                        Err(err) => {
+                            eprintln!(
+                                "[leafmark] 無法載入視窗狀態 '{}'，已略過：{err}",
+                                path.display()
+                            );
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                Ok((has_display, prefs, window))
+            }) {
+            Ok((has_display, prefs, window)) => Self {
                 path,
-                exists: true,
-                prefs: parsed.sanitize(),
+                exists: has_display,
+                corrupt: false,
+                prefs,
+                window,
             },
             Err(err) => {
-                // Keep exists = true so frontend does not silently overwrite a corrupt file on boot.
+                // Keep exists = true so frontend does not silently overwrite a corrupt file on boot,
+                // and corrupt = true so save_window_state() leaves the damaged file untouched.
                 eprintln!(
                     "[leafmark] 無法載入顯示偏好 '{}'，暫時使用預設值（保留原檔不覆蓋）：{err}",
                     path.display()
@@ -125,7 +262,9 @@ impl DisplayPrefsStore {
                 Self {
                     path,
                     exists: true,
+                    corrupt: true,
                     prefs: DisplayPrefs::default(),
+                    window: None,
                 }
             }
         }
@@ -138,13 +277,45 @@ impl DisplayPrefsStore {
         }
     }
 
+    pub fn get_window_state(&self) -> Option<WindowState> {
+        self.window.clone()
+    }
+
+    fn write_file(
+        &self,
+        display: Option<&DisplayPrefs>,
+        window: Option<&WindowState>,
+    ) -> Result<(), String> {
+        let payload = PrefsFile {
+            display: display.cloned(),
+            window: window.cloned(),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("Failed to serialize display preferences: {e}"))?;
+        atomic_write_bytes(&self.path, &bytes)
+    }
+
     pub fn save(&mut self, incoming: DisplayPrefs) -> Result<DisplayPrefs, String> {
         let sanitized = incoming.sanitize();
-        let bytes = serde_json::to_vec_pretty(&sanitized)
-            .map_err(|e| format!("Failed to serialize display preferences: {e}"))?;
-        atomic_write_bytes(&self.path, &bytes)?;
+        self.write_file(Some(&sanitized), self.window.as_ref())?;
         self.prefs = sanitized.clone();
         self.exists = true;
+        self.corrupt = false;
+        Ok(sanitized)
+    }
+
+    pub fn save_window_state(&mut self, ws: WindowState) -> Result<WindowState, String> {
+        let sanitized = ws.sanitize();
+        if self.corrupt {
+            self.window = Some(sanitized.clone());
+            return Ok(sanitized);
+        }
+        if self.window.as_ref() == Some(&sanitized) && self.path.exists() {
+            return Ok(sanitized);
+        }
+        let display = if self.exists { Some(&self.prefs) } else { None };
+        self.write_file(display, Some(&sanitized))?;
+        self.window = Some(sanitized.clone());
         Ok(sanitized)
     }
 }
@@ -297,10 +468,262 @@ mod tests {
         let prefs_path = dir.path.join(PREFERENCES_FILE);
         fs::write(&prefs_path, b"{ not valid json").unwrap();
 
-        let store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
         let res = store.get();
         assert!(res.exists);
         assert_eq!(res.prefs, DisplayPrefs::default());
         assert_eq!(fs::read_to_string(&prefs_path).unwrap(), "{ not valid json");
+
+        // Saving window state while corrupt must only update in-memory state.
+        let ws = WindowState {
+            x: 120,
+            y: 80,
+            width: 1280,
+            height: 800,
+            maximized: true,
+        };
+        let saved_ws = store.save_window_state(ws.clone()).unwrap();
+        assert_eq!(saved_ws, ws);
+        assert_eq!(store.get_window_state(), Some(ws.clone()));
+        assert_eq!(fs::read_to_string(&prefs_path).unwrap(), "{ not valid json");
+
+        // Explicit user save() replaces the corrupt file and clears corrupt mode.
+        let prefs = DisplayPrefs {
+            word_wrap: false,
+            zoom: 115,
+            editor_font: "system".to_string(),
+            editor_font_size_px: 15,
+            preview_font: "system".to_string(),
+            preview_font_size_px: 16,
+        };
+        store.save(prefs.clone()).unwrap();
+        let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded.get().exists);
+        assert_eq!(reloaded.get().prefs, prefs);
+        assert_eq!(reloaded.get_window_state(), Some(ws));
+    }
+
+    #[test]
+    fn saves_and_reloads_window_state_with_size_clamp() {
+        let dir = TestDir::new("winstate-roundtrip");
+
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert_eq!(store.get_window_state(), None);
+
+        let saved = store
+            .save_window_state(WindowState {
+                x: 120,
+                y: 80,
+                width: 300,
+                height: 200,
+                maximized: true,
+            })
+            .unwrap();
+        assert_eq!(saved.width, MIN_WINDOW_WIDTH);
+        assert_eq!(saved.height, MIN_WINDOW_HEIGHT);
+        assert!(saved.maximized);
+
+        // Display prefs must stay uninitialized so first-run localStorage migration is not blocked.
+        assert!(!store.get().exists);
+
+        let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(!reloaded.get().exists);
+        assert_eq!(reloaded.get_window_state(), Some(saved));
+
+        // Upper clamp bound.
+        let mut store = reloaded;
+        let clamped_high = store
+            .save_window_state(WindowState {
+                x: -1920,
+                y: 0,
+                width: 99999,
+                height: 50000,
+                maximized: false,
+            })
+            .unwrap();
+        assert_eq!(clamped_high.width, MAX_WINDOW_SIZE);
+        assert_eq!(clamped_high.height, MAX_WINDOW_SIZE);
+        assert_eq!(clamped_high.x, -1920);
+        assert!(!clamped_high.maximized);
+    }
+
+    #[test]
+    fn save_display_prefs_and_save_window_state_do_not_clobber_each_other() {
+        let dir = TestDir::new("coexist");
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+
+        let ws = WindowState {
+            x: 200,
+            y: 150,
+            width: 1400,
+            height: 900,
+            maximized: false,
+        };
+        store.save_window_state(ws.clone()).unwrap();
+
+        let prefs = DisplayPrefs {
+            word_wrap: false,
+            zoom: 125,
+            editor_font: "Cascadia Mono, monospace".to_string(),
+            editor_font_size_px: 16,
+            preview_font: "system".to_string(),
+            preview_font_size_px: 17,
+        };
+        store.save(prefs.clone()).unwrap();
+
+        let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded.get().exists);
+        assert_eq!(reloaded.get().prefs, prefs);
+        assert_eq!(reloaded.get_window_state(), Some(ws));
+
+        let updated_ws = WindowState {
+            x: 240,
+            y: 160,
+            width: 1500,
+            height: 920,
+            maximized: true,
+        };
+        let mut store = reloaded;
+        store.save_window_state(updated_ws.clone()).unwrap();
+
+        let reloaded2 = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded2.get().exists);
+        assert_eq!(reloaded2.get().prefs, prefs);
+        assert_eq!(reloaded2.get_window_state(), Some(updated_ws));
+    }
+
+    #[test]
+    fn saves_window_state_skips_redundant_write_when_unchanged() {
+        let dir = TestDir::new("winstate-dedup");
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        let ws = WindowState {
+            x: 100,
+            y: 100,
+            width: 1280,
+            height: 800,
+            maximized: false,
+        };
+        store.save_window_state(ws.clone()).unwrap();
+        let prefs_path = dir.path.join(PREFERENCES_FILE);
+        let original_bytes = fs::read(&prefs_path).unwrap();
+        // Sentinel: write a trailing space; if save_window_state skips, file stays untouched.
+        let mut marked = original_bytes.clone();
+        marked.push(b' ');
+        fs::write(&prefs_path, &marked).unwrap();
+
+        store.save_window_state(ws).unwrap();
+        assert_eq!(fs::read(&prefs_path).unwrap(), marked);
+    }
+
+    #[test]
+    fn resolve_window_placement_handles_visible_offscreen_and_maximized() {
+        let primary = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let secondary = MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+
+        // Visible on primary monitor keeps exact position, size, and maximized flag.
+        let inside = WindowState {
+            x: 120,
+            y: 80,
+            width: 1280,
+            height: 800,
+            maximized: true,
+        };
+        assert_eq!(
+            resolve_window_placement(&inside, &[primary]),
+            WindowPlacement {
+                position: Some((120, 80)),
+                width: 1280,
+                height: 800,
+                maximized: true,
+            }
+        );
+
+        // Visible on secondary monitor keeps secondary coordinates.
+        let on_secondary = WindowState {
+            x: 2000,
+            y: 100,
+            width: 1200,
+            height: 760,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_window_placement(&on_secondary, &[primary, secondary]),
+            WindowPlacement {
+                position: Some((2000, 100)),
+                width: 1200,
+                height: 760,
+                maximized: false,
+            }
+        );
+
+        // Secondary monitor unplugged + smaller primary screen: center (position: None) and clamp size.
+        let small_primary = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 720,
+        };
+        let unplugged = WindowState {
+            x: 2000,
+            y: 100,
+            width: 1600,
+            height: 900,
+            maximized: true,
+        };
+        assert_eq!(
+            resolve_window_placement(&unplugged, &[small_primary]),
+            WindowPlacement {
+                position: None,
+                width: 1024,
+                height: 720,
+                maximized: true,
+            }
+        );
+
+        // Windows minimized sentinel coordinates (-32000, -32000) fall back to centered.
+        let minimized_sentinel = WindowState {
+            x: -32000,
+            y: -32000,
+            width: 1280,
+            height: 800,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_window_placement(&minimized_sentinel, &[primary]),
+            WindowPlacement {
+                position: None,
+                width: 1280,
+                height: 800,
+                maximized: false,
+            }
+        );
+
+        // Barely visible titlebar overlap below 80x32 threshold centers instead.
+        let barely_visible = WindowState {
+            x: 1850,
+            y: 10,
+            width: 1280,
+            height: 800,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_window_placement(&barely_visible, &[primary]),
+            WindowPlacement {
+                position: None,
+                width: 1280,
+                height: 800,
+                maximized: false,
+            }
+        );
     }
 }

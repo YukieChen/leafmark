@@ -11,7 +11,10 @@ use crate::core::marketplace::{
 };
 use crate::core::model::{CloseTabOutcome, WorkspaceSnapshot, WorkspaceState};
 use crate::core::paths::resolve_app_data_dir;
-use crate::core::prefs::{DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore};
+use crate::core::prefs::{
+    resolve_window_placement, DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore, MonitorRect,
+    WindowState,
+};
 use crate::core::search::{
     replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
 };
@@ -32,7 +35,9 @@ pub struct AppState {
     pub themes: Mutex<ThemeStore>,
     pub export_styles: Mutex<ExportStyleStore>,
     pub display_prefs: Mutex<DisplayPrefsStore>,
+    pub window_state: Mutex<Option<WindowState>>,
     pub allow_close: AtomicBool,
+    pub restoring_window: AtomicBool,
 }
 
 impl Default for AppState {
@@ -44,13 +49,116 @@ impl Default for AppState {
 impl AppState {
     pub fn new() -> Self {
         let data_dir = resolve_app_data_dir();
+        let display_prefs = DisplayPrefsStore::load_in_dir(data_dir.clone());
+        let initial_window_state = display_prefs.get_window_state();
         Self {
             workspace: Mutex::new(WorkspaceState::new()),
             themes: Mutex::new(ThemeStore::load_in_dir(data_dir.join("themes"))),
-            export_styles: Mutex::new(ExportStyleStore::load_in_dir(data_dir.clone())),
-            display_prefs: Mutex::new(DisplayPrefsStore::load_in_dir(data_dir)),
+            export_styles: Mutex::new(ExportStyleStore::load_in_dir(data_dir)),
+            display_prefs: Mutex::new(display_prefs),
+            window_state: Mutex::new(initial_window_state),
             allow_close: AtomicBool::new(false),
+            restoring_window: AtomicBool::new(false),
         }
+    }
+}
+
+struct RestoreWindowGuard<'a>(&'a AtomicBool);
+
+impl Drop for RestoreWindowGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn capture_window_state(window: &tauri::Window, state: &AppState) {
+    if state.restoring_window.load(Ordering::Acquire) {
+        return;
+    }
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if window.is_maximized().unwrap_or(false) {
+        if let Ok(mut guard) = state.window_state.lock() {
+            if let Some(ref mut ws) = *guard {
+                ws.maximized = true;
+            }
+        }
+        return;
+    }
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+        return;
+    };
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let next = WindowState {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized: false,
+    }
+    .sanitize();
+    if let Ok(mut guard) = state.window_state.lock() {
+        *guard = Some(next);
+    }
+}
+
+fn persist_window_state(state: &AppState) {
+    let snapshot = state
+        .window_state
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some(ws) = snapshot else {
+        return;
+    };
+    if let Ok(mut store) = state.display_prefs.lock() {
+        if let Err(err) = store.save_window_state(ws) {
+            eprintln!("[leafmark] 無法儲存視窗狀態：{err}");
+        }
+    }
+}
+
+fn restore_window_state(window: &WebviewWindow, state: &AppState) {
+    let saved = state
+        .display_prefs
+        .lock()
+        .ok()
+        .and_then(|store| store.get_window_state());
+    let Some(saved) = saved else {
+        capture_window_state(&window.as_ref().window(), state);
+        return;
+    };
+
+    let monitors: Vec<MonitorRect> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            MonitorRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            }
+        })
+        .collect();
+
+    let placement = resolve_window_placement(&saved, &monitors);
+    state.restoring_window.store(true, Ordering::Release);
+    let _restore_guard = RestoreWindowGuard(&state.restoring_window);
+    let _ = window.set_size(tauri::PhysicalSize::new(placement.width, placement.height));
+    if let Some((x, y)) = placement.position {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    } else {
+        let _ = window.center();
+    }
+    if placement.maximized {
+        let _ = window.maximize();
     }
 }
 
@@ -457,6 +565,7 @@ fn confirm_close_window(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    persist_window_state(&state);
     state.allow_close.store(true, Ordering::SeqCst);
     window.close().map_err(|e| e.to_string())
 }
@@ -718,10 +827,22 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let state = app.state::<AppState>();
+                restore_window_state(&window, &state);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                let state = window.state::<AppState>();
+                capture_window_state(window, &state);
+            }
+            WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<AppState>();
                 if state.allow_close.load(Ordering::SeqCst) {
+                    persist_window_state(&state);
                     return;
                 }
                 let dirty_titles = state
@@ -732,8 +853,15 @@ pub fn run() {
                 if !dirty_titles.is_empty() {
                     api.prevent_close();
                     let _ = window.emit("leafmark://close-requested", dirty_titles);
+                } else {
+                    persist_window_state(&state);
                 }
             }
+            WindowEvent::Destroyed => {
+                let state = window.state::<AppState>();
+                persist_window_state(&state);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_workspace,

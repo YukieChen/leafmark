@@ -21,6 +21,8 @@ import {
   markdown,
   markdownLanguage,
   tags,
+  styleTags,
+  Tag,
   codeLanguages,
 } from "./vendor/codemirror-bundle.js";
 
@@ -830,7 +832,30 @@ const leafmarkEditorTheme = EditorView.theme({
   },
 });
 
+const mdHeaderMarkTag = Tag.define();
+const mdListMarkTag = Tag.define();
+const mdQuoteMarkTag = Tag.define();
+// Intentionally unstyled in leafmarkHighlightStyle so EmphasisMark inherits Strong/Emphasis color.
+const mdEmphasisMarkTag = Tag.define();
+const mdCodeMarkTag = Tag.define();
+
+// Override @lezer/markdown's default grouping of HeaderMark/ListMark/QuoteMark/
+// EmphasisMark/CodeMark under tags.processingInstruction (which washes them out
+// to --tok-md-punct).
+const leafmarkMarkdownStyleExt = {
+  props: [
+    styleTags({
+      HeaderMark: mdHeaderMarkTag,
+      ListMark: mdListMarkTag,
+      QuoteMark: mdQuoteMarkTag,
+      EmphasisMark: mdEmphasisMarkTag,
+      CodeMark: mdCodeMarkTag,
+    }),
+  ],
+};
+
 const leafmarkHighlightStyle = HighlightStyle.define([
+  { tag: tags.quote, color: "var(--tok-md-quote)", fontStyle: "italic" },
   { tag: tags.heading1, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
   { tag: tags.heading2, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
   { tag: tags.heading3, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
@@ -838,14 +863,16 @@ const leafmarkHighlightStyle = HighlightStyle.define([
   { tag: tags.heading5, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
   { tag: tags.heading6, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
   { tag: tags.heading, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: mdHeaderMarkTag, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: mdListMarkTag, color: "var(--tok-md-list)" },
+  { tag: mdQuoteMarkTag, color: "var(--tok-md-quote)" },
+  { tag: mdCodeMarkTag, color: "var(--tok-md-inline-code)" },
   { tag: tags.strong, color: "var(--tok-md-bold)", fontWeight: "700" },
   { tag: tags.emphasis, color: "var(--tok-md-italic)", fontStyle: "italic" },
   { tag: tags.strikethrough, color: "var(--tok-md-strike)", textDecoration: "line-through" },
   { tag: tags.link, color: "var(--tok-md-link)", textDecoration: "underline" },
   { tag: tags.url, color: "var(--tok-md-link-url)" },
   { tag: tags.monospace, color: "var(--tok-md-inline-code)" },
-  { tag: tags.quote, color: "var(--tok-md-quote)", fontStyle: "italic" },
-  { tag: tags.list, color: "var(--tok-md-list)" },
   { tag: tags.processingInstruction, color: "var(--tok-md-punct)" },
   { tag: tags.contentSeparator, color: "var(--tok-md-punct)" },
   { tag: tags.comment, color: "var(--tok-code-comment)", fontStyle: "italic" },
@@ -1060,7 +1087,7 @@ function initEditor() {
     indentUnit.of("  "),
     EditorState.tabSize.of(2),
     placeholder("在此輸入 Markdown 內容..."),
-    markdown({ base: markdownLanguage, codeLanguages }),
+    markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
     syntaxHighlighting(leafmarkHighlightStyle),
     leafmarkEditorTheme,
     lineWrapCompartment.of(state.displayPrefs.wordWrap ? EditorView.lineWrapping : []),
