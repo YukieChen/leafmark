@@ -11,6 +11,18 @@ const listen = tauriApi?.event?.listen
   ? (event, handler) => tauriApi.event.listen(event, handler)
   : async () => () => {};
 
+const DISPLAY_PREFS_KEY = "leafmark.displayPrefs.v1";
+const DEFAULT_DISPLAY_PREFS = {
+  wordWrap: true,
+  zoomPercent: 100,
+  editorFontFamily: '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace',
+  editorFontSizePx: 14,
+  previewFontFamily: '"Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif',
+  previewFontSizePx: 15,
+};
+const DEFAULT_PRINT_FONT_FAMILY = '"Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif';
+const DEFAULT_PRINT_CODE_FONT_FAMILY = '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace';
+
 const state = {
   workspace: {
     tabs: [],
@@ -23,6 +35,8 @@ const state = {
   activeTheme: null,
   themeModalOpen: false,
   exportModalOpen: false,
+  displayModalOpen: false,
+  displayPrefs: { ...DEFAULT_DISPLAY_PREFS },
   exportStyles: [],
   activeExportStyleId: "default",
   printStyleId: "print-bw",
@@ -50,8 +64,11 @@ const state = {
   previewDebounceTimer: null,
   searchDebounceTimer: null,
   statusClearTimer: null,
+  lineWrapRaf: null,
   renderSeq: 0,
 };
+
+let wrapMirrorEl = null;
 
 const dom = {
   toolbar: document.getElementById("toolbar"),
@@ -65,6 +82,8 @@ const dom = {
   btnSearch: document.getElementById("btn-search"),
   btnExportPdf: document.getElementById("btn-export-pdf"),
   btnPrint: document.getElementById("btn-print"),
+  btnWordWrap: document.getElementById("btn-word-wrap"),
+  btnDisplaySettings: document.getElementById("btn-display-settings"),
   btnThemeManager: document.getElementById("btn-theme-manager"),
   btnTheme: document.getElementById("btn-theme"),
   modeButtons: Array.from(document.querySelectorAll(".seg-btn[data-mode]")),
@@ -104,6 +123,7 @@ const dom = {
 
   statusPath: document.getElementById("status-path"),
   statusMessage: document.getElementById("status-message"),
+  statusZoom: document.getElementById("status-zoom"),
   statusCursor: document.getElementById("status-cursor"),
   statusCounts: document.getElementById("status-counts"),
   statusEol: document.getElementById("status-eol"),
@@ -168,6 +188,8 @@ const dom = {
   esFontSize: document.getElementById("es-font-size"),
   esLineHeight: document.getElementById("es-line-height"),
   esMargin: document.getElementById("es-margin"),
+  esFontFamily: document.getElementById("es-font-family"),
+  esCodeFontFamily: document.getElementById("es-code-font-family"),
   esGrayscale: document.getElementById("es-grayscale"),
   btnExportCancelEdit: document.getElementById("btn-export-cancel-edit"),
   btnExportSaveAsNew: document.getElementById("btn-export-save-as-new"),
@@ -177,6 +199,18 @@ const dom = {
   btnExportCancel: document.getElementById("btn-export-cancel"),
   btnExportRunPdf: document.getElementById("btn-export-run-pdf"),
   printSheet: document.getElementById("print-sheet"),
+
+  displayModalBackdrop: document.getElementById("display-modal-backdrop"),
+  btnCloseDisplayModal: document.getElementById("btn-close-display-modal"),
+  btnDisplayClose: document.getElementById("btn-display-close"),
+  btnDisplayReset: document.getElementById("btn-display-reset"),
+  dsEditorFont: document.getElementById("ds-editor-font"),
+  dsEditorSize: document.getElementById("ds-editor-size"),
+  dsPreviewFont: document.getElementById("ds-preview-font"),
+  dsPreviewSize: document.getElementById("ds-preview-size"),
+  dsZoomPercent: document.getElementById("ds-zoom-percent"),
+  dsWordWrap: document.getElementById("ds-word-wrap"),
+  displayStatus: document.getElementById("display-status"),
 
   modalBackdrop: document.getElementById("modal-backdrop"),
   modalTitle: document.getElementById("modal-title"),
@@ -213,6 +247,129 @@ const SAFE_HEX_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 
 function safeCssColor(val) {
   return typeof val === "string" && SAFE_HEX_RE.test(val) ? val : null;
+}
+
+function safeCssFontFamily(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  if (/[\\()@!;{}<>\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (trimmed.includes("/*") || trimmed.includes("*/")) return null;
+  let openQuote = null;
+  for (const ch of trimmed) {
+    if (ch === "'" || ch === '"') {
+      if (openQuote === null) {
+        openQuote = ch;
+      } else if (openQuote === ch) {
+        openQuote = null;
+      } else {
+        return null;
+      }
+    }
+  }
+  if (openQuote !== null) return null;
+  return trimmed;
+}
+
+const MIN_ACCENT_ALPHA = 0.85;
+
+function parseHexRgba(raw) {
+  const valid = safeCssColor(raw);
+  if (!valid) return null;
+  const hex = valid.slice(1).toLowerCase();
+  if (hex.length === 3) {
+    return [
+      parseInt(hex[0], 16) * 17,
+      parseInt(hex[1], 16) * 17,
+      parseInt(hex[2], 16) * 17,
+      1.0,
+    ];
+  }
+  if (hex.length === 4) {
+    return [
+      parseInt(hex[0], 16) * 17,
+      parseInt(hex[1], 16) * 17,
+      parseInt(hex[2], 16) * 17,
+      (parseInt(hex[3], 16) * 17) / 255,
+    ];
+  }
+  if (hex.length === 6) {
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+      1.0,
+    ];
+  }
+  if (hex.length === 8) {
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+      parseInt(hex.slice(6, 8), 16) / 255,
+    ];
+  }
+  return null;
+}
+
+function compositeRgbaOver(fg, bgRgb) {
+  const a = Math.max(0, Math.min(1, fg[3]));
+  const inv = 1 - a;
+  return [
+    Math.max(0, Math.min(255, Math.round(fg[0] * a + bgRgb[0] * inv))),
+    Math.max(0, Math.min(255, Math.round(fg[1] * a + bgRgb[1] * inv))),
+    Math.max(0, Math.min(255, Math.round(fg[2] * a + bgRgb[2] * inv))),
+  ];
+}
+
+function isSolidAccentHex(hex) {
+  const rgba = parseHexRgba(hex);
+  return Boolean(rgba && rgba[3] >= MIN_ACCENT_ALPHA);
+}
+
+function srgbToLinear(channel) {
+  const c = channel / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function relativeLuminance(rgb) {
+  return (
+    0.2126 * srgbToLinear(rgb[0]) +
+    0.7152 * srgbToLinear(rgb[1]) +
+    0.0722 * srgbToLinear(rgb[2])
+  );
+}
+
+function contrastRatio(hex1, hex2) {
+  const rgba1 = parseHexRgba(hex1);
+  const rgba2 = parseHexRgba(hex2);
+  if (!rgba1 || !rgba2) return null;
+  const bgRgb = [rgba2[0], rgba2[1], rgba2[2]];
+  const fgRgb = compositeRgbaOver(rgba1, bgRgb);
+  const l1 = relativeLuminance(fgRgb);
+  const l2 = relativeLuminance(bgRgb);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function ensureAccessibleAccent(u, isDark) {
+  const bgElevated = safeCssColor(u.bgElevated) || (isDark ? "#1c222b" : "#f6f8fa");
+  let accent = safeCssColor(u.accent) || (isDark ? "#2dd4bf" : "#0f766e");
+  if (!isSolidAccentHex(accent) || (contrastRatio(accent, bgElevated) ?? 0) < 1.8) {
+    const fallback = isDark ? "#2dd4bf" : "#0f766e";
+    accent =
+      isSolidAccentHex(fallback) && (contrastRatio(fallback, bgElevated) ?? 0) >= 1.8
+        ? fallback
+        : "#3b82f6";
+  }
+  let accentFg = safeCssColor(u.accentFg) || (isDark ? "#0b1414" : "#ffffff");
+  if ((contrastRatio(accentFg, accent) ?? 0) < 4.5) {
+    const whiteRatio = contrastRatio("#ffffff", accent) ?? 0;
+    const darkRatio = contrastRatio("#111827", accent) ?? 0;
+    accentFg = whiteRatio >= darkRatio ? "#ffffff" : "#111827";
+  }
+  return { accent, accentFg };
 }
 
 function setCssVar(name, val) {
@@ -269,9 +426,10 @@ function applyLeafmarkTheme(theme) {
   setCssVar("--text", u.fg);
   setCssVar("--text-muted", u.fgMuted);
   setCssVar("--text-subtle", u.fgGutter);
-  setCssVar("--accent", u.accent);
-  setCssVar("--accent-hover", u.accent);
-  setCssVar("--accent-fg", u.accentFg);
+  const { accent, accentFg } = ensureAccessibleAccent(u, Boolean(theme.isDark));
+  setCssVar("--accent", accent);
+  setCssVar("--accent-hover", accent);
+  setCssVar("--accent-fg", accentFg);
   setCssVar("--selection-bg", toTranslucentSelection(u.selection));
   setCssVar("--match-bg", u.matchBg);
   setCssVar("--match-active-bg", u.matchActiveBg);
@@ -431,6 +589,9 @@ function renderInstalledThemes() {
 async function openThemeModal() {
   if (state.exportModalOpen) {
     closeExportModal();
+  }
+  if (state.displayModalOpen) {
+    closeDisplayModal();
   }
   state.themeModalOpen = true;
   setThemeStatus("");
@@ -687,21 +848,211 @@ function setViewMode(mode) {
   if (mode === "split") {
     applySplitRatio(state.splitRatio);
   }
+  scheduleLineNumbersUpdate();
 }
 
 function applySplitRatio(ratio) {
   const clamped = Math.max(0.2, Math.min(0.8, ratio));
   state.splitRatio = clamped;
   dom.editorPane.style.flexBasis = `${(clamped * 100).toFixed(2)}%`;
+  scheduleLineNumbersUpdate();
+}
+
+function clampNumber(val, min, max, fallback) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
+function loadDisplayPrefs() {
+  let raw = null;
+  try {
+    raw = localStorage.getItem(DISPLAY_PREFS_KEY);
+  } catch {
+    raw = null;
+  }
+  if (!raw) return { ...DEFAULT_DISPLAY_PREFS };
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
+      zoomPercent: Math.round(clampNumber(parsed.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent) / 10) * 10,
+      editorFontFamily: safeCssFontFamily(parsed.editorFontFamily) || DEFAULT_DISPLAY_PREFS.editorFontFamily,
+      editorFontSizePx: Math.round(clampNumber(parsed.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
+      previewFontFamily: safeCssFontFamily(parsed.previewFontFamily) || DEFAULT_DISPLAY_PREFS.previewFontFamily,
+      previewFontSizePx: Math.round(clampNumber(parsed.previewFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.previewFontSizePx)),
+    };
+  } catch {
+    return { ...DEFAULT_DISPLAY_PREFS };
+  }
+}
+
+function saveDisplayPrefs() {
+  try {
+    localStorage.setItem(DISPLAY_PREFS_KEY, JSON.stringify(state.displayPrefs));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function applyDisplayPrefs({ persist = true } = {}) {
+  const prefs = state.displayPrefs;
+  const scale = prefs.zoomPercent / 100;
+  const editorFontSize = `${(prefs.editorFontSizePx * scale).toFixed(2)}px`;
+  const previewFontSize = `${(prefs.previewFontSizePx * scale).toFixed(2)}px`;
+
+  document.documentElement.style.setProperty("--editor-font-family", prefs.editorFontFamily);
+  document.documentElement.style.setProperty("--editor-font-size", editorFontSize);
+  document.documentElement.style.setProperty("--preview-font-family", prefs.previewFontFamily);
+  document.documentElement.style.setProperty("--preview-font-size", previewFontSize);
+
+  dom.editorPane.classList.toggle("no-wrap", !prefs.wordWrap);
+  if (dom.btnWordWrap) {
+    dom.btnWordWrap.classList.toggle("active", prefs.wordWrap);
+    dom.btnWordWrap.setAttribute("aria-pressed", String(prefs.wordWrap));
+  }
+  if (dom.statusZoom) {
+    dom.statusZoom.textContent = `${prefs.zoomPercent}%`;
+  }
+  if (persist) {
+    saveDisplayPrefs();
+  }
+  scheduleLineNumbersUpdate();
+}
+
+function setWordWrap(enabled) {
+  state.displayPrefs.wordWrap = Boolean(enabled);
+  if (dom.dsWordWrap) dom.dsWordWrap.checked = state.displayPrefs.wordWrap;
+  applyDisplayPrefs();
+  updateEditorHighlight(dom.editor.value);
+}
+
+function setZoomPercent(nextPercent) {
+  const clamped = Math.max(70, Math.min(220, Math.round(nextPercent / 10) * 10));
+  state.displayPrefs.zoomPercent = clamped;
+  if (dom.dsZoomPercent) dom.dsZoomPercent.value = String(clamped);
+  applyDisplayPrefs();
+  setStatusMessage(`縮放：${clamped}%`, false, 1800);
+}
+
+function adjustZoom(delta) {
+  setZoomPercent(state.displayPrefs.zoomPercent + delta);
+}
+
+function setDisplayStatus(msg, isError = false) {
+  if (!dom.displayStatus) return;
+  if (!msg) {
+    dom.displayStatus.textContent = "";
+    dom.displayStatus.classList.add("hidden");
+    dom.displayStatus.classList.remove("error");
+    return;
+  }
+  dom.displayStatus.textContent = msg;
+  dom.displayStatus.classList.toggle("error", Boolean(isError));
+  dom.displayStatus.classList.remove("hidden");
+}
+
+function fillDisplaySettingsForm() {
+  const p = state.displayPrefs;
+  dom.dsEditorFont.value = p.editorFontFamily;
+  dom.dsEditorSize.value = String(p.editorFontSizePx);
+  dom.dsPreviewFont.value = p.previewFontFamily;
+  dom.dsPreviewSize.value = String(p.previewFontSizePx);
+  dom.dsZoomPercent.value = String(p.zoomPercent);
+  dom.dsWordWrap.checked = p.wordWrap;
+}
+
+function openDisplayModal() {
+  if (state.themeModalOpen) closeThemeModal();
+  if (state.exportModalOpen) closeExportModal();
+  state.displayModalOpen = true;
+  setDisplayStatus("");
+  fillDisplaySettingsForm();
+  dom.displayModalBackdrop.classList.remove("hidden");
+  dom.dsEditorFont.focus();
+}
+
+function closeDisplayModal() {
+  state.displayModalOpen = false;
+  dom.displayModalBackdrop.classList.add("hidden");
+  dom.editor.focus();
+}
+
+function ensureWrapMirror() {
+  if (!wrapMirrorEl) {
+    wrapMirrorEl = document.createElement("div");
+    wrapMirrorEl.className = "line-wrap-mirror";
+    wrapMirrorEl.setAttribute("aria-hidden", "true");
+    document.body.appendChild(wrapMirrorEl);
+  }
+  return wrapMirrorEl;
+}
+
+function scheduleLineNumbersUpdate() {
+  if (state.lineWrapRaf) return;
+  state.lineWrapRaf = requestAnimationFrame(() => {
+    state.lineWrapRaf = null;
+    updateLineNumbers(dom.editor.value);
+  });
 }
 
 function updateLineNumbers(text) {
-  const lineCount = text.length === 0 ? 1 : text.split("\n").length;
-  const nums = new Array(lineCount);
-  for (let i = 0; i < lineCount; i++) {
-    nums[i] = String(i + 1);
+  const lines = text.length === 0 ? [""] : text.split("\n");
+  if (!state.displayPrefs.wordWrap) {
+    dom.lineNumbers.classList.remove("wrapped");
+    const nums = new Array(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      nums[i] = String(i + 1);
+    }
+    dom.lineNumbers.textContent = nums.join("\n");
+    return;
   }
-  dom.lineNumbers.textContent = nums.join("\n");
+
+  const cs = getComputedStyle(dom.editor);
+  const padLeft = parseFloat(cs.paddingLeft) || 0;
+  const padRight = parseFloat(cs.paddingRight) || 0;
+  const contentWidth = dom.editor.clientWidth - padLeft - padRight;
+  if (contentWidth <= 0) {
+    dom.lineNumbers.classList.remove("wrapped");
+    dom.lineNumbers.textContent = lines.map((_, i) => String(i + 1)).join("\n");
+    return;
+  }
+
+  const mirror = ensureWrapMirror();
+  mirror.style.width = `${contentWidth}px`;
+  mirror.style.fontFamily = cs.fontFamily;
+  mirror.style.fontSize = cs.fontSize;
+  mirror.style.lineHeight = cs.lineHeight;
+  mirror.style.tabSize = cs.tabSize;
+  mirror.style.letterSpacing = cs.letterSpacing;
+  mirror.style.wordSpacing = cs.wordSpacing;
+
+  const lineHeightPx = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) * 1.65);
+  const measureFrag = document.createDocumentFragment();
+  const rowEls = new Array(lines.length);
+  for (let i = 0; i < lines.length; i++) {
+    const div = document.createElement("div");
+    div.textContent = lines[i].length > 0 ? lines[i] : " ";
+    measureFrag.appendChild(div);
+    rowEls[i] = div;
+  }
+  mirror.textContent = "";
+  mirror.appendChild(measureFrag);
+
+  const numFrag = document.createDocumentFragment();
+  for (let i = 0; i < lines.length; i++) {
+    const h = rowEls[i].getBoundingClientRect().height || lineHeightPx;
+    const span = document.createElement("span");
+    span.className = "line-num-row";
+    span.style.height = `${h}px`;
+    span.textContent = String(i + 1);
+    numFrag.appendChild(span);
+  }
+  dom.lineNumbers.classList.add("wrapped");
+  dom.lineNumbers.textContent = "";
+  dom.lineNumbers.appendChild(numFrag);
+  dom.lineNumbers.scrollTop = dom.editor.scrollTop;
+  mirror.textContent = "";
 }
 
 function updateCursorAndCounts() {
@@ -1383,9 +1734,19 @@ async function runSearch({ jumpFirst = false } = {}) {
 }
 
 function scrollEditorToLine(lineNumber) {
-  const style = window.getComputedStyle(dom.editor);
-  const lineHeight = parseFloat(style.lineHeight) || 22;
-  const targetTop = Math.max(0, (lineNumber - 1) * lineHeight - dom.editor.clientHeight * 0.35);
+  let lineTop = null;
+  if (state.displayPrefs.wordWrap) {
+    const row = dom.lineNumbers.querySelectorAll(".line-num-row")[lineNumber - 1];
+    if (row) {
+      lineTop = row.offsetTop;
+    }
+  }
+  if (lineTop === null) {
+    const style = window.getComputedStyle(dom.editor);
+    const lineHeight = parseFloat(style.lineHeight) || 22;
+    lineTop = (lineNumber - 1) * lineHeight;
+  }
+  const targetTop = Math.max(0, lineTop - dom.editor.clientHeight * 0.35);
   dom.editor.scrollTop = targetTop;
   dom.lineNumbers.scrollTop = dom.editor.scrollTop;
   dom.editorHighlight.scrollTop = dom.editor.scrollTop;
@@ -1518,7 +1879,7 @@ function handleEditorInput() {
   const activeId = state.workspace.activeTabId;
   if (activeId == null) return;
 
-  updateLineNumbers(content);
+  scheduleLineNumbersUpdate();
   updateEditorHighlight(content);
   updateCursorAndCounts();
 
@@ -1681,6 +2042,9 @@ function applyExportPreview(style) {
 
   dom.exportPreviewBox.style.background = pageBg;
   dom.exportPreviewBox.style.color = text;
+  const safeBodyFont = safeCssFontFamily(style.fontFamily) || DEFAULT_PRINT_FONT_FAMILY;
+  const safeCodeFont = safeCssFontFamily(style.codeFontFamily) || DEFAULT_PRINT_CODE_FONT_FAMILY;
+  dom.exportPreviewBox.style.fontFamily = safeBodyFont;
   dom.exportPreviewBox.style.fontSize = `${Math.max(8, Math.min(18, Number(style.fontSizePt) || 11))}pt`;
   dom.exportPreviewBox.style.lineHeight = String(style.lineHeight || 1.65);
 
@@ -1694,14 +2058,17 @@ function applyExportPreview(style) {
 
   dom.epP.style.color = text;
   dom.epLink.style.color = link;
+  dom.epInlineCode.style.fontFamily = safeCodeFont;
   dom.epInlineCode.style.background = codeBg;
   dom.epInlineCode.style.color = codeText;
   dom.epInlineCode.style.borderColor = codeBorder;
   dom.epBlockquote.style.borderLeftColor = bqBorder;
   dom.epBlockquote.style.color = bqText;
+  dom.epPre.style.fontFamily = safeCodeFont;
   dom.epPre.style.background = codeBg;
   dom.epPre.style.color = codeText;
   dom.epPre.style.borderColor = codeBorder;
+  dom.epCode.style.fontFamily = safeCodeFont;
   dom.epCode.style.color = codeText;
 }
 
@@ -1773,6 +2140,8 @@ function readStyleFromForm(overrideId = null) {
     fontSizePt: Number(dom.esFontSize.value),
     lineHeight: Number(dom.esLineHeight.value),
     marginMm: Number(dom.esMargin.value),
+    fontFamily: dom.esFontFamily.value.trim() || DEFAULT_PRINT_FONT_FAMILY,
+    codeFontFamily: dom.esCodeFontFamily.value.trim() || DEFAULT_PRINT_CODE_FONT_FAMILY,
     grayscalePrint: dom.esGrayscale.checked,
   };
 }
@@ -1815,6 +2184,8 @@ function fillStyleForm(style) {
   dom.esFontSize.value = String(style.fontSizePt ?? 11);
   dom.esLineHeight.value = String(style.lineHeight ?? 1.65);
   dom.esMargin.value = String(style.marginMm ?? 16);
+  dom.esFontFamily.value = style.fontFamily || DEFAULT_PRINT_FONT_FAMILY;
+  dom.esCodeFontFamily.value = style.codeFontFamily || DEFAULT_PRINT_CODE_FONT_FAMILY;
   dom.esGrayscale.checked = Boolean(style.grayscalePrint);
 }
 
@@ -1848,6 +2219,9 @@ function closeExportEditorPanel() {
 async function openExportModal() {
   if (state.themeModalOpen) {
     closeThemeModal();
+  }
+  if (state.displayModalOpen) {
+    closeDisplayModal();
   }
   await flushPendingEdit();
   if (state.workspace.activeTabId == null) {
@@ -2158,10 +2532,42 @@ function setupShortcuts() {
   document.addEventListener("keydown", (e) => {
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
-    const anyModalOpen = state.modalOpen || state.exportModalOpen || state.themeModalOpen;
+    const anyModalOpen =
+      state.modalOpen || state.exportModalOpen || state.themeModalOpen || state.displayModalOpen;
 
-    if (anyModalOpen && mod && !e.altKey && (key === "w" || key === "n" || key === "f")) {
+    if (
+      anyModalOpen &&
+      mod &&
+      (key === "n" ||
+        key === "o" ||
+        key === "s" ||
+        key === "p" ||
+        key === "f" ||
+        key === "w" ||
+        key === "z" ||
+        key === "y")
+    ) {
+      const tag = document.activeElement?.tagName;
+      if ((key === "z" || key === "y") && (tag === "INPUT" || tag === "TEXTAREA")) {
+        return;
+      }
       e.preventDefault();
+      return;
+    }
+
+    if (mod && !e.altKey && (e.key === "=" || e.key === "+" || e.code === "NumpadAdd")) {
+      e.preventDefault();
+      adjustZoom(10);
+      return;
+    }
+    if (mod && !e.altKey && (e.key === "-" || e.code === "NumpadSubtract")) {
+      e.preventDefault();
+      adjustZoom(-10);
+      return;
+    }
+    if (mod && !e.altKey && (e.key === "0" || e.code === "Numpad0")) {
+      e.preventDefault();
+      setZoomPercent(100);
       return;
     }
 
@@ -2209,6 +2615,9 @@ function setupShortcuts() {
       } else {
         handleUndo();
       }
+    } else if (e.key === "Escape" && state.displayModalOpen && !state.modalOpen) {
+      e.preventDefault();
+      closeDisplayModal();
     } else if (e.key === "Escape" && state.exportModalOpen && !state.modalOpen) {
       e.preventDefault();
       closeExportModal();
@@ -2310,6 +2719,60 @@ function bindUI() {
   });
 
   dom.btnThemeManager.addEventListener("click", openThemeModal);
+  dom.btnWordWrap.addEventListener("click", () => setWordWrap(!state.displayPrefs.wordWrap));
+  dom.btnDisplaySettings.addEventListener("click", openDisplayModal);
+  dom.btnCloseDisplayModal.addEventListener("click", closeDisplayModal);
+  dom.btnDisplayClose.addEventListener("click", closeDisplayModal);
+  dom.btnDisplayReset.addEventListener("click", () => {
+    state.displayPrefs = { ...DEFAULT_DISPLAY_PREFS };
+    fillDisplaySettingsForm();
+    applyDisplayPrefs();
+    setDisplayStatus("已恢復預設顯示設定");
+  });
+  dom.dsEditorFont.addEventListener("input", () => {
+    const safe = safeCssFontFamily(dom.dsEditorFont.value);
+    if (!safe) {
+      setDisplayStatus("編輯區字體含有不安全字元或為空白", true);
+      return;
+    }
+    setDisplayStatus("");
+    state.displayPrefs.editorFontFamily = safe;
+    applyDisplayPrefs();
+  });
+  dom.dsEditorSize.addEventListener("input", () => {
+    state.displayPrefs.editorFontSizePx = Math.round(clampNumber(dom.dsEditorSize.value, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx));
+    applyDisplayPrefs();
+  });
+  dom.dsPreviewFont.addEventListener("input", () => {
+    const safe = safeCssFontFamily(dom.dsPreviewFont.value);
+    if (!safe) {
+      setDisplayStatus("預覽區字體含有不安全字元或為空白", true);
+      return;
+    }
+    setDisplayStatus("");
+    state.displayPrefs.previewFontFamily = safe;
+    applyDisplayPrefs();
+  });
+  dom.dsPreviewSize.addEventListener("input", () => {
+    state.displayPrefs.previewFontSizePx = Math.round(clampNumber(dom.dsPreviewSize.value, 11, 28, DEFAULT_DISPLAY_PREFS.previewFontSizePx));
+    applyDisplayPrefs();
+  });
+  dom.dsZoomPercent.addEventListener("input", () => {
+    state.displayPrefs.zoomPercent = Math.round(clampNumber(dom.dsZoomPercent.value, 70, 220, 100) / 10) * 10;
+    applyDisplayPrefs();
+  });
+  dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
+  dom.statusZoom.addEventListener("click", () => setZoomPercent(100));
+
+  const onZoomWheel = (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    adjustZoom(e.deltaY < 0 ? 10 : -10);
+  };
+  dom.editorPane.addEventListener("wheel", onZoomWheel, { passive: false });
+  dom.previewPane.addEventListener("wheel", onZoomWheel, { passive: false });
+  window.addEventListener("resize", scheduleLineNumbersUpdate);
+
   dom.btnExportPdf.addEventListener("click", openExportModal);
   dom.btnPrint.addEventListener("click", () => handlePrintDocument());
   dom.btnCloseExportModal.addEventListener("click", closeExportModal);
@@ -2384,6 +2847,8 @@ function bindUI() {
     dom.esFontSize,
     dom.esLineHeight,
     dom.esMargin,
+    dom.esFontFamily,
+    dom.esCodeFontFamily,
     dom.esGrayscale,
   ]) {
     el.addEventListener("input", () => applyExportPreview(readStyleFromForm()));
@@ -2492,7 +2957,9 @@ function bindUI() {
 }
 
 async function bootstrap() {
+  state.displayPrefs = loadDisplayPrefs();
   bindUI();
+  applyDisplayPrefs({ persist: false });
   setupScrollSync();
   setupSplitter();
   setupShortcuts();

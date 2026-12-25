@@ -62,6 +62,12 @@
       </div>
 
       <div class="toolbar-group">
+        <button id="btn-word-wrap" class="tb-btn active" type="button" title="切換自動折行" aria-pressed="true">
+          <span>自動折行</span>
+        </button>
+        <button id="btn-display-settings" class="tb-btn" type="button" title="顯示設定（字體、字級、自動折行、縮放）" aria-label="開啟顯示設定">
+          <span class="tb-icon">⚙</span><span>顯示設定</span>
+        </button>
         <button id="btn-theme-manager" class="tb-btn" type="button" title="主題管理（Bear Theme / VS Code Marketplace）" aria-label="開啟主題管理">
           <span class="tb-icon">🎨</span><span>主題</span>
         </button>
@@ -161,6 +167,7 @@
         <span id="status-message" class="status-item status-message"></span>
       </div>
       <div class="status-right">
+        <button id="status-zoom" class="status-item status-zoom-btn" type="button" title="點擊重設縮放為 100%（Ctrl++ / Ctrl+- / Ctrl+0）">100%</button>
         <span id="status-cursor" class="status-item">Ln 1, Col 1</span>
         <span id="status-counts" class="status-item">1 行 · 0 字</span>
         <span id="status-encoding" class="status-item">UTF-8</span>
@@ -323,6 +330,14 @@
           <label class="num-field"><span>行高</span><input id="es-line-height" type="number" min="1.1" max="2.5" step="0.05" /></label>
           <label class="num-field"><span>邊距 (mm)</span><input id="es-margin" type="number" min="5" max="40" step="1" /></label>
         </div>
+        <div class="export-form-row">
+          <label for="es-font-family">列印內文字體</label>
+          <input id="es-font-family" class="search-field export-font-field" type="text" list="dl-print-fonts" placeholder='"Microsoft JhengHei", "Noto Sans TC", sans-serif' spellcheck="false" />
+        </div>
+        <div class="export-form-row">
+          <label for="es-code-font-family">列印程式碼字體</label>
+          <input id="es-code-font-family" class="search-field export-font-field" type="text" list="dl-mono-fonts" placeholder='"Cascadia Mono", "Consolas", monospace' spellcheck="false" />
+        </div>
         <label class="export-check-row">
           <input id="es-grayscale" type="checkbox" />
           <span>黑白省碳粉模式（保留 H1–H6 字級，移除填滿底色並壓為純黑／灰階）</span>
@@ -345,6 +360,73 @@
       </div>
     </div>
   </div>
+
+  <!-- Display Settings Modal -->
+  <div id="display-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="display-modal-title">
+    <div class="modal-card display-modal-card">
+      <div class="theme-modal-header">
+        <h3 id="display-modal-title" class="modal-title">顯示設定（螢幕字體與編輯偏好）</h3>
+        <button id="btn-close-display-modal" class="mini-btn close-x" type="button" title="關閉 (Esc)" aria-label="關閉顯示設定">×</button>
+      </div>
+
+      <div class="display-form">
+        <div class="display-form-row">
+          <label for="ds-editor-font">編輯區字體</label>
+          <input id="ds-editor-font" class="search-field display-font-field" type="text" list="dl-mono-fonts" spellcheck="false" />
+        </div>
+        <div class="display-form-row">
+          <label for="ds-editor-size">編輯區基礎字級 (px)</label>
+          <input id="ds-editor-size" class="display-num-input" type="number" min="11" max="28" step="1" />
+        </div>
+        <div class="display-form-row">
+          <label for="ds-preview-font">預覽區字體</label>
+          <input id="ds-preview-font" class="search-field display-font-field" type="text" list="dl-preview-fonts" spellcheck="false" />
+        </div>
+        <div class="display-form-row">
+          <label for="ds-preview-size">預覽區基礎字級 (px)</label>
+          <input id="ds-preview-size" class="display-num-input" type="number" min="11" max="28" step="1" />
+        </div>
+        <div class="display-form-row">
+          <label for="ds-zoom-percent">縮放比例 (%)</label>
+          <input id="ds-zoom-percent" class="display-num-input" type="number" min="70" max="220" step="10" />
+        </div>
+        <label class="export-check-row">
+          <input id="ds-word-wrap" type="checkbox" checked />
+          <span>自動折行（消除底部橫捲軸，行號自動對齊）</span>
+        </label>
+      </div>
+
+      <div id="display-status" class="theme-status hidden" role="status"></div>
+
+      <div class="theme-modal-footer">
+        <button id="btn-display-reset" class="action-btn" type="button">恢復預設</button>
+        <div class="export-footer-right">
+          <button id="btn-display-close" class="action-btn primary" type="button">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Font Suggestions -->
+  <datalist id="dl-mono-fonts">
+    <option value='"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace'></option>
+    <option value='"Cascadia Code", "Consolas", "JetBrains Mono", monospace'></option>
+    <option value='"Consolas", "Microsoft JhengHei", monospace'></option>
+    <option value='"JetBrains Mono", "Noto Sans TC", monospace'></option>
+    <option value='"Noto Sans Mono", "Noto Sans TC", monospace'></option>
+  </datalist>
+  <datalist id="dl-preview-fonts">
+    <option value='"Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif'></option>
+    <option value='"Segoe UI", "Microsoft JhengHei UI", "Noto Sans TC", sans-serif'></option>
+    <option value='"Noto Sans TC", "Microsoft JhengHei", sans-serif'></option>
+    <option value='"DFKai-SB", "Noto Serif TC", serif'></option>
+  </datalist>
+  <datalist id="dl-print-fonts">
+    <option value='"Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif'></option>
+    <option value='"DFKai-SB", "Noto Serif TC", serif'></option>
+    <option value='"Noto Sans TC", "Microsoft JhengHei", sans-serif'></option>
+    <option value='"PMingLiU", "Noto Serif TC", serif'></option>
+  </datalist>
 
   <!-- Unsaved Changes Modal Dialog -->
   <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">

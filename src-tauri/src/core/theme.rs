@@ -121,6 +121,141 @@ pub fn validate_css_hex(raw: &str) -> Option<String> {
     Some(s.to_ascii_lowercase())
 }
 
+const MIN_ACCENT_ALPHA: f64 = 0.85;
+
+fn parse_hex_rgba(raw: &str) -> Option<(u8, u8, u8, f64)> {
+    let valid = validate_css_hex(raw)?;
+    let hex = &valid[1..];
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some((r, g, b, 1.0))
+        }
+        4 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            let a = f64::from(u8::from_str_radix(&hex[3..4], 16).ok()? * 17) / 255.0;
+            Some((r, g, b, a))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b, 1.0))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = f64::from(u8::from_str_radix(&hex[6..8], 16).ok()?) / 255.0;
+            Some((r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+fn composite_rgba_over(fg: (u8, u8, u8, f64), bg: (u8, u8, u8)) -> (u8, u8, u8) {
+    let a = fg.3.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let r = (f64::from(fg.0) * a + f64::from(bg.0) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (f64::from(fg.1) * a + f64::from(bg.1) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (f64::from(fg.2) * a + f64::from(bg.2) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    (r, g, b)
+}
+
+fn is_solid_accent_hex(hex: &str) -> bool {
+    parse_hex_rgba(hex).is_some_and(|(_, _, _, a)| a >= MIN_ACCENT_ALPHA)
+}
+
+fn srgb_to_linear(channel: u8) -> f64 {
+    let c = f64::from(channel) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_to_linear(rgb.0)
+        + 0.7152 * srgb_to_linear(rgb.1)
+        + 0.0722 * srgb_to_linear(rgb.2)
+}
+
+/// Computes the WCAG 2.1 contrast ratio between two CSS hex colors (`1.0..=21.0`).
+/// When `hex1` includes an alpha channel (`#RGBA` / `#RRGGBBAA`), it is alpha-composited
+/// over `hex2`'s RGB channels before computing relative luminance.
+pub fn contrast_ratio(hex1: &str, hex2: &str) -> Option<f64> {
+    let bg_rgba = parse_hex_rgba(hex2)?;
+    let bg_rgb = (bg_rgba.0, bg_rgba.1, bg_rgba.2);
+    let fg_rgb = composite_rgba_over(parse_hex_rgba(hex1)?, bg_rgb);
+    let l1 = relative_luminance(fg_rgb);
+    let l2 = relative_luminance(bg_rgb);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+fn ensure_accent_contrast(
+    colors: &Map<String, Value>,
+    bg_elevated: &str,
+    initial_accent: &str,
+    initial_accent_fg: &str,
+    fallback_accent: &str,
+) -> (String, String) {
+    let mut accent = initial_accent.to_string();
+    if !is_solid_accent_hex(&accent) || contrast_ratio(&accent, bg_elevated).unwrap_or(0.0) < 1.8 {
+        let mut chosen = None;
+        for key in [
+            "focusBorder",
+            "textLink.foreground",
+            "statusBar.background",
+            "activityBar.activeBorder",
+        ] {
+            if let Some(val) = colors.get(key).and_then(Value::as_str) {
+                if let Some(valid) = validate_css_hex(val) {
+                    if is_solid_accent_hex(&valid)
+                        && contrast_ratio(&valid, bg_elevated).unwrap_or(0.0) >= 1.8
+                    {
+                        chosen = Some(valid);
+                        break;
+                    }
+                }
+            }
+        }
+        accent = chosen.unwrap_or_else(|| {
+            if is_solid_accent_hex(fallback_accent)
+                && contrast_ratio(fallback_accent, bg_elevated).unwrap_or(0.0) >= 1.8
+            {
+                fallback_accent.to_string()
+            } else {
+                "#3b82f6".to_string()
+            }
+        });
+    }
+
+    let mut accent_fg = initial_accent_fg.to_string();
+    if contrast_ratio(&accent_fg, &accent).unwrap_or(0.0) < 4.5 {
+        let white_ratio = contrast_ratio("#ffffff", &accent).unwrap_or(0.0);
+        let dark_ratio = contrast_ratio("#111827", &accent).unwrap_or(0.0);
+        accent_fg = if white_ratio >= dark_ratio {
+            "#ffffff".to_string()
+        } else {
+            "#111827".to_string()
+        };
+    }
+
+    (accent, accent_fg)
+}
+
 fn pick_hex(colors: &Map<String, Value>, keys: &[&str], fallback: &str) -> String {
     for key in keys {
         if let Some(val) = colors.get(*key).and_then(Value::as_str) {
@@ -691,7 +826,7 @@ pub fn build_leafmark_theme(
         &["editorLineNumber.foreground", "descriptionForeground"],
         &base.ui.fg_gutter,
     );
-    let accent = pick_hex(
+    let raw_accent = pick_hex(
         colors,
         &[
             "button.background",
@@ -701,7 +836,14 @@ pub fn build_leafmark_theme(
         ],
         &base.ui.accent,
     );
-    let accent_fg = pick_hex(colors, &["button.foreground"], &base.ui.accent_fg);
+    let raw_accent_fg = pick_hex(colors, &["button.foreground"], &base.ui.accent_fg);
+    let (accent, accent_fg) = ensure_accent_contrast(
+        colors,
+        &bg_elevated,
+        &raw_accent,
+        &raw_accent_fg,
+        &base.ui.accent,
+    );
     let selection = pick_hex(
         colors,
         &["editor.selectionBackground", "list.activeSelectionBackground"],
@@ -1329,5 +1471,127 @@ mod tests {
         assert_eq!(themes[0].id, "acme.mixed-case:modern-json");
         assert_eq!(themes[0].ui.bg, "#202020");
         assert_eq!(themes[0].ui.fg, "#f0f0f0");
+    }
+
+    #[test]
+    fn wcag_contrast_ratio_matches_known_values() {
+        let bw = contrast_ratio("#ffffff", "#000000").unwrap();
+        assert!((bw - 21.0).abs() < 0.01, "expected 21.0, got {bw}");
+        let same = contrast_ratio("#1f2328", "#1f2328").unwrap();
+        assert!((same - 1.0).abs() < 0.001, "expected 1.0, got {same}");
+        assert!(contrast_ratio("not-a-color", "#000000").is_none());
+    }
+
+    #[test]
+    fn bear_like_dark_theme_gets_accessible_accent_and_fg() {
+        let json = parse_jsonc(
+            r##"{
+                "type": "dark",
+                "colors": {
+                    "editor.background": "#1d1b18",
+                    "sideBar.background": "#22201d",
+                    "button.background": "#2a2724",
+                    "button.foreground": "#363330",
+                    "focusBorder": "#e07a5f"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let theme = build_leafmark_theme(
+            "test:bear-low-contrast".into(),
+            "Bear Low Contrast".into(),
+            "marketplace",
+            Some("dahong.theme-bear".into()),
+            Some("vs-dark"),
+            &json,
+        );
+
+        let accent_vs_bg = contrast_ratio(&theme.ui.accent, &theme.ui.bg_elevated).unwrap();
+        let fg_vs_accent = contrast_ratio(&theme.ui.accent_fg, &theme.ui.accent).unwrap();
+        assert_eq!(theme.ui.accent, "#e07a5f");
+        assert!(
+            accent_vs_bg >= 1.8,
+            "expected accent vs bg_elevated >= 1.8, got {accent_vs_bg}"
+        );
+        assert!(
+            fg_vs_accent >= 4.5,
+            "expected accent_fg vs accent >= 4.5, got {fg_vs_accent}"
+        );
+    }
+
+    #[test]
+    fn dark_theme_falls_back_to_default_accent_when_all_colors_too_dim() {
+        let json = parse_jsonc(
+            r##"{
+                "type": "dark",
+                "colors": {
+                    "editor.background": "#121212",
+                    "sideBar.background": "#181818",
+                    "button.background": "#202020",
+                    "button.foreground": "#252525",
+                    "focusBorder": "#222222",
+                    "textLink.foreground": "#242424"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let theme = build_leafmark_theme(
+            "test:all-dim".into(),
+            "All Dim".into(),
+            "file",
+            None,
+            Some("vs-dark"),
+            &json,
+        );
+
+        assert!(contrast_ratio(&theme.ui.accent, &theme.ui.bg_elevated).unwrap() >= 1.8);
+        assert!(contrast_ratio(&theme.ui.accent_fg, &theme.ui.accent).unwrap() >= 4.5);
+        assert_eq!(theme.ui.accent, "#2dd4bf");
+    }
+
+    #[test]
+    fn transparent_and_translucent_hex_colors_are_rejected_as_accent() {
+        // Alpha-composited contrast check
+        let transparent_ratio = contrast_ratio("#00000000", "#1f2328").unwrap();
+        assert!(
+            (transparent_ratio - 1.0).abs() < 0.001,
+            "expected transparent #00000000 over bg to have 1.0 contrast, got {transparent_ratio}"
+        );
+        let translucent_ratio = contrast_ratio("#ffffff1a", "#111827").unwrap();
+        assert!(
+            translucent_ratio < 2.0,
+            "expected #ffffff1a over #111827 to have low composited contrast, got {translucent_ratio}"
+        );
+
+        let json = parse_jsonc(
+            r##"{
+                "type": "dark",
+                "colors": {
+                    "editor.background": "#121212",
+                    "sideBar.background": "#181818",
+                    "button.background": "#00000000",
+                    "button.foreground": "#ffffff1a",
+                    "focusBorder": "#ffffff1a",
+                    "textLink.foreground": "#38bdf8"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let theme = build_leafmark_theme(
+            "test:translucent-accent".into(),
+            "Translucent Accent".into(),
+            "file",
+            None,
+            Some("vs-dark"),
+            &json,
+        );
+
+        assert_ne!(theme.ui.accent, "#00000000");
+        assert_ne!(theme.ui.accent, "#ffffff1a");
+        assert_eq!(theme.ui.accent, "#38bdf8");
+        assert!(contrast_ratio(&theme.ui.accent_fg, &theme.ui.accent).unwrap() >= 4.5);
     }
 }

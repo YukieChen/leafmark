@@ -29,7 +29,20 @@ pub const MIN_LINE_HEIGHT: f32 = 1.1;
 pub const MAX_LINE_HEIGHT: f32 = 2.5;
 pub const MIN_MARGIN_MM: f32 = 5.0;
 pub const MAX_MARGIN_MM: f32 = 40.0;
+pub const DEFAULT_FONT_FAMILY: &str =
+    r#""Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif"#;
+pub const DEFAULT_CODE_FONT_FAMILY: &str =
+    r#""Cascadia Mono", "Consolas", "Noto Sans Mono", monospace"#;
+const MAX_FONT_FAMILY_LEN: usize = 256;
 const MAX_STYLE_ID_LEN: usize = 64;
+
+fn default_font_family() -> String {
+    DEFAULT_FONT_FAMILY.to_string()
+}
+
+fn default_code_font_family() -> String {
+    DEFAULT_CODE_FONT_FAMILY.to_string()
+}
 
 const PDF_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -107,6 +120,8 @@ pub struct ExportStyleFile {
     pub line_height: f32,
     pub margin_mm: f32,
     pub grayscale_print: bool,
+    pub font_family: String,
+    pub code_font_family: String,
 }
 
 impl Default for ExportStyleFile {
@@ -126,6 +141,8 @@ impl Default for ExportStyleFile {
             line_height: 1.65,
             margin_mm: 16.0,
             grayscale_print: false,
+            font_family: default_font_family(),
+            code_font_family: default_code_font_family(),
         }
     }
 }
@@ -157,6 +174,10 @@ pub struct ExportStyle {
     pub line_height: f32,
     pub margin_mm: f32,
     pub grayscale_print: bool,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_code_font_family")]
+    pub code_font_family: String,
 }
 
 impl ExportStyle {
@@ -182,6 +203,8 @@ impl ExportStyle {
             line_height: file.line_height,
             margin_mm: file.margin_mm,
             grayscale_print: file.grayscale_print,
+            font_family: file.font_family,
+            code_font_family: file.code_font_family,
         }
     }
 
@@ -201,6 +224,8 @@ impl ExportStyle {
             line_height: self.line_height,
             margin_mm: self.margin_mm,
             grayscale_print: self.grayscale_print,
+            font_family: self.font_family.clone(),
+            code_font_family: self.code_font_family.clone(),
         }
     }
 }
@@ -276,6 +301,8 @@ pub fn default_print_bw_style_file() -> ExportStyleFile {
         line_height: 1.65,
         margin_mm: 16.0,
         grayscale_print: true,
+        font_family: default_font_family(),
+        code_font_family: default_code_font_family(),
     }
 }
 
@@ -398,6 +425,46 @@ fn validate_heading_levels(levels: &HeadingLevels) -> Result<HeadingLevels, Stri
     })
 }
 
+/// Strictly validates a CSS `font-family` declaration value to block CSS injection.
+/// Rejects `\`, `/*`, `*/`, `(`, `)`, `@`, `!`, `;`, `{`, `}`, `<`, `>`, control chars,
+/// and unclosed or nested quotes.
+pub fn validate_css_font_family(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("字體欄位不可為空白".to_string());
+    }
+    if trimmed.len() > MAX_FONT_FAMILY_LEN {
+        return Err(format!("字體欄位長度不可超過 {MAX_FONT_FAMILY_LEN} 字元"));
+    }
+    let mut open_quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\\' | '(' | ')' | '@' | '!' | ';' | '{' | '}' | '<' | '>'
+            )
+        {
+            return Err(format!("字體欄位含有不安全的 CSS 字元：{trimmed}"));
+        }
+        if ch == '\'' || ch == '"' {
+            match open_quote {
+                None => open_quote = Some(ch),
+                Some(q) if q == ch => open_quote = None,
+                Some(_) => {
+                    return Err(format!("字體欄位的引號不可互相嵌套：{trimmed}"));
+                }
+            }
+        }
+    }
+    if open_quote.is_some() {
+        return Err(format!("字體欄位的引號未成對閉合：{trimmed}"));
+    }
+    if trimmed.contains("/*") || trimmed.contains("*/") {
+        return Err(format!("字體欄位不允許使用 CSS 註解標記：{trimmed}"));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Validates and normalizes an `ExportStyle`, rejecting CSS injection payloads and out-of-range metrics.
 pub fn validate_export_style(style: &ExportStyle) -> Result<ExportStyle, String> {
     let name = style.name.trim();
@@ -405,6 +472,16 @@ pub fn validate_export_style(style: &ExportStyle) -> Result<ExportStyle, String>
         return Err("匯出樣式名稱不可為空白".to_string());
     }
     let id = style.id.trim().to_string();
+    let font_family = if style.font_family.trim().is_empty() {
+        default_font_family()
+    } else {
+        validate_css_font_family(&style.font_family)?
+    };
+    let code_font_family = if style.code_font_family.trim().is_empty() {
+        default_code_font_family()
+    } else {
+        validate_css_font_family(&style.code_font_family)?
+    };
 
     Ok(ExportStyle {
         id,
@@ -435,6 +512,8 @@ pub fn validate_export_style(style: &ExportStyle) -> Result<ExportStyle, String>
         )?,
         margin_mm: require_range("marginMm", style.margin_mm, MIN_MARGIN_MM, MAX_MARGIN_MM)?,
         grayscale_print: style.grayscale_print,
+        font_family,
+        code_font_family,
     })
 }
 
@@ -1000,7 +1079,7 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
 {standalone_reset}{root} {{
   background: {page_bg};
   color: {text_color};
-  font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif;
+  font-family: {font_family};
   font-size: {font_size_pt:.2}pt;
   line-height: {line_height:.2};
   word-wrap: break-word;
@@ -1066,7 +1145,7 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
   page-break-inside: avoid;
 }}
 {code} {{
-  font-family: "Cascadia Code", "Consolas", "JetBrains Mono", "SFMono-Regular", Menlo, monospace;
+  font-family: {code_font_family};
   font-size: 0.9em;
   background: {code_bg};
   color: {code_text};
@@ -1075,6 +1154,7 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
   border-radius: 3px;
 }}
 {pre} {{
+  font-family: {code_font_family};
   background: {code_bg};
   color: {code_text};
   border: 1px solid {code_border};
@@ -1126,6 +1206,8 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
 {tok_rules}
 "#,
         margin_mm = s.margin_mm,
+        font_family = s.font_family,
+        code_font_family = s.code_font_family,
         font_size_pt = s.font_size_pt,
         line_height = s.line_height,
         h1_size = s.headings.h1.size_pt,
@@ -2004,5 +2086,56 @@ mod tests {
         let css = build_export_css(&default_print_bw_style(), None).unwrap();
         assert!(!css.contains(".tok-heading"));
         assert!(css.contains(".tok-keyword"));
+    }
+
+    #[test]
+    fn custom_print_fonts_emit_to_css_and_block_injection() {
+        let mut style = default_screen_color_style();
+        style.font_family = r#""DFKai-SB", "Noto Sans TC", serif"#.to_string();
+        style.code_font_family = r#""Cascadia Mono", "Consolas", monospace"#.to_string();
+
+        let css = build_export_css(&style, None).unwrap();
+        assert!(css.contains(r#"font-family: "DFKai-SB", "Noto Sans TC", serif;"#));
+        assert!(css.contains(r#"font-family: "Cascadia Mono", "Consolas", monospace;"#));
+
+        for bad in [
+            "Arial; background: red",
+            "Arial} body { display: none",
+            "Arial <script>",
+            "Arial\ncolor: red",
+            "url(https://evil.example/font.woff2)",
+            "URL(javascript:alert(1))",
+            r"u\72 l(x)",
+            "Arial /*",
+            "Arial */",
+            "\"Arial",
+            "'Arial\"",
+            "font(x)",
+            "@import",
+            "Arial !important",
+        ] {
+            let mut injected = default_screen_color_style();
+            injected.font_family = bad.to_string();
+            assert!(
+                validate_export_style(&injected).is_err(),
+                "expected injection payload to be rejected for font_family: {bad:?}"
+            );
+            assert!(
+                build_export_css(&injected, None).is_err(),
+                "expected build_export_css to reject font_family: {bad:?}"
+            );
+
+            let mut injected_code = default_screen_color_style();
+            injected_code.code_font_family = bad.to_string();
+            assert!(
+                validate_export_style(&injected_code).is_err(),
+                "expected injection payload to be rejected for code_font_family: {bad:?}"
+            );
+        }
+
+        // Legacy JSON without font fields still parses with defaults
+        let legacy: ExportStyleFile = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
+        assert_eq!(legacy.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(legacy.code_font_family, DEFAULT_CODE_FONT_FAMILY);
     }
 }
