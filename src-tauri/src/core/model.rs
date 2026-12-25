@@ -1,0 +1,809 @@
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
+
+/// Maximum number of snapshots retained per tab in the undo/redo stacks.
+pub const MAX_UNDO_HISTORY: usize = 100;
+
+/// Deterministic 64-bit FNV-1a hash (mixed with byte length) for exact dirty detection.
+pub fn hash_content(content: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in content.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= content.len() as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    hash
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Crlf => "CRLF",
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return Some(rest.to_string());
+    }
+    None
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    match strip_windows_verbatim_str(&s) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path,
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {
+                    // Ignore `..` above filesystem root
+                }
+                _ => parts.push(comp),
+            },
+            other => parts.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part.as_os_str());
+    }
+    out
+}
+
+/// Normalize a file path for clean display and consistent cross-platform comparison.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_windows_verbatim_prefix(canon);
+    }
+
+    let stripped_input = strip_windows_verbatim_prefix(path.to_path_buf());
+    let abs = if stripped_input.is_absolute() {
+        stripped_input
+    } else if let Ok(cwd) = std::env::current_dir() {
+        strip_windows_verbatim_prefix(cwd).join(&stripped_input)
+    } else {
+        stripped_input
+    };
+
+    let stripped = strip_windows_verbatim_prefix(abs);
+    lexical_normalize(&stripped)
+}
+
+/// Produce a canonical comparison key for path deduplication.
+/// Case-insensitive on Windows, case-sensitive on Unix-like systems.
+pub fn canonical_path_key(path: &Path) -> String {
+    let normalized = normalize_path(path);
+    let raw = normalized.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        raw.replace('/', r"\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw
+    }
+}
+
+pub fn extract_title(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentTab {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub content: String,
+    pub saved_content_hash: u64,
+    pub line_ending: LineEnding,
+    pub revision: u64,
+    undo_stack: VecDeque<String>,
+    redo_stack: VecDeque<String>,
+}
+
+impl DocumentTab {
+    pub fn new_untitled(id: u64, untitled_index: u64) -> Self {
+        let content = String::new();
+        let saved_content_hash = hash_content(&content);
+        Self {
+            id,
+            path: None,
+            title: format!("Untitled-{untitled_index}"),
+            content,
+            saved_content_hash,
+            line_ending: LineEnding::Lf,
+            revision: 0,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+        }
+    }
+
+    pub fn from_loaded(
+        id: u64,
+        path: PathBuf,
+        content: String,
+        line_ending: LineEnding,
+    ) -> Self {
+        let clean_path = normalize_path(&path);
+        let normalized_content = content.replace("\r\n", "\n").replace('\r', "\n");
+        let saved_content_hash = hash_content(&normalized_content);
+        let title = extract_title(&clean_path);
+        Self {
+            id,
+            path: Some(clean_path),
+            title,
+            content: normalized_content,
+            saved_content_hash,
+            line_ending,
+            revision: 0,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        hash_content(&self.content) != self.saved_content_hash
+    }
+
+    pub fn is_pristine_untitled(&self) -> bool {
+        self.path.is_none()
+            && self.content.is_empty()
+            && !self.is_dirty()
+            && self.revision == 0
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn push_undo_snapshot(&mut self, snapshot: String) {
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(snapshot);
+        self.redo_stack.clear();
+    }
+
+    fn push_redo_snapshot(&mut self, snapshot: String) {
+        if self.redo_stack.len() >= MAX_UNDO_HISTORY {
+            self.redo_stack.pop_front();
+        }
+        self.redo_stack.push_back(snapshot);
+    }
+
+    /// Commit already LF-normalized content, recording an undo snapshot and advancing `revision`
+    /// only when the content actually changed.
+    pub(crate) fn commit_normalized_content(&mut self, new_content: String) -> bool {
+        if new_content == self.content {
+            return false;
+        }
+        let prev = std::mem::replace(&mut self.content, new_content);
+        self.push_undo_snapshot(prev);
+        self.revision += 1;
+        true
+    }
+
+    pub fn set_content(&mut self, content: String) -> bool {
+        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        self.commit_normalized_content(normalized)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.content, prev);
+        self.push_redo_snapshot(current);
+        self.revision += 1;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop_back() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.content, next);
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(current);
+        self.revision += 1;
+        true
+    }
+
+    pub fn mark_saved(&mut self, new_path: Option<PathBuf>) {
+        if let Some(path) = new_path {
+            let clean = normalize_path(&path);
+            self.title = extract_title(&clean);
+            self.path = Some(clean);
+        }
+        self.saved_content_hash = hash_content(&self.content);
+    }
+
+    pub fn to_summary(&self) -> TabSummary {
+        TabSummary {
+            id: self.id,
+            path: self.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            title: self.title.clone(),
+            dirty: self.is_dirty(),
+            line_ending: self.line_ending,
+            revision: self.revision,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+        }
+    }
+
+    pub fn to_detail(&self) -> TabDetail {
+        TabDetail {
+            id: self.id,
+            path: self.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            title: self.title.clone(),
+            content: self.content.clone(),
+            dirty: self.is_dirty(),
+            line_ending: self.line_ending,
+            revision: self.revision,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSummary {
+    pub id: u64,
+    pub path: Option<String>,
+    pub title: String,
+    pub dirty: bool,
+    pub line_ending: LineEnding,
+    pub revision: u64,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabDetail {
+    pub id: u64,
+    pub path: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub dirty: bool,
+    pub line_ending: LineEnding,
+    pub revision: u64,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshot {
+    pub tabs: Vec<TabSummary>,
+    pub active_tab_id: Option<u64>,
+    pub active_tab: Option<TabDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseTabOutcome {
+    Closed {
+        tab_id: u64,
+        title: String,
+        active_tab_id: Option<u64>,
+    },
+    NeedsConfirmation {
+        tab_id: u64,
+        title: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct WorkspaceState {
+    pub tabs: Vec<DocumentTab>,
+    pub active_tab_id: Option<u64>,
+    pub next_id: u64,
+    untitled_counter: u64,
+}
+
+impl Default for WorkspaceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkspaceState {
+    /// Create a workspace initialized with one blank untitled tab (`Untitled-1`).
+    pub fn new() -> Self {
+        let mut ws = Self::empty();
+        ws.new_tab();
+        ws
+    }
+
+    /// Create an empty workspace with no open tabs.
+    pub fn empty() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_tab_id: None,
+            next_id: 1,
+            untitled_counter: 1,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn new_tab(&mut self) -> &DocumentTab {
+        let id = self.alloc_id();
+        let untitled_idx = self.untitled_counter;
+        self.untitled_counter += 1;
+        let tab = DocumentTab::new_untitled(id, untitled_idx);
+        self.tabs.push(tab);
+        self.active_tab_id = Some(id);
+        self.tabs.last().expect("tab was just pushed")
+    }
+
+    pub fn find_tab_by_path(&self, path: &Path) -> Option<u64> {
+        let target_key = canonical_path_key(path);
+        self.tabs.iter().find_map(|tab| {
+            tab.path
+                .as_ref()
+                .filter(|p| canonical_path_key(p) == target_key)
+                .map(|_| tab.id)
+        })
+    }
+
+    pub fn check_path_conflict(&self, tab_id: u64, target_path: &Path) -> Option<u64> {
+        let target_key = canonical_path_key(target_path);
+        self.tabs.iter().find_map(|tab| {
+            if tab.id == tab_id {
+                return None;
+            }
+            tab.path
+                .as_ref()
+                .filter(|p| canonical_path_key(p) == target_key)
+                .map(|_| tab.id)
+        })
+    }
+
+    /// Open a loaded document into the workspace.
+    /// - Deduplicates by normalized path (activates existing tab instead of duplicating).
+    /// - Replaces a single pristine untitled tab if it is the only open tab.
+    pub fn open_loaded_document(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        line_ending: LineEnding,
+    ) -> u64 {
+        if let Some(existing_id) = self.find_tab_by_path(&path) {
+            self.active_tab_id = Some(existing_id);
+            return existing_id;
+        }
+
+        let id = self.alloc_id();
+        let loaded_tab = DocumentTab::from_loaded(id, path, content, line_ending);
+
+        if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
+            self.tabs[0] = loaded_tab;
+        } else {
+            self.tabs.push(loaded_tab);
+        }
+
+        self.active_tab_id = Some(id);
+        id
+    }
+
+    pub fn set_active_tab(&mut self, tab_id: u64) -> Result<(), String> {
+        if self.tabs.iter().any(|t| t.id == tab_id) {
+            self.active_tab_id = Some(tab_id);
+            Ok(())
+        } else {
+            Err(format!("Tab {tab_id} not found"))
+        }
+    }
+
+    pub fn tab(&self, tab_id: u64) -> Option<&DocumentTab> {
+        self.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    pub fn tab_mut(&mut self, tab_id: u64) -> Option<&mut DocumentTab> {
+        self.tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    pub fn active_tab(&self) -> Option<&DocumentTab> {
+        let id = self.active_tab_id?;
+        self.tab(id)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
+        let id = self.active_tab_id?;
+        self.tab_mut(id)
+    }
+
+    pub fn update_tab_content(&mut self, tab_id: u64, content: String) -> Result<bool, String> {
+        let tab = self
+            .tab_mut(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        tab.set_content(content);
+        Ok(tab.is_dirty())
+    }
+
+    pub fn undo_tab(&mut self, tab_id: u64) -> Result<bool, String> {
+        let tab = self
+            .tab_mut(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        Ok(tab.undo())
+    }
+
+    pub fn redo_tab(&mut self, tab_id: u64) -> Result<bool, String> {
+        let tab = self
+            .tab_mut(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        Ok(tab.redo())
+    }
+
+    pub fn close_tab(&mut self, tab_id: u64, force: bool) -> Result<CloseTabOutcome, String> {
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+
+        if self.tabs[idx].is_dirty() && !force {
+            return Ok(CloseTabOutcome::NeedsConfirmation {
+                tab_id,
+                title: self.tabs[idx].title.clone(),
+            });
+        }
+
+        let removed = self.tabs.remove(idx);
+
+        if self.active_tab_id == Some(tab_id) {
+            self.active_tab_id = if self.tabs.is_empty() {
+                None
+            } else if idx < self.tabs.len() {
+                Some(self.tabs[idx].id)
+            } else {
+                Some(self.tabs[self.tabs.len() - 1].id)
+            };
+        }
+
+        Ok(CloseTabOutcome::Closed {
+            tab_id: removed.id,
+            title: removed.title,
+            active_tab_id: self.active_tab_id,
+        })
+    }
+
+    pub fn dirty_tab_titles(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|t| t.is_dirty())
+            .map(|t| t.title.clone())
+            .collect()
+    }
+
+    pub fn snapshot(&self) -> WorkspaceSnapshot {
+        let tabs = self.tabs.iter().map(DocumentTab::to_summary).collect();
+        let active_tab = self.active_tab().map(DocumentTab::to_detail);
+        WorkspaceSnapshot {
+            tabs,
+            active_tab_id: self.active_tab_id,
+            active_tab,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_workspace_has_pristine_untitled_tab_and_increments_titles() {
+        let mut ws = WorkspaceState::new();
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].title, "Untitled-1");
+        assert!(!ws.tabs[0].is_dirty());
+        assert!(ws.tabs[0].is_pristine_untitled());
+
+        let t2_id = ws.new_tab().id;
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.tab(t2_id).unwrap().title, "Untitled-2");
+        assert_eq!(ws.active_tab_id, Some(t2_id));
+    }
+
+    #[test]
+    fn opening_file_replaces_single_pristine_untitled_tab() {
+        let mut ws = WorkspaceState::new();
+        assert_eq!(ws.tabs.len(), 1);
+
+        let opened_id = ws.open_loaded_document(
+            PathBuf::from("notes/demo.md"),
+            "# Hello".to_string(),
+            LineEnding::Lf,
+        );
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.active_tab_id, Some(opened_id));
+        assert_eq!(ws.tabs[0].title, "demo.md");
+        assert!(!ws.tabs[0].is_dirty());
+    }
+
+    #[test]
+    fn opening_file_does_not_replace_dirty_untitled_tab() {
+        let mut ws = WorkspaceState::new();
+        let untitled_id = ws.tabs[0].id;
+        ws.update_tab_content(untitled_id, "draft".to_string())
+            .unwrap();
+
+        let opened_id = ws.open_loaded_document(
+            PathBuf::from("notes/demo.md"),
+            "# Hello".to_string(),
+            LineEnding::Lf,
+        );
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_tab_id, Some(opened_id));
+        assert_eq!(ws.tabs[0].title, "Untitled-1");
+        assert_eq!(ws.tabs[1].title, "demo.md");
+    }
+
+    #[test]
+    fn same_path_deduplication_activates_existing_tab() {
+        let mut ws = WorkspaceState::new();
+        let first_id = ws.open_loaded_document(
+            PathBuf::from("folder/sub/../readme.md"),
+            "hello".to_string(),
+            LineEnding::Lf,
+        );
+        let second_id = ws.open_loaded_document(
+            PathBuf::from("folder/other.md"),
+            "world".to_string(),
+            LineEnding::Lf,
+        );
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_tab_id, Some(second_id));
+
+        // Re-opening normalized equivalent path switches back without duplicating
+        let dedup_id = ws.open_loaded_document(
+            PathBuf::from("folder/./readme.md"),
+            "should not overwrite".to_string(),
+            LineEnding::Crlf,
+        );
+        assert_eq!(dedup_id, first_id);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_tab_id, Some(first_id));
+        assert_eq!(ws.tab(first_id).unwrap().content, "hello");
+    }
+
+    #[test]
+    fn dirty_state_sets_on_edit_and_clears_when_reverted() {
+        let mut ws = WorkspaceState::new();
+        let id = ws.open_loaded_document(
+            PathBuf::from("doc.md"),
+            "initial content".to_string(),
+            LineEnding::Lf,
+        );
+        assert!(!ws.tab(id).unwrap().is_dirty());
+
+        let dirty_after_edit = ws
+            .update_tab_content(id, "modified content".to_string())
+            .unwrap();
+        assert!(dirty_after_edit);
+        assert!(ws.tab(id).unwrap().is_dirty());
+
+        // Reverting back to original text clears dirty automatically
+        let dirty_after_revert = ws
+            .update_tab_content(id, "initial content".to_string())
+            .unwrap();
+        assert!(!dirty_after_revert);
+        assert!(!ws.tab(id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn close_dirty_tab_requires_confirmation_unless_forced() {
+        let mut ws = WorkspaceState::new();
+        let t1 = ws.tabs[0].id;
+        let t2 = ws.new_tab().id;
+        ws.update_tab_content(t2, "unsaved".to_string()).unwrap();
+
+        let outcome = ws.close_tab(t2, false).unwrap();
+        assert_eq!(
+            outcome,
+            CloseTabOutcome::NeedsConfirmation {
+                tab_id: t2,
+                title: "Untitled-2".to_string(),
+            }
+        );
+        assert_eq!(ws.tabs.len(), 2);
+
+        let forced = ws.close_tab(t2, true).unwrap();
+        assert_eq!(
+            forced,
+            CloseTabOutcome::Closed {
+                tab_id: t2,
+                title: "Untitled-2".to_string(),
+                active_tab_id: Some(t1),
+            }
+        );
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.active_tab_id, Some(t1));
+    }
+
+    #[test]
+    fn undo_redo_tracks_edits_revisions_and_clears_dirty_when_reverted_to_saved() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document(
+            PathBuf::from("history.md"),
+            "v0".to_string(),
+            LineEnding::Lf,
+        );
+
+        let t = ws.tab(id).unwrap();
+        assert_eq!(t.revision, 0);
+        assert!(!t.is_dirty());
+        assert!(!t.can_undo());
+        assert!(!t.can_redo());
+
+        // Edit 1
+        ws.update_tab_content(id, "v1".to_string()).unwrap();
+        let t = ws.tab(id).unwrap();
+        assert_eq!(t.revision, 1);
+        assert!(t.is_dirty());
+        assert!(t.can_undo());
+        assert!(!t.can_redo());
+
+        // No-op edit does not advance revision or push duplicate undo entry
+        ws.update_tab_content(id, "v1".to_string()).unwrap();
+        assert_eq!(ws.tab(id).unwrap().revision, 1);
+
+        // Edit 2
+        ws.update_tab_content(id, "v2".to_string()).unwrap();
+        assert_eq!(ws.tab(id).unwrap().revision, 2);
+
+        // Undo back to v1
+        assert!(ws.undo_tab(id).unwrap());
+        let t = ws.tab(id).unwrap();
+        assert_eq!(t.content, "v1");
+        assert_eq!(t.revision, 3);
+        assert!(t.is_dirty());
+        assert!(t.can_undo());
+        assert!(t.can_redo());
+
+        // Undo back to v0 (saved content) -> dirty automatically clears
+        assert!(ws.undo_tab(id).unwrap());
+        let t = ws.tab(id).unwrap();
+        assert_eq!(t.content, "v0");
+        assert_eq!(t.revision, 4);
+        assert!(!t.is_dirty());
+        assert!(!t.can_undo());
+        assert!(t.can_redo());
+
+        // Further undo is a no-op
+        assert!(!ws.undo_tab(id).unwrap());
+        assert_eq!(ws.tab(id).unwrap().revision, 4);
+
+        // Redo to v1
+        assert!(ws.redo_tab(id).unwrap());
+        let t = ws.tab(id).unwrap();
+        assert_eq!(t.content, "v1");
+        assert_eq!(t.revision, 5);
+        assert!(t.is_dirty());
+
+        // New edit clears redo stack
+        ws.update_tab_content(id, "v1-branch".to_string()).unwrap();
+        let t = ws.tab(id).unwrap();
+        assert_eq!(t.revision, 6);
+        assert!(!t.can_redo());
+        assert!(!ws.redo_tab(id).unwrap());
+
+        // Save at v1-branch, edit again, undo -> dirty clears automatically
+        ws.tab_mut(id).unwrap().mark_saved(None);
+        assert!(!ws.tab(id).unwrap().is_dirty());
+        ws.update_tab_content(id, "v2-unsaved".to_string()).unwrap();
+        assert!(ws.tab(id).unwrap().is_dirty());
+        assert!(ws.undo_tab(id).unwrap());
+        assert_eq!(ws.tab(id).unwrap().content, "v1-branch");
+        assert!(!ws.tab(id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn undo_history_is_bounded_by_max_undo_history() {
+        let mut ws = WorkspaceState::new();
+        let id = ws.tabs[0].id;
+
+        let total_edits = MAX_UNDO_HISTORY + 25;
+        for i in 1..=total_edits {
+            ws.update_tab_content(id, format!("rev-{i}")).unwrap();
+        }
+        assert_eq!(ws.tab(id).unwrap().revision, total_edits as u64);
+
+        let mut undo_count = 0;
+        while ws.undo_tab(id).unwrap() {
+            undo_count += 1;
+        }
+        assert_eq!(undo_count, MAX_UNDO_HISTORY);
+        assert_eq!(ws.tab(id).unwrap().content, "rev-25");
+        assert!(!ws.tab(id).unwrap().can_undo());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_allows_parent_dir_folding() {
+        let stripped_drive =
+            strip_windows_verbatim_str(r"\\?\C:\a\..\b.md").expect("strip drive verbatim");
+        assert_eq!(stripped_drive, r"C:\a\..\b.md");
+
+        let stripped_unc = strip_windows_verbatim_str(r"\\?\UNC\server\share\a\..\b.md")
+            .expect("strip UNC verbatim");
+        assert_eq!(stripped_unc, r"\\server\share\a\..\b.md");
+
+        assert_eq!(strip_windows_verbatim_str("/normal/path.md"), None);
+
+        // Verify lexical_normalize folds parent directories on normalized paths
+        assert_eq!(
+            lexical_normalize(Path::new("/a/sub/../b.md")),
+            PathBuf::from("/a/b.md")
+        );
+    }
+
+    #[test]
+    fn dto_serialization_exposes_revision_and_undo_redo_flags() {
+        let mut ws = WorkspaceState::new();
+        let id = ws.tabs[0].id;
+        ws.update_tab_content(id, "hello".to_string()).unwrap();
+
+        let snap = ws.snapshot();
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["tabs"][0]["revision"], 1);
+        assert_eq!(json["tabs"][0]["canUndo"], true);
+        assert_eq!(json["tabs"][0]["canRedo"], false);
+        assert_eq!(json["activeTab"]["revision"], 1);
+        assert_eq!(json["activeTab"]["canUndo"], true);
+        assert_eq!(json["activeTab"]["canRedo"], false);
+    }
+}

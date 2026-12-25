@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>leafmark</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Toolbar -->
+    <header id="toolbar" class="toolbar" role="toolbar" aria-label="主工具列">
+      <div class="toolbar-group">
+        <button id="btn-new" class="tb-btn" type="button" title="新增頁籤 (Ctrl+N)">
+          <span class="tb-icon">＋</span><span>新增</span>
+        </button>
+        <button id="btn-open" class="tb-btn" type="button" title="開啟檔案 (Ctrl+O)">
+          <span class="tb-icon">📂</span><span>開啟</span>
+        </button>
+        <button id="btn-save" class="tb-btn" type="button" title="存檔 (Ctrl+S)">
+          <span class="tb-icon">💾</span><span>存檔</span>
+        </button>
+        <button id="btn-save-as" class="tb-btn" type="button" title="另存新檔 (Ctrl+Shift+S)">
+          <span>另存</span>
+        </button>
+        <button id="btn-save-all" class="tb-btn" type="button" title="全部存檔 (Ctrl+Alt+S)">
+          <span>全部存檔</span>
+        </button>
+      </div>
+
+      <div class="toolbar-sep" aria-hidden="true"></div>
+
+      <div class="toolbar-group">
+        <button id="btn-undo" class="tb-btn" type="button" title="復原 (Ctrl+Z)" disabled>
+          <span class="tb-icon">↶</span><span>復原</span>
+        </button>
+        <button id="btn-redo" class="tb-btn" type="button" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" disabled>
+          <span class="tb-icon">↷</span><span>重做</span>
+        </button>
+      </div>
+
+      <div class="toolbar-sep" aria-hidden="true"></div>
+
+      <div class="toolbar-group">
+        <button id="btn-search" class="tb-btn" type="button" title="搜尋與取代 (Ctrl+F / Ctrl+Shift+F)">
+          <span class="tb-icon">🔍</span><span>搜尋取代</span>
+        </button>
+      </div>
+
+      <div class="toolbar-spacer"></div>
+
+      <div class="toolbar-group segmented" role="group" aria-label="檢視模式">
+        <button id="btn-mode-edit" class="seg-btn" data-mode="edit" type="button" title="純編輯模式">編輯</button>
+        <button id="btn-mode-split" class="seg-btn active" data-mode="split" type="button" title="雙欄即時預覽">雙欄</button>
+        <button id="btn-mode-preview" class="seg-btn" data-mode="preview" type="button" title="純預覽模式">預覽</button>
+      </div>
+
+      <div class="toolbar-group">
+        <button id="btn-theme" class="tb-btn icon-only" type="button" title="切換深淺色主題" aria-label="切換深淺色主題">
+          🌙
+        </button>
+      </div>
+    </header>
+
+    <!-- Tab Bar -->
+    <nav id="tab-bar" class="tab-bar" aria-label="已開啟文件頁籤">
+      <div id="tab-list" class="tab-list" role="tablist"></div>
+      <button id="btn-add-tab" class="tab-add-btn" type="button" title="新增頁籤 (Ctrl+N)" aria-label="新增頁籤">＋</button>
+    </nav>
+
+    <!-- Multi-file Search & Replace Panel -->
+    <section id="search-panel" class="search-panel hidden" aria-label="搜尋與取代">
+      <div class="search-controls">
+        <div class="search-row">
+          <div class="scope-switch" role="group" aria-label="搜尋範圍">
+            <button id="scope-current" class="scope-btn active" type="button" data-scope="currentTab">目前頁籤</button>
+            <button id="scope-all" class="scope-btn" type="button" data-scope="allOpenTabs">所有已開啟頁籤</button>
+          </div>
+
+          <input id="search-input" class="search-field" type="text" placeholder="搜尋內容..." autocomplete="off" spellcheck="false" />
+
+          <div class="search-flags" role="group" aria-label="搜尋選項">
+            <button id="opt-case" class="flag-btn" type="button" title="區分大小寫 (Aa)" aria-pressed="false">Aa</button>
+            <button id="opt-word" class="flag-btn" type="button" title="全字匹配 (W)" aria-pressed="false">W</button>
+            <button id="opt-regex" class="flag-btn" type="button" title="正規表示式 (.*)" aria-pressed="false">.*</button>
+          </div>
+
+          <button id="btn-search-prev" class="mini-btn" type="button" title="上一筆 (Shift+Enter)">↑</button>
+          <button id="btn-search-next" class="mini-btn" type="button" title="下一筆 (Enter)">↓</button>
+          <span id="search-summary" class="search-summary">0 筆結果</span>
+          <button id="btn-close-search" class="mini-btn close-x" type="button" title="關閉搜尋面板 (Esc)" aria-label="關閉搜尋面板">×</button>
+        </div>
+
+        <div class="search-row">
+          <span class="replace-label">取代為</span>
+          <input id="replace-input" class="search-field" type="text" placeholder="取代文字..." autocomplete="off" spellcheck="false" />
+          <button id="btn-replace-one" class="action-btn" type="button" title="取代目前選中匹配">取代單筆</button>
+          <button id="btn-replace-all" class="action-btn primary" type="button" title="取代範圍內所有匹配（僅修改記憶體並標記未存）">全部取代</button>
+        </div>
+
+        <div id="search-error" class="search-error hidden" role="alert"></div>
+      </div>
+
+      <div id="search-results" class="search-results hidden" aria-label="匹配結果清單"></div>
+    </section>
+
+    <!-- Main Editor & Preview Split Area -->
+    <main id="workspace" class="workspace mode-split">
+      <!-- Empty Workspace State -->
+      <div id="empty-state" class="empty-state hidden">
+        <div class="empty-card">
+          <h2>leafmark</h2>
+          <p>輕巧跨平台多頁籤 Markdown 編輯器</p>
+          <div class="empty-actions">
+            <button id="btn-empty-new" class="action-btn primary" type="button">新增空白文件 (Ctrl+N)</button>
+            <button id="btn-empty-open" class="action-btn" type="button">開啟 Markdown 檔案 (Ctrl+O)</button>
+          </div>
+          <p class="empty-hint">或直接拖放檔案至此視窗開啟</p>
+        </div>
+      </div>
+
+      <!-- Editor Pane -->
+      <section id="editor-pane" class="pane editor-pane" aria-label="Markdown 編輯器">
+        <div id="line-numbers" class="line-numbers" aria-hidden="true">1</div>
+        <textarea
+          id="editor"
+          class="editor-textarea"
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+          autocorrect="off"
+          placeholder="在此輸入 Markdown 內容..."
+        ></textarea>
+      </section>
+
+      <!-- Draggable Splitter -->
+      <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="調整編輯與預覽寬度"></div>
+
+      <!-- Preview Pane -->
+      <section id="preview-pane" class="pane preview-pane" aria-label="即時預覽">
+        <article id="preview" class="markdown-body"></article>
+      </section>
+    </main>
+
+    <!-- Status Bar -->
+    <footer id="status-bar" class="status-bar" role="status">
+      <div class="status-left">
+        <span id="status-path" class="status-item status-path" title="">未命名檔案</span>
+        <span id="status-message" class="status-item status-message"></span>
+      </div>
+      <div class="status-right">
+        <span id="status-cursor" class="status-item">Ln 1, Col 1</span>
+        <span id="status-counts" class="status-item">1 行 · 0 字</span>
+        <span id="status-encoding" class="status-item">UTF-8</span>
+        <span id="status-eol" class="status-item">LF</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-overlay-box">
+      <div class="drop-overlay-icon">📄</div>
+      <div class="drop-overlay-text">放開以在 leafmark 中開啟檔案</div>
+    </div>
+  </div>
+
+  <!-- Unsaved Changes Modal Dialog -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <h3 id="modal-title" class="modal-title">未儲存的變更</h3>
+      <p id="modal-body" class="modal-body"></p>
+      <ul id="modal-list" class="modal-list hidden"></ul>
+      <div id="modal-actions" class="modal-actions"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

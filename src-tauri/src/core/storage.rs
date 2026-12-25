@@ -1,0 +1,469 @@
+use crate::core::model::{normalize_path, LineEnding, WorkspaceState};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+pub struct LoadedFile {
+    pub path: PathBuf,
+    pub content: String,
+    pub line_ending: LineEnding,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedTabEntry {
+    pub tab_id: u64,
+    pub title: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UntitledTabEntry {
+    pub tab_id: u64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedSaveEntry {
+    pub tab_id: u64,
+    pub title: String,
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAllSummary {
+    pub saved: Vec<SavedTabEntry>,
+    pub needs_save_as: Vec<UntitledTabEntry>,
+    pub failed: Vec<FailedSaveEntry>,
+}
+
+/// Detect the dominant/first line ending in a UTF-8 string.
+pub fn detect_line_ending(raw: &str) -> LineEnding {
+    let bytes = raw.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if idx > 0 && bytes[idx - 1] == b'\r' {
+                return LineEnding::Crlf;
+            }
+            return LineEnding::Lf;
+        }
+    }
+    LineEnding::Lf
+}
+
+/// Strip optional UTF-8 BOM, detect original line ending, and normalize to `\n`.
+pub fn normalize_line_endings(raw: &str) -> (String, LineEnding) {
+    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let line_ending = detect_line_ending(without_bom);
+    let normalized = without_bom.replace("\r\n", "\n").replace('\r', "\n");
+    (normalized, line_ending)
+}
+
+/// Convert editor content (`\n`) to the target line ending before writing to disk.
+pub fn apply_line_ending(content: &str, line_ending: LineEnding) -> String {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    match line_ending {
+        LineEnding::Lf => normalized,
+        LineEnding::Crlf => normalized.replace('\n', "\r\n"),
+    }
+}
+
+/// Read a UTF-8 text file, stripping optional BOM and normalizing line endings to `\n`.
+pub fn read_utf8_file(path: &Path) -> Result<LoadedFile, String> {
+    let clean_path = normalize_path(path);
+    let bytes = fs::read(&clean_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| format!("File '{}' is not valid UTF-8: {e}", clean_path.display()))?;
+    let (content, line_ending) = normalize_line_endings(&raw);
+    Ok(LoadedFile {
+        path: clean_path,
+        content,
+        line_ending,
+    })
+}
+
+fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".leafmark-tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create temporary file in '{}': {e}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Failed to allocate unique temporary file in '{}'",
+        parent.display()
+    ))
+}
+
+fn rename_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(tmp_path, target_path) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "atomic rename failed")
+        }))
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, target_path)
+    }
+}
+
+/// Atomically write UTF-8 content with the specified line ending.
+/// Writes to a unique temp file in the same directory, flushes + `sync_all()`,
+/// closes the handle, and atomically replaces the target file.
+/// On any error, cleans up the temp file and leaves the original file untouched.
+pub fn atomic_write_utf8(
+    path: &Path,
+    content: &str,
+    line_ending: LineEnding,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let formatted = apply_line_ending(content, line_ending);
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(formatted.as_bytes())?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+
+    // Ensure the file handle is closed before renaming (required on Windows).
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to write temporary file for '{}': {e}",
+            path.display()
+        ));
+    }
+
+    if let Err(e) = rename_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically replace '{}': {e}",
+            path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Open a file into the workspace, deduplicating by normalized path before reading disk.
+pub fn open_file_into_workspace(ws: &mut WorkspaceState, path: &Path) -> Result<u64, String> {
+    if let Some(existing_id) = ws.find_tab_by_path(path) {
+        ws.active_tab_id = Some(existing_id);
+        return Ok(existing_id);
+    }
+
+    let loaded = read_utf8_file(path)?;
+    Ok(ws.open_loaded_document(loaded.path, loaded.content, loaded.line_ending))
+}
+
+/// Save an existing tab that already has a file path.
+pub fn save_tab(ws: &mut WorkspaceState, tab_id: u64) -> Result<PathBuf, String> {
+    let (path, content, line_ending) = {
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        let path = tab.path.clone().ok_or_else(|| {
+            format!(
+                "Tab '{}' has no file path yet; use Save As",
+                tab.title
+            )
+        })?;
+        (path, tab.content.clone(), tab.line_ending)
+    };
+
+    atomic_write_utf8(&path, &content, line_ending)?;
+
+    if let Some(tab) = ws.tab_mut(tab_id) {
+        tab.mark_saved(None);
+    }
+
+    Ok(path)
+}
+
+/// Save a tab to a specified path (`Save As`).
+pub fn save_tab_as(
+    ws: &mut WorkspaceState,
+    tab_id: u64,
+    target_path: PathBuf,
+) -> Result<PathBuf, String> {
+    let clean_path = normalize_path(&target_path);
+
+    if let Some(conflict_id) = ws.check_path_conflict(tab_id, &clean_path) {
+        return Err(format!(
+            "Path '{}' is already open in tab #{conflict_id}",
+            clean_path.display()
+        ));
+    }
+
+    let (content, line_ending) = {
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        (tab.content.clone(), tab.line_ending)
+    };
+
+    atomic_write_utf8(&clean_path, &content, line_ending)?;
+
+    if let Some(tab) = ws.tab_mut(tab_id) {
+        tab.mark_saved(Some(clean_path.clone()));
+    }
+
+    Ok(clean_path)
+}
+
+/// Save all dirty tabs in the workspace.
+/// - Dirty tabs with a path are atomically saved and reported in `saved` or `failed`.
+/// - Dirty untitled tabs (without a path) are explicitly reported in `needs_save_as`.
+pub fn save_all_tabs(ws: &mut WorkspaceState) -> SaveAllSummary {
+    let mut summary = SaveAllSummary::default();
+
+    let candidates: Vec<(u64, String, Option<PathBuf>, String, LineEnding)> = ws
+        .tabs
+        .iter()
+        .filter(|tab| tab.is_dirty())
+        .map(|tab| {
+            (
+                tab.id,
+                tab.title.clone(),
+                tab.path.clone(),
+                tab.content.clone(),
+                tab.line_ending,
+            )
+        })
+        .collect();
+
+    for (tab_id, title, path_opt, content, line_ending) in candidates {
+        match path_opt {
+            None => {
+                summary
+                    .needs_save_as
+                    .push(UntitledTabEntry { tab_id, title });
+            }
+            Some(path) => match atomic_write_utf8(&path, &content, line_ending) {
+                Ok(()) => {
+                    if let Some(tab) = ws.tab_mut(tab_id) {
+                        tab.mark_saved(None);
+                    }
+                    summary.saved.push(SavedTabEntry {
+                        tab_id,
+                        title,
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                }
+                Err(error) => {
+                    summary.failed.push(FailedSaveEntry {
+                        tab_id,
+                        title,
+                        path: path.to_string_lossy().into_owned(),
+                        error,
+                    });
+                }
+            },
+        }
+    }
+
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("leafmark-test-{label}-{pid}-{seq}"));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn count_temp_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".leafmark-tmp-")
+            })
+            .count()
+    }
+
+    #[test]
+    fn preserves_lf_and_crlf_line_endings_and_utf8_traditional_chinese() {
+        let dir = TestDir::new("line-endings");
+        let lf_path = dir.path.join("lf.md");
+        let crlf_path = dir.path.join("crlf.md");
+
+        // Write UTF-8 with BOM + CRLF + Traditional Chinese
+        fs::write(&crlf_path, "\u{feff}# 標題\r\n第二行繁體中文\r\n").unwrap();
+        fs::write(&lf_path, "# 標題\n第二行\n").unwrap();
+
+        let mut ws = WorkspaceState::new();
+        let crlf_id = open_file_into_workspace(&mut ws, &crlf_path).unwrap();
+        let lf_id = open_file_into_workspace(&mut ws, &lf_path).unwrap();
+
+        let crlf_tab = ws.tab(crlf_id).unwrap();
+        assert_eq!(crlf_tab.line_ending, LineEnding::Crlf);
+        assert_eq!(crlf_tab.content, "# 標題\n第二行繁體中文\n");
+        assert!(!crlf_tab.is_dirty());
+
+        let lf_tab = ws.tab(lf_id).unwrap();
+        assert_eq!(lf_tab.line_ending, LineEnding::Lf);
+        assert_eq!(lf_tab.content, "# 標題\n第二行\n");
+
+        // Edit and save both
+        ws.update_tab_content(crlf_id, "# 標題\n已更新內容\n第三行".to_string())
+            .unwrap();
+        ws.update_tab_content(lf_id, "# 標題\n已更新\n".to_string())
+            .unwrap();
+
+        save_tab(&mut ws, crlf_id).unwrap();
+        save_tab(&mut ws, lf_id).unwrap();
+
+        let crlf_disk = fs::read_to_string(&crlf_path).unwrap();
+        assert_eq!(crlf_disk, "# 標題\r\n已更新內容\r\n第三行");
+        assert!(!crlf_disk.contains("\r\r\n"));
+
+        let lf_disk = fs::read_to_string(&lf_path).unwrap();
+        assert_eq!(lf_disk, "# 標題\n已更新\n");
+        assert!(!lf_disk.contains("\r\n"));
+
+        assert_eq!(count_temp_files(&dir.path), 0);
+        assert!(!ws.tab(crlf_id).unwrap().is_dirty());
+        assert!(!ws.tab(lf_id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn atomic_write_failure_preserves_existing_file_and_cleans_temp() {
+        let dir = TestDir::new("atomic-fail");
+        let existing_file = dir.path.join("important.md");
+        fs::write(&existing_file, "original safe content\n").unwrap();
+
+        // Attempt to write to a path that is an existing directory (triggers rename failure)
+        let target_is_dir = dir.path.join("blocking_dir");
+        fs::create_dir(&target_is_dir).unwrap();
+
+        let err = atomic_write_utf8(&target_is_dir, "new content", LineEnding::Lf);
+        assert!(err.is_err());
+
+        // Temp file must have been cleaned up and sibling files untouched
+        assert_eq!(count_temp_files(&dir.path), 0);
+        assert_eq!(
+            fs::read_to_string(&existing_file).unwrap(),
+            "original safe content\n"
+        );
+
+        // Attempt to write into non-existent directory
+        let missing_dir_target = dir.path.join("does-not-exist").join("doc.md");
+        let err2 = atomic_write_utf8(&missing_dir_target, "abc", LineEnding::Lf);
+        assert!(err2.is_err());
+        assert_eq!(
+            fs::read_to_string(&existing_file).unwrap(),
+            "original safe content\n"
+        );
+    }
+
+    #[test]
+    fn save_all_handles_saved_untitled_and_failed_tabs() {
+        let dir = TestDir::new("save-all");
+        let ok_file = dir.path.join("ok.md");
+        fs::write(&ok_file, "old").unwrap();
+
+        let missing_dir_file = dir.path.join("vanished").join("fail.md");
+
+        let mut ws = WorkspaceState::new();
+        let untitled_id = ws.tabs[0].id;
+        ws.update_tab_content(untitled_id, "unsaved draft".to_string())
+            .unwrap();
+
+        let ok_id = open_file_into_workspace(&mut ws, &ok_file).unwrap();
+        ws.update_tab_content(ok_id, "new saved text".to_string())
+            .unwrap();
+
+        // Add a tab whose parent directory does not exist so save will fail
+        let fail_id = ws.open_loaded_document(
+            missing_dir_file.clone(),
+            "initial".to_string(),
+            LineEnding::Lf,
+        );
+        ws.update_tab_content(fail_id, "changed".to_string())
+            .unwrap();
+
+        let report = save_all_tabs(&mut ws);
+
+        assert_eq!(report.saved.len(), 1);
+        assert_eq!(report.saved[0].tab_id, ok_id);
+        assert_eq!(fs::read_to_string(&ok_file).unwrap(), "new saved text");
+        assert!(!ws.tab(ok_id).unwrap().is_dirty());
+
+        assert_eq!(report.needs_save_as.len(), 1);
+        assert_eq!(report.needs_save_as[0].tab_id, untitled_id);
+        assert!(ws.tab(untitled_id).unwrap().is_dirty());
+
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].tab_id, fail_id);
+        assert!(ws.tab(fail_id).unwrap().is_dirty());
+    }
+}
