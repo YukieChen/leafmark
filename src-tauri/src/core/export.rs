@@ -2,6 +2,7 @@
 //! print-isolated CSS/HTML generation, and headless Chromium/Edge PDF export.
 //! Never inherits the screen dark editor theme; all colors come strictly from validated `ExportStyle`.
 
+use crate::core::assets::inline_local_images_in_html;
 use crate::core::markdown::render_markdown_safe;
 use crate::core::paths::resolve_app_data_dir;
 use crate::core::storage::atomic_write_bytes;
@@ -1253,9 +1254,20 @@ pub fn build_export_html(
     markdown: &str,
     style: &ExportStyle,
 ) -> Result<String, String> {
+    build_export_html_with_base_dir(title, markdown, style, None)
+}
+
+/// Builds a standalone, XSS-safe, print-ready HTML document, optionally inlining safe local
+/// relative images from `base_dir` as `data:` URIs.
+pub fn build_export_html_with_base_dir(
+    title: &str,
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+) -> Result<String, String> {
     let css = build_export_css(style, None)?;
     let safe_title = escape_html(title);
-    let safe_body = render_markdown_safe(markdown);
+    let safe_body = render_markdown_with_base_dir(markdown, base_dir);
 
     Ok(format!(
         r#"<!DOCTYPE html>
@@ -1277,14 +1289,33 @@ pub fn build_export_html(
     ))
 }
 
+fn render_markdown_with_base_dir(markdown: &str, base_dir: Option<&Path>) -> String {
+    let html = render_markdown_safe(markdown);
+    match base_dir {
+        Some(dir) => inline_local_images_in_html(&html, dir),
+        None => html,
+    }
+}
+
 /// Builds scoped HTML & CSS for in-app `@media print` isolated printing.
 pub fn build_print_document(
-    _title: &str,
+    title: &str,
     markdown: &str,
     style: &ExportStyle,
 ) -> Result<PrintDocument, String> {
+    build_print_document_with_base_dir(title, markdown, style, None)
+}
+
+/// Builds scoped HTML & CSS for in-app `@media print`, optionally inlining safe local
+/// relative images from `base_dir` as `data:` URIs.
+pub fn build_print_document_with_base_dir(
+    _title: &str,
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+) -> Result<PrintDocument, String> {
     let css = build_export_css(style, Some("#print-sheet"))?;
-    let html = render_markdown_safe(markdown);
+    let html = render_markdown_with_base_dir(markdown, base_dir);
     Ok(PrintDocument { html, css })
 }
 
@@ -1404,11 +1435,23 @@ pub fn export_markdown_to_pdf(
     style: &ExportStyle,
     output_path: &Path,
 ) -> Result<(), String> {
+    export_markdown_to_pdf_with_base_dir(title, markdown, style, None, output_path)
+}
+
+/// Exports Markdown to PDF using headless Chromium/Edge, optionally inlining safe local
+/// relative images from `base_dir` as `data:` URIs.
+pub fn export_markdown_to_pdf_with_base_dir(
+    title: &str,
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+    output_path: &Path,
+) -> Result<(), String> {
     let browser = discover_browser_binary().ok_or_else(|| {
         "BROWSER_NOT_FOUND: 找不到系統內建的 Microsoft Edge 或 Chrome/Chromium。請改用「列印 (Ctrl+P)」並選擇「另存為 PDF」（已套用白底匯出樣式）。".to_string()
     })?;
 
-    let html = build_export_html(title, markdown, style)?;
+    let html = build_export_html_with_base_dir(title, markdown, style, base_dir)?;
 
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);

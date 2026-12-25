@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod export;
 pub mod markdown;
 pub mod marketplace;

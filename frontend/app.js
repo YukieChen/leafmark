@@ -50,6 +50,8 @@ const DEFAULT_DISPLAY_PREFS = {
 };
 const DEFAULT_PRINT_FONT_FAMILY = '"Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif';
 const DEFAULT_PRINT_CODE_FONT_FAMILY = '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace';
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
 
 const state = {
   workspace: {
@@ -1075,6 +1077,122 @@ function handleShiftTabOutdent(view) {
   return true;
 }
 
+function formatMarkdownImage(relPath) {
+  const path = /[\s()]/.test(relPath) ? `<${relPath}>` : relPath;
+  return `![](${path})`;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      if (commaIdx === -1) {
+        reject(new Error("無法解析圖片 Base64 資料"));
+        return;
+      }
+      resolve(result.slice(commaIdx + 1));
+    };
+    reader.onerror = () => {
+      reject(reader.error || new Error("讀取剪貼簿圖片失敗"));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function insertTextAtCursor(view, text) {
+  if (!view || !text) return;
+  const { from, to } = view.state.selection.main;
+  view.dispatch({
+    changes: { from, to, insert: text },
+    selection: { anchor: from + text.length },
+    scrollIntoView: true,
+  });
+  view.focus();
+}
+
+async function handleImagePaste(file, view) {
+  const tabId = state.workspace.activeTabId;
+  if (tabId == null) {
+    setStatusMessage("請先開啟或建立頁籤後再貼上圖片", true);
+    return;
+  }
+  if (!state.workspace.activeTab?.path) {
+    setStatusMessage("請先存檔（Ctrl+S）後再貼上圖片", true);
+    return;
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    setStatusMessage("圖片大小超過 15 MB 上限", true);
+    return;
+  }
+  try {
+    const dataBase64 = await readFileAsBase64(file);
+    const relPath = await invoke("save_clipboard_image", {
+      tabId,
+      dataBase64,
+      originalName: file.name || null,
+    });
+    if (state.workspace.activeTabId !== tabId) {
+      setStatusMessage(`圖片已存至 ${relPath}，但目前頁籤已切換`);
+      return;
+    }
+    insertTextAtCursor(view, formatMarkdownImage(relPath));
+    setStatusMessage(`已儲存圖片：${relPath}`);
+  } catch (err) {
+    const msg = String(err);
+    if (msg.includes("UNTITLED_TAB:")) {
+      setStatusMessage("請先存檔（Ctrl+S）後再貼上圖片", true);
+    } else {
+      setStatusMessage(`貼上圖片失敗：${msg}`, true);
+    }
+  }
+}
+
+async function handleDroppedImages(imagePaths) {
+  if (!imagePaths || imagePaths.length === 0) return;
+  const tabId = state.workspace.activeTabId;
+  if (tabId == null) {
+    setStatusMessage("請先開啟或建立頁籤後再拖放圖片", true);
+    return;
+  }
+  if (!state.workspace.activeTab?.path) {
+    setStatusMessage("請先存檔（Ctrl+S）後再拖放圖片", true);
+    return;
+  }
+  const inserted = [];
+  const errors = [];
+  for (const sourcePath of imagePaths) {
+    try {
+      const relPath = await invoke("import_dropped_image", {
+        tabId,
+        sourcePath,
+      });
+      inserted.push(formatMarkdownImage(relPath));
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("UNTITLED_TAB:")) {
+        setStatusMessage("請先存檔（Ctrl+S）後再拖放圖片", true);
+        return;
+      }
+      errors.push(msg);
+    }
+  }
+  const tabSwitched = state.workspace.activeTabId !== tabId;
+  if (inserted.length > 0 && !tabSwitched) {
+    insertTextAtCursor(editorView, inserted.join("\n"));
+  }
+  if (errors.length > 0) {
+    setStatusMessage(`部分圖片匯入失敗：${errors[0]}`, true);
+  } else if (inserted.length > 0) {
+    if (tabSwitched) {
+      setStatusMessage("圖片已存至 assets/，但目前頁籤已切換");
+    } else {
+      setStatusMessage(`已插入 ${inserted.length} 張圖片`);
+    }
+  }
+}
+
 function initEditor() {
   if (editorView || !dom.editorHost) return;
 
@@ -1138,6 +1256,22 @@ function initEditor() {
       } else if (update.selectionSet && !suppressEditorChange) {
         updateCursorAndCounts();
       }
+    }),
+    EditorView.domEventHandlers({
+      paste(event, view) {
+        const items = event.clipboardData?.items;
+        if (!items) return false;
+        for (const item of items) {
+          if (item.kind === "file" && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (!file) continue;
+            event.preventDefault();
+            handleImagePaste(file, view);
+            return true;
+          }
+        }
+        return false;
+      },
     }),
     EditorView.contentAttributes.of({
       spellcheck: "false",
@@ -1604,7 +1738,10 @@ function renderOutline(text) {
 async function refreshPreview(markdown) {
   const seq = ++state.renderSeq;
   try {
-    const html = await invoke("render_markdown", { markdown });
+    const html = await invoke("render_markdown", {
+      markdown,
+      tabId: state.workspace.activeTabId,
+    });
     if (seq === state.renderSeq) {
       // Output is strictly sanitized by Rust ammonia::Builder
       dom.preview.innerHTML = html;
@@ -3536,11 +3673,18 @@ async function setupTauriEvents() {
   await listen("tauri://drag-leave", () => {
     dom.dropOverlay.classList.add("hidden");
   });
-  await listen("tauri://drag-drop", (event) => {
+  await listen("tauri://drag-drop", async (event) => {
     dom.dropOverlay.classList.add("hidden");
     const paths = event?.payload?.paths;
     if (Array.isArray(paths) && paths.length > 0) {
-      openFilePaths(paths);
+      const imagePaths = paths.filter((p) => typeof p === "string" && IMAGE_EXT_RE.test(p));
+      const otherPaths = paths.filter((p) => typeof p === "string" && !IMAGE_EXT_RE.test(p));
+      if (otherPaths.length > 0) {
+        await openFilePaths(otherPaths);
+      }
+      if (imagePaths.length > 0) {
+        await handleDroppedImages(imagePaths);
+      }
     }
   });
 

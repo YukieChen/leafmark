@@ -1,7 +1,11 @@
 pub mod core;
 
+use crate::core::assets::{
+    base64_decode, import_image_file_to_assets, inline_local_images_in_html,
+    save_image_bytes_to_assets, MAX_IMAGE_BASE64_LEN, MAX_IMAGE_BYTES,
+};
 use crate::core::export::{
-    build_print_document as core_build_print_document, export_markdown_to_pdf, ExportStyle,
+    build_print_document_with_base_dir, export_markdown_to_pdf_with_base_dir, ExportStyle,
     ExportStyleStore, ExportStylesSnapshot, PrintDocument,
 };
 use crate::core::markdown::render_markdown_safe;
@@ -725,8 +729,71 @@ fn replace_all_documents(
 }
 
 #[tauri::command]
-fn render_markdown(markdown: String) -> String {
-    render_markdown_safe(&markdown)
+fn render_markdown(
+    markdown: String,
+    tab_id: Option<u64>,
+    state: State<'_, AppState>,
+) -> String {
+    let doc_dir = state.workspace.lock().ok().and_then(|ws| {
+        let target_id = tab_id.or(ws.active_tab_id);
+        target_id
+            .and_then(|id| ws.tab(id))
+            .and_then(|tab| tab.path.as_deref())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+    });
+    let html = render_markdown_safe(&markdown);
+    match doc_dir {
+        Some(dir) => inline_local_images_in_html(&html, &dir),
+        None => html,
+    }
+}
+
+#[tauri::command]
+fn save_clipboard_image(
+    tab_id: u64,
+    data_base64: String,
+    original_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if data_base64.is_empty() {
+        return Err("圖片資料為空".to_string());
+    }
+    if data_base64.len() > MAX_IMAGE_BASE64_LEN {
+        return Err(format!(
+            "圖片大小超過上限（最大 {} MB）",
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let doc_path = {
+        let ws = lock_workspace(&state)?;
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        tab.path.clone().ok_or_else(|| {
+            "UNTITLED_TAB: 請先存檔後再貼上圖片，以決定 assets/ 相對路徑".to_string()
+        })?
+    };
+    let bytes = base64_decode(&data_base64)?;
+    save_image_bytes_to_assets(&doc_path, &bytes, original_name.as_deref())
+}
+
+#[tauri::command]
+fn import_dropped_image(
+    tab_id: u64,
+    source_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let doc_path = {
+        let ws = lock_workspace(&state)?;
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        tab.path.clone().ok_or_else(|| {
+            "UNTITLED_TAB: 請先存檔後再拖放圖片，以決定 assets/ 相對路徑".to_string()
+        })?
+    };
+    import_image_file_to_assets(&doc_path, Path::new(&source_path))
 }
 
 #[tauri::command]
@@ -954,13 +1021,18 @@ fn build_print_document(
     style_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<PrintDocument, String> {
-    let (title, markdown) = {
+    let (title, markdown, doc_dir) = {
         let ws = lock_workspace(&state)?;
         let target_id = tab_id.or(ws.active_tab_id);
         let tab = target_id
             .and_then(|id| ws.tab(id))
             .ok_or_else(|| "沒有可列印的文件頁籤".to_string())?;
-        (tab.title.clone(), tab.content.clone())
+        let doc_dir = tab
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        (tab.title.clone(), tab.content.clone(), doc_dir)
     };
     let style = {
         let store = lock_export_styles(&state)?;
@@ -971,7 +1043,7 @@ fn build_print_document(
             _ => store.print_style(),
         }
     };
-    core_build_print_document(&title, &markdown, &style)
+    build_print_document_with_base_dir(&title, &markdown, &style, doc_dir.as_deref())
 }
 
 #[tauri::command]
@@ -1020,12 +1092,17 @@ async fn export_tab_to_pdf(
     output_path: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let (title, markdown) = {
+    let (title, markdown, doc_dir) = {
         let ws = lock_workspace(&state)?;
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        (tab.title.clone(), tab.content.clone())
+        let doc_dir = tab
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        (tab.title.clone(), tab.content.clone(), doc_dir)
     };
     let style = {
         let store = lock_export_styles(&state)?;
@@ -1038,7 +1115,13 @@ async fn export_tab_to_pdf(
     let target_path = PathBuf::from(output_path);
     let result_path = target_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        export_markdown_to_pdf(&title, &markdown, &style, &target_path)
+        export_markdown_to_pdf_with_base_dir(
+            &title,
+            &markdown,
+            &style,
+            doc_dir.as_deref(),
+            &target_path,
+        )
     })
     .await
     .map_err(|e| format!("PDF 匯出執行緒錯誤：{e}"))??;
@@ -1135,6 +1218,8 @@ pub fn run() {
             replace_single,
             replace_all_documents,
             render_markdown,
+            save_clipboard_image,
+            import_dropped_image,
             pick_open_files,
             pick_save_path,
             confirm_close_window,
