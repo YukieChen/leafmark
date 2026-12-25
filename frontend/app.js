@@ -95,6 +95,7 @@ const state = {
 };
 
 let editorView = null;
+let measureRafId = null;
 const lineWrapCompartment = new Compartment();
 let suppressEditorChange = false;
 
@@ -905,9 +906,17 @@ function focusEditor() {
 }
 
 function requestEditorMeasure() {
-  if (editorView) {
-    editorView.requestMeasure();
+  if (!editorView) return;
+  editorView.requestMeasure();
+  if (measureRafId !== null) {
+    cancelAnimationFrame(measureRafId);
   }
+  measureRafId = requestAnimationFrame(() => {
+    measureRafId = null;
+    if (editorView) {
+      editorView.requestMeasure();
+    }
+  });
 }
 
 function setEditorContent(text, { resetScroll = false } = {}) {
@@ -931,6 +940,7 @@ function setEditorContent(text, { resetScroll = false } = {}) {
     editorView.scrollDOM.scrollTop = 0;
     editorView.scrollDOM.scrollLeft = 0;
   }
+  requestEditorMeasure();
 }
 
 function flushPreEnterEdit(currentText) {
@@ -1305,7 +1315,10 @@ function applyDisplayPrefs({ persist = true, immediate = false } = {}) {
     editorView.dispatch({
       effects: lineWrapCompartment.reconfigure(prefs.wordWrap ? EditorView.lineWrapping : []),
     });
-    editorView.requestMeasure();
+    if (prefs.wordWrap) {
+      editorView.scrollDOM.scrollLeft = 0;
+    }
+    requestEditorMeasure();
   }
 }
 

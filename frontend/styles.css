@@ -743,6 +743,17 @@ body {
   text-indent: -4ch;
 }
 
+/* Prevent Chromium double negative text-indent on inline-block placeholder and
+   coordsAtPos(0) cursor shift into the left gutter. */
+.editor-pane:not(.no-wrap) .cm-line:has(.cm-placeholder) {
+  padding-left: 16px;
+  text-indent: 0;
+}
+
+.editor-pane:not(.no-wrap) .cm-line .cm-placeholder {
+  text-indent: 0;
+}
+
 .editor-pane.no-wrap .cm-line {
   padding-left: 16px;
   padding-right: 16px;
