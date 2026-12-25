@@ -191,6 +191,46 @@ pub fn atomic_write_utf8(
     Ok(())
 }
 
+/// Atomically write raw bytes to `path`, creating parent directories if needed.
+/// Writes to a unique temp file in the same directory, flushes + `sync_all()`,
+/// closes the handle, and atomically replaces the target file.
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
+
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to write output file '{}': {e}",
+            path.display()
+        ));
+    }
+
+    if let Err(e) = rename_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically replace '{}': {e}",
+            path.display()
+        ));
+    }
+
+    Ok(())
+}
+
 /// Open a file into the workspace, deduplicating by normalized path before reading disk.
 pub fn open_file_into_workspace(ws: &mut WorkspaceState, path: &Path) -> Result<u64, String> {
     if let Some(existing_id) = ws.find_tab_by_path(path) {

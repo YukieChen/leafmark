@@ -3,11 +3,13 @@
 //! Never inherits the screen dark editor theme; all colors come strictly from validated `ExportStyle`.
 
 use crate::core::markdown::render_markdown_safe;
+use crate::core::paths::resolve_app_data_dir;
+use crate::core::storage::atomic_write_bytes;
 use crate::core::syntax::escape_html;
 use crate::core::theme::{strip_jsonc, validate_css_hex};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -529,16 +531,14 @@ pub struct ExportStyleStore {
 
 impl ExportStyleStore {
     pub fn default_dir() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("leafmark")
+        resolve_app_data_dir()
     }
 
     pub fn load_default() -> Self {
-        Self::load_from_dir(Self::default_dir())
+        Self::load_in_dir(Self::default_dir())
     }
 
-    pub fn load_from_dir(base_dir: PathBuf) -> Self {
+    pub fn load_in_dir(base_dir: PathBuf) -> Self {
         let styles_dir = base_dir.join(EXPORT_STYLES_SUBDIR);
         let state_path = base_dir.join(EXPORT_STATE_FILE);
         let mut store = Self {
@@ -551,6 +551,10 @@ impl ExportStyleStore {
         };
         store.reload_from_disk();
         store
+    }
+
+    pub fn load_from_dir(base_dir: PathBuf) -> Self {
+        Self::load_in_dir(base_dir)
     }
 
     pub fn styles_dir(&self) -> &Path {
@@ -1367,64 +1371,6 @@ fn path_to_file_url(path: &Path) -> String {
         }
     }
     encoded
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
-
-    let pid = std::process::id();
-    let (tmp_path, mut tmp_file) = (|| -> Result<(PathBuf, fs::File), String> {
-        for _ in 0..64 {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".leafmark-export-{pid}-{seq}.tmp"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => return Ok((candidate, file)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to create temp file in '{}': {e}",
-                        parent.display()
-                    ));
-                }
-            }
-        }
-        Err("Failed to allocate unique temporary file".to_string())
-    })()?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        tmp_file.write_all(bytes)?;
-        tmp_file.flush()?;
-        tmp_file.sync_all()?;
-        Ok(())
-    })();
-    drop(tmp_file);
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to write output file '{}': {e}",
-            path.display()
-        ));
-    }
-
-    if let Err(e) = crate::core::storage::rename_atomic(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to atomically replace '{}': {e}",
-            path.display()
-        ));
-    }
-
-    Ok(())
 }
 
 fn drain_stderr_capped(mut stderr: ChildStderr, max_bytes: usize) -> String {

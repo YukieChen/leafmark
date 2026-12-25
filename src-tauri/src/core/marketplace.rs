@@ -1,5 +1,7 @@
 //! VS Code Marketplace Gallery API client and persistent `ThemeStore`.
 
+use crate::core::paths::resolve_app_data_dir;
+use crate::core::storage::atomic_write_bytes;
 use crate::core::theme::{
     builtin_dark_theme, builtin_light_theme, load_theme_from_json_bytes,
     load_themes_from_vsix_bytes, LeafmarkTheme,
@@ -7,7 +9,6 @@ use crate::core::theme::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -340,17 +341,14 @@ pub struct ThemeStore {
 
 impl ThemeStore {
     pub fn default_dir() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("leafmark")
-            .join("themes")
+        resolve_app_data_dir().join("themes")
     }
 
     pub fn load_default() -> Self {
-        Self::load_from_dir(Self::default_dir())
+        Self::load_in_dir(Self::default_dir())
     }
 
-    pub fn load_from_dir(dir: PathBuf) -> Self {
+    pub fn load_in_dir(dir: PathBuf) -> Self {
         let state_path = dir.join("themes.json");
         let persisted = fs::read_to_string(&state_path)
             .ok()
@@ -376,10 +374,11 @@ impl ThemeStore {
         store
     }
 
-    fn persist(&self) -> Result<(), String> {
-        fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("Failed to create themes dir {}: {e}", self.dir.display()))?;
+    pub fn load_from_dir(dir: PathBuf) -> Self {
+        Self::load_in_dir(dir)
+    }
 
+    fn persist(&self) -> Result<(), String> {
         let state = PersistedThemeState {
             active_theme_id: Some(self.active_theme_id.clone()),
             installed: self.installed.clone(),
@@ -387,18 +386,8 @@ impl ThemeStore {
         let json = serde_json::to_vec_pretty(&state)
             .map_err(|e| format!("Failed to serialize theme state: {e}"))?;
 
-        let tmp_path = self.dir.join("themes.json.tmp");
         let target_path = self.dir.join("themes.json");
-        {
-            let mut f = fs::File::create(&tmp_path)
-                .map_err(|e| format!("Failed to write temp theme file: {e}"))?;
-            f.write_all(&json)
-                .and_then(|_| f.sync_all())
-                .map_err(|e| format!("Failed to flush temp theme file: {e}"))?;
-        }
-        fs::rename(&tmp_path, &target_path)
-            .map_err(|e| format!("Failed to replace theme state file: {e}"))?;
-        Ok(())
+        atomic_write_bytes(&target_path, &json)
     }
 
     fn find_theme(&self, theme_id: &str) -> Option<LeafmarkTheme> {

@@ -60,6 +60,7 @@ const state = {
   exportModalOpen: false,
   displayModalOpen: false,
   displayPrefs: { ...DEFAULT_DISPLAY_PREFS },
+  displayPrefsUserMutationSeq: 0,
   exportStyles: [],
   activeExportStyleId: "default",
   printStyleId: "print-bw",
@@ -1137,7 +1138,45 @@ function loadDisplayPrefs() {
   }
 }
 
-function saveDisplayPrefs() {
+let displayPrefsSaveTimer = null;
+
+function toBackendFontValue(fontFamily, defaultStack) {
+  if (typeof fontFamily !== "string") return "system";
+  const trimmed = fontFamily.trim();
+  if (!trimmed || trimmed === "system" || trimmed === defaultStack) return "system";
+  return safeCssFontFamily(trimmed) || "system";
+}
+
+function fromBackendFontValue(fontValue, defaultStack) {
+  if (typeof fontValue !== "string") return defaultStack;
+  const trimmed = fontValue.trim();
+  if (!trimmed || trimmed === "system") return defaultStack;
+  return safeCssFontFamily(trimmed) || defaultStack;
+}
+
+function toBackendDisplayPrefs(prefs) {
+  return {
+    wordWrap: Boolean(prefs.wordWrap),
+    zoom: Math.round(clampNumber(prefs.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent)),
+    editorFont: toBackendFontValue(prefs.editorFontFamily, DEFAULT_DISPLAY_PREFS.editorFontFamily),
+    editorFontSizePx: Math.round(clampNumber(prefs.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
+    previewFont: toBackendFontValue(prefs.previewFontFamily, DEFAULT_DISPLAY_PREFS.previewFontFamily),
+    previewFontSizePx: Math.round(clampNumber(prefs.previewFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.previewFontSizePx)),
+  };
+}
+
+function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS) {
+  return {
+    wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
+    zoomPercent: Math.round(clampNumber(backendPrefs.zoom, 70, 220, basePrefs.zoomPercent) / 10) * 10,
+    editorFontFamily: fromBackendFontValue(backendPrefs.editorFont, DEFAULT_DISPLAY_PREFS.editorFontFamily),
+    editorFontSizePx: Math.round(clampNumber(backendPrefs.editorFontSizePx, 11, 28, basePrefs.editorFontSizePx)),
+    previewFontFamily: fromBackendFontValue(backendPrefs.previewFont, DEFAULT_DISPLAY_PREFS.previewFontFamily),
+    previewFontSizePx: Math.round(clampNumber(backendPrefs.previewFontSizePx, 11, 28, basePrefs.previewFontSizePx)),
+  };
+}
+
+function saveDisplayPrefsCache() {
   try {
     localStorage.setItem(DISPLAY_PREFS_KEY, JSON.stringify(state.displayPrefs));
   } catch {
@@ -1145,7 +1184,65 @@ function saveDisplayPrefs() {
   }
 }
 
-function applyDisplayPrefs({ persist = true } = {}) {
+function persistDisplayPrefsToBackend(prefs, { immediate = false } = {}) {
+  const send = () => {
+    invoke("save_display_prefs", { prefs: toBackendDisplayPrefs(prefs) }).catch((err) => {
+      console.warn("Failed to persist display prefs to preferences.json:", err);
+    });
+  };
+  if (displayPrefsSaveTimer !== null) {
+    clearTimeout(displayPrefsSaveTimer);
+    displayPrefsSaveTimer = null;
+  }
+  if (immediate) {
+    send();
+    return;
+  }
+  displayPrefsSaveTimer = setTimeout(() => {
+    displayPrefsSaveTimer = null;
+    send();
+  }, 150);
+}
+
+async function syncDisplayPrefsFromBackend() {
+  const seqBefore = state.displayPrefsUserMutationSeq;
+  try {
+    const res = await invoke("get_display_prefs");
+    if (!res || typeof res !== "object") return;
+    if (state.displayPrefsUserMutationSeq !== seqBefore) {
+      persistDisplayPrefsToBackend(state.displayPrefs, { immediate: true });
+      return;
+    }
+    if (res.exists && res.prefs) {
+      state.displayPrefs = fromBackendDisplayPrefs(res.prefs, state.displayPrefs);
+      saveDisplayPrefsCache();
+      applyDisplayPrefs({ persist: false });
+      if (state.displayModalOpen) {
+        fillDisplaySettingsForm();
+      }
+    } else {
+      persistDisplayPrefsToBackend(state.displayPrefs, { immediate: true });
+    }
+  } catch (err) {
+    console.warn("Failed to sync display prefs from backend:", err);
+  }
+}
+
+function saveDisplayPrefs({ immediate = false } = {}) {
+  state.displayPrefsUserMutationSeq += 1;
+  saveDisplayPrefsCache();
+  persistDisplayPrefsToBackend(state.displayPrefs, { immediate });
+}
+
+function flushDisplayPrefsSave() {
+  if (displayPrefsSaveTimer !== null) {
+    clearTimeout(displayPrefsSaveTimer);
+    displayPrefsSaveTimer = null;
+    persistDisplayPrefsToBackend(state.displayPrefs, { immediate: true });
+  }
+}
+
+function applyDisplayPrefs({ persist = true, immediate = false } = {}) {
   const prefs = state.displayPrefs;
   const scale = prefs.zoomPercent / 100;
   const editorFontSize = `${(prefs.editorFontSizePx * scale).toFixed(2)}px`;
@@ -1165,7 +1262,7 @@ function applyDisplayPrefs({ persist = true } = {}) {
     dom.statusZoom.textContent = `${prefs.zoomPercent}%`;
   }
   if (persist) {
-    saveDisplayPrefs();
+    saveDisplayPrefs({ immediate });
   }
   if (editorView) {
     editorView.dispatch({
@@ -1178,14 +1275,14 @@ function applyDisplayPrefs({ persist = true } = {}) {
 function setWordWrap(enabled) {
   state.displayPrefs.wordWrap = Boolean(enabled);
   if (dom.dsWordWrap) dom.dsWordWrap.checked = state.displayPrefs.wordWrap;
-  applyDisplayPrefs();
+  applyDisplayPrefs({ immediate: true });
 }
 
-function setZoomPercent(nextPercent) {
+function setZoomPercent(nextPercent, { immediate = false } = {}) {
   const clamped = Math.max(70, Math.min(220, Math.round(nextPercent / 10) * 10));
   state.displayPrefs.zoomPercent = clamped;
   if (dom.dsZoomPercent) dom.dsZoomPercent.value = String(clamped);
-  applyDisplayPrefs();
+  applyDisplayPrefs({ immediate });
   setStatusMessage(`縮放：${clamped}%`, false, 1800);
 }
 
@@ -1227,6 +1324,7 @@ function openDisplayModal() {
 }
 
 function closeDisplayModal() {
+  flushDisplayPrefsSave();
   state.displayModalOpen = false;
   dom.displayModalBackdrop.classList.add("hidden");
   focusEditor();
@@ -2606,7 +2704,7 @@ function setupShortcuts() {
     }
     if (mod && !e.altKey && (e.key === "0" || e.code === "Numpad0")) {
       e.preventDefault();
-      setZoomPercent(100);
+      setZoomPercent(100, { immediate: true });
       return;
     }
 
@@ -2692,6 +2790,7 @@ async function setupTauriEvents() {
     state.closeRequestInFlight = true;
 
     try {
+      flushDisplayPrefsSave();
       await flushPendingEdit();
       let dirtyTitles = Array.isArray(event?.payload) ? event.payload : [];
       try {
@@ -2765,7 +2864,7 @@ function bindUI() {
   dom.btnDisplayReset.addEventListener("click", () => {
     state.displayPrefs = { ...DEFAULT_DISPLAY_PREFS };
     fillDisplaySettingsForm();
-    applyDisplayPrefs();
+    applyDisplayPrefs({ immediate: true });
     setDisplayStatus("已恢復預設顯示設定");
   });
   dom.dsEditorFont.addEventListener("input", () => {
@@ -2801,7 +2900,7 @@ function bindUI() {
     applyDisplayPrefs();
   });
   dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
-  dom.statusZoom.addEventListener("click", () => setZoomPercent(100));
+  dom.statusZoom.addEventListener("click", () => setZoomPercent(100, { immediate: true }));
 
   const onZoomWheel = (e) => {
     if (!e.ctrlKey && !e.metaKey) return;
@@ -2987,6 +3086,7 @@ function bindUI() {
   // Prevent default browser file drop navigation
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("drop", (e) => e.preventDefault());
+  window.addEventListener("beforeunload", () => flushDisplayPrefsSave());
 }
 
 async function bootstrap() {
@@ -2998,6 +3098,7 @@ async function bootstrap() {
   setupSplitter();
   setupShortcuts();
   await initTheme();
+  await syncDisplayPrefsFromBackend();
   await setupTauriEvents();
 
   try {

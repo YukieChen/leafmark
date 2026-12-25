@@ -10,6 +10,8 @@ use crate::core::marketplace::{
     MarketplaceThemeSummary, ThemeStore,
 };
 use crate::core::model::{CloseTabOutcome, WorkspaceSnapshot, WorkspaceState};
+use crate::core::paths::resolve_app_data_dir;
+use crate::core::prefs::{DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore};
 use crate::core::search::{
     replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
 };
@@ -29,6 +31,7 @@ pub struct AppState {
     pub workspace: Mutex<WorkspaceState>,
     pub themes: Mutex<ThemeStore>,
     pub export_styles: Mutex<ExportStyleStore>,
+    pub display_prefs: Mutex<DisplayPrefsStore>,
     pub allow_close: AtomicBool,
 }
 
@@ -40,10 +43,12 @@ impl Default for AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        let data_dir = resolve_app_data_dir();
         Self {
             workspace: Mutex::new(WorkspaceState::new()),
-            themes: Mutex::new(ThemeStore::load_default()),
-            export_styles: Mutex::new(ExportStyleStore::load_default()),
+            themes: Mutex::new(ThemeStore::load_in_dir(data_dir.join("themes"))),
+            export_styles: Mutex::new(ExportStyleStore::load_in_dir(data_dir.clone())),
+            display_prefs: Mutex::new(DisplayPrefsStore::load_in_dir(data_dir)),
             allow_close: AtomicBool::new(false),
         }
     }
@@ -74,6 +79,30 @@ fn lock_export_styles<'a>(
         .export_styles
         .lock()
         .map_err(|_| "Export style store lock poisoned".to_string())
+}
+
+fn lock_display_prefs<'a>(
+    state: &'a State<'_, AppState>,
+) -> Result<std::sync::MutexGuard<'a, DisplayPrefsStore>, String> {
+    state
+        .display_prefs
+        .lock()
+        .map_err(|_| "Display prefs store lock poisoned".to_string())
+}
+
+#[tauri::command]
+fn get_display_prefs(state: State<'_, AppState>) -> Result<DisplayPrefsResponse, String> {
+    let store = lock_display_prefs(&state)?;
+    Ok(store.get())
+}
+
+#[tauri::command]
+fn save_display_prefs(
+    prefs: DisplayPrefs,
+    state: State<'_, AppState>,
+) -> Result<DisplayPrefs, String> {
+    let mut store = lock_display_prefs(&state)?;
+    store.save(prefs)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -742,6 +771,8 @@ pub fn run() {
             build_print_document,
             pick_export_pdf_path,
             export_tab_to_pdf,
+            get_display_prefs,
+            save_display_prefs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running leafmark");
