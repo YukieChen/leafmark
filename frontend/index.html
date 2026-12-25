@@ -56,6 +56,9 @@
       </div>
 
       <div class="toolbar-group">
+        <button id="btn-theme-manager" class="tb-btn" type="button" title="主題管理（Bear Theme / VS Code Marketplace）" aria-label="開啟主題管理">
+          <span class="tb-icon">🎨</span><span>主題</span>
+        </button>
         <button id="btn-theme" class="tb-btn icon-only" type="button" title="切換深淺色主題" aria-label="切換深淺色主題">
           🌙
         </button>
@@ -122,15 +125,18 @@
       <!-- Editor Pane -->
       <section id="editor-pane" class="pane editor-pane" aria-label="Markdown 編輯器">
         <div id="line-numbers" class="line-numbers" aria-hidden="true">1</div>
-        <textarea
-          id="editor"
-          class="editor-textarea"
-          spellcheck="false"
-          autocapitalize="off"
-          autocomplete="off"
-          autocorrect="off"
-          placeholder="在此輸入 Markdown 內容..."
-        ></textarea>
+        <div class="editor-stack">
+          <pre id="editor-highlight" class="editor-highlight" aria-hidden="true"><code id="editor-highlight-code"></code></pre>
+          <textarea
+            id="editor"
+            class="editor-textarea"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            placeholder="在此輸入 Markdown 內容..."
+          ></textarea>
+        </div>
       </section>
 
       <!-- Draggable Splitter -->
@@ -162,6 +168,48 @@
     <div class="drop-overlay-box">
       <div class="drop-overlay-icon">📄</div>
       <div class="drop-overlay-text">放開以在 leafmark 中開啟檔案</div>
+    </div>
+  </div>
+
+  <!-- Theme Manager Modal -->
+  <div id="theme-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="theme-modal-title">
+    <div class="modal-card theme-modal-card">
+      <div class="theme-modal-header">
+        <h3 id="theme-modal-title" class="modal-title">主題管理（VS Code 主題相容）</h3>
+        <button id="btn-close-theme-modal" class="mini-btn close-x" type="button" title="關閉 (Esc)" aria-label="關閉主題管理">×</button>
+      </div>
+
+      <div class="theme-section">
+        <div class="theme-section-title">已安裝主題</div>
+        <div id="theme-installed-list" class="theme-installed-list"></div>
+      </div>
+
+      <div class="theme-section">
+        <div class="theme-section-title">一鍵安裝推薦主題</div>
+        <div class="theme-quick-row">
+          <div class="theme-quick-info">
+            <strong>Bear Theme</strong>
+            <span class="theme-meta">dahong.theme-bear · VS Code Marketplace</span>
+          </div>
+          <button id="btn-install-bear" class="action-btn primary" type="button">安裝並套用 Bear Theme</button>
+        </div>
+      </div>
+
+      <div class="theme-section">
+        <div class="theme-section-title">VS Code Marketplace 搜尋或直接安裝</div>
+        <div class="theme-input-row">
+          <input id="theme-market-query" class="search-field theme-field" type="text" placeholder="搜尋關鍵字，或貼上 publisher.name / Marketplace 網址..." autocomplete="off" spellcheck="false" />
+          <button id="btn-theme-search" class="action-btn" type="button">搜尋</button>
+          <button id="btn-theme-direct-install" class="action-btn primary" type="button">依 ID/網址安裝</button>
+        </div>
+        <div id="theme-status" class="theme-status hidden" role="status"></div>
+        <div id="theme-market-results" class="theme-market-results hidden"></div>
+      </div>
+
+      <div class="theme-modal-footer">
+        <button id="btn-import-theme-file" class="action-btn" type="button">匯入本機 .vsix / .json 檔案</button>
+        <button id="btn-theme-done" class="action-btn" type="button">完成</button>
+      </div>
     </div>
   </div>
 

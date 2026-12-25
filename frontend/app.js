@@ -19,6 +19,9 @@ const state = {
   },
   viewMode: "split", // "edit" | "split" | "preview"
   theme: "light",
+  themes: [],
+  activeTheme: null,
+  themeModalOpen: false,
   splitRatio: 0.5,
   searchOpen: false,
   searchOptions: {
@@ -53,6 +56,7 @@ const dom = {
   btnUndo: document.getElementById("btn-undo"),
   btnRedo: document.getElementById("btn-redo"),
   btnSearch: document.getElementById("btn-search"),
+  btnThemeManager: document.getElementById("btn-theme-manager"),
   btnTheme: document.getElementById("btn-theme"),
   modeButtons: Array.from(document.querySelectorAll(".seg-btn[data-mode]")),
 
@@ -82,6 +86,8 @@ const dom = {
   btnEmptyOpen: document.getElementById("btn-empty-open"),
   editorPane: document.getElementById("editor-pane"),
   lineNumbers: document.getElementById("line-numbers"),
+  editorHighlight: document.getElementById("editor-highlight"),
+  editorHighlightCode: document.getElementById("editor-highlight-code"),
   editor: document.getElementById("editor"),
   splitter: document.getElementById("splitter"),
   previewPane: document.getElementById("preview-pane"),
@@ -94,6 +100,17 @@ const dom = {
   statusEol: document.getElementById("status-eol"),
 
   dropOverlay: document.getElementById("drop-overlay"),
+  themeModalBackdrop: document.getElementById("theme-modal-backdrop"),
+  btnCloseThemeModal: document.getElementById("btn-close-theme-modal"),
+  btnThemeDone: document.getElementById("btn-theme-done"),
+  themeInstalledList: document.getElementById("theme-installed-list"),
+  btnInstallBear: document.getElementById("btn-install-bear"),
+  themeMarketQuery: document.getElementById("theme-market-query"),
+  btnThemeSearch: document.getElementById("btn-theme-search"),
+  btnThemeDirectInstall: document.getElementById("btn-theme-direct-install"),
+  themeStatus: document.getElementById("theme-status"),
+  themeMarketResults: document.getElementById("theme-market-results"),
+  btnImportThemeFile: document.getElementById("btn-import-theme-file"),
   modalBackdrop: document.getElementById("modal-backdrop"),
   modalTitle: document.getElementById("modal-title"),
   modalBody: document.getElementById("modal-body"),
@@ -125,6 +142,104 @@ function setStatusMessage(msg, isError = false, autoClearMs = 4500) {
   }
 }
 
+const SAFE_HEX_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+function safeCssColor(val) {
+  return typeof val === "string" && SAFE_HEX_RE.test(val) ? val : null;
+}
+
+function setCssVar(name, val) {
+  const safe = safeCssColor(val);
+  if (safe) {
+    document.documentElement.style.setProperty(name, safe);
+  }
+}
+
+function toTranslucentSelection(val) {
+  const safe = safeCssColor(val);
+  if (!safe) return null;
+  let hex = safe.slice(1);
+  if (hex.length === 3) {
+    hex = hex
+      .split("")
+      .map((c) => c + c)
+      .join("");
+  } else if (hex.length === 4) {
+    hex = hex
+      .split("")
+      .map((c) => c + c)
+      .join("");
+  }
+  if (hex.length === 6) {
+    return `#${hex}5c`;
+  }
+  if (hex.length === 8) {
+    const alpha = parseInt(hex.slice(6, 8), 16);
+    if (alpha > 0x73) {
+      return `#${hex.slice(0, 6)}66`;
+    }
+    return `#${hex}`;
+  }
+  return safe;
+}
+
+function applyLeafmarkTheme(theme) {
+  if (!theme || !theme.ui || !theme.syntax) return;
+  state.activeTheme = theme;
+  state.theme = theme.isDark ? "dark" : "light";
+  document.documentElement.dataset.theme = state.theme;
+  dom.btnTheme.textContent = state.theme === "dark" ? "☀️" : "🌙";
+
+  const u = theme.ui;
+  setCssVar("--bg", u.bg);
+  setCssVar("--bg-elevated", u.bgElevated);
+  setCssVar("--bg-tab-bar", u.bgTabBar);
+  setCssVar("--bg-tab-active", u.bgTabActive);
+  setCssVar("--bg-active", u.bgTabActive);
+  setCssVar("--bg-hover", u.bgHover);
+  setCssVar("--border", u.border);
+  setCssVar("--border-subtle", u.border);
+  setCssVar("--text", u.fg);
+  setCssVar("--text-muted", u.fgMuted);
+  setCssVar("--text-subtle", u.fgGutter);
+  setCssVar("--accent", u.accent);
+  setCssVar("--accent-hover", u.accent);
+  setCssVar("--accent-fg", u.accentFg);
+  setCssVar("--selection-bg", toTranslucentSelection(u.selection));
+  setCssVar("--match-bg", u.matchBg);
+  setCssVar("--match-active-bg", u.matchActiveBg);
+  setCssVar("--code-bg", u.codeBg);
+
+  const s = theme.syntax;
+  setCssVar("--tok-md-heading", s.heading?.foreground);
+  document.documentElement.style.setProperty(
+    "--tok-md-bold-weight",
+    s.heading?.bold ? "700" : "600"
+  );
+  setCssVar("--tok-md-bold", s.bold?.foreground);
+  setCssVar("--tok-md-italic", s.italic?.foreground);
+  setCssVar("--tok-md-inline-code", s.inlineCode?.foreground);
+  setCssVar("--tok-md-code-block", s.codeBlock?.foreground);
+  setCssVar("--tok-md-quote", s.quote?.foreground);
+  setCssVar("--tok-md-list", s.listMarker?.foreground);
+  setCssVar("--tok-md-link", s.link?.foreground);
+  setCssVar("--tok-md-link-url", s.linkUrl?.foreground);
+  setCssVar("--tok-md-punct", s.punctuation?.foreground);
+  setCssVar("--tok-md-strike", s.strikethrough?.foreground);
+
+  setCssVar("--tok-code-comment", s.comment?.foreground);
+  setCssVar("--tok-code-string", s.string?.foreground);
+  setCssVar("--tok-code-keyword", s.keyword?.foreground);
+  setCssVar("--tok-code-function", s.function?.foreground);
+  setCssVar("--tok-code-number", s.number?.foreground);
+  setCssVar("--tok-code-type", s.typeName?.foreground);
+  setCssVar("--tok-code-variable", s.variable?.foreground);
+  setCssVar("--tok-code-operator", s.operator?.foreground);
+  setCssVar("--tok-code-tag", s.tag?.foreground);
+  setCssVar("--tok-code-attr", s.attribute?.foreground);
+  setCssVar("--tok-code-prop", s.property?.foreground);
+}
+
 function applyTheme(theme) {
   state.theme = theme === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = state.theme;
@@ -136,7 +251,20 @@ function applyTheme(theme) {
   }
 }
 
-function initTheme() {
+async function initTheme() {
+  try {
+    const [themes, active] = await Promise.all([
+      invoke("list_themes"),
+      invoke("get_active_theme"),
+    ]);
+    state.themes = Array.isArray(themes) ? themes : [];
+    if (active) {
+      applyLeafmarkTheme(active);
+      return;
+    }
+  } catch {
+    // Fall back to local preference if backend unavailable
+  }
   let saved = null;
   try {
     saved = localStorage.getItem("leafmark.theme");
@@ -150,6 +278,333 @@ function initTheme() {
   } else {
     applyTheme("light");
   }
+}
+
+function setThemeStatus(msg, isError = false) {
+  if (!msg) {
+    dom.themeStatus.textContent = "";
+    dom.themeStatus.classList.add("hidden");
+    dom.themeStatus.classList.remove("error");
+    return;
+  }
+  dom.themeStatus.textContent = msg;
+  dom.themeStatus.classList.toggle("error", Boolean(isError));
+  dom.themeStatus.classList.remove("hidden");
+}
+
+function renderInstalledThemes() {
+  dom.themeInstalledList.textContent = "";
+  const activeId = state.activeTheme?.id;
+  for (const theme of state.themes) {
+    const card = document.createElement("div");
+    card.className = "theme-card" + (theme.id === activeId ? " active" : "");
+    card.title = theme.extensionId ? `${theme.label} (${theme.extensionId})` : theme.label;
+
+    const swatch = document.createElement("span");
+    swatch.className = "theme-swatch";
+    const bg = safeCssColor(theme.ui?.bg) || "#ffffff";
+    const accent = safeCssColor(theme.ui?.accent) || "#0f766e";
+    swatch.style.background = `linear-gradient(135deg, ${bg} 50%, ${accent} 50%)`;
+    card.appendChild(swatch);
+
+    const info = document.createElement("div");
+    info.className = "theme-card-info";
+    const nameEl = document.createElement("div");
+    nameEl.className = "theme-card-name";
+    nameEl.textContent = theme.label;
+    info.appendChild(nameEl);
+    const srcEl = document.createElement("div");
+    srcEl.className = "theme-card-source";
+    srcEl.textContent =
+      theme.source === "builtin"
+        ? "內建"
+        : theme.source === "marketplace"
+          ? "Marketplace"
+          : "本機匯入";
+    info.appendChild(srcEl);
+    card.appendChild(info);
+
+    if (theme.source !== "builtin") {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "theme-del-btn";
+      delBtn.textContent = "×";
+      delBtn.title = `刪除 ${theme.label}`;
+      delBtn.setAttribute("aria-label", `刪除 ${theme.label}`);
+      delBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        try {
+          const res = await invoke("delete_theme", { themeId: theme.id });
+          state.themes = res.themes;
+          applyLeafmarkTheme(res.activeTheme);
+          renderInstalledThemes();
+          setThemeStatus(`已刪除主題「${theme.label}」`);
+        } catch (err) {
+          setThemeStatus(`刪除失敗：${err}`, true);
+        }
+      });
+      card.appendChild(delBtn);
+    }
+
+    card.addEventListener("click", async () => {
+      try {
+        const applied = await invoke("set_active_theme", { themeId: theme.id });
+        applyLeafmarkTheme(applied);
+        renderInstalledThemes();
+        setThemeStatus(`已套用主題「${applied.label}」`);
+      } catch (err) {
+        setThemeStatus(`套用主題失敗：${err}`, true);
+      }
+    });
+
+    dom.themeInstalledList.appendChild(card);
+  }
+}
+
+async function openThemeModal() {
+  state.themeModalOpen = true;
+  setThemeStatus("");
+  dom.themeModalBackdrop.classList.remove("hidden");
+  try {
+    state.themes = await invoke("list_themes");
+  } catch {
+    // keep existing list
+  }
+  renderInstalledThemes();
+  dom.themeMarketQuery.focus();
+}
+
+function closeThemeModal() {
+  state.themeModalOpen = false;
+  dom.themeModalBackdrop.classList.add("hidden");
+  dom.editor.focus();
+}
+
+async function installMarketplaceExtension(input, labelHint = null) {
+  const target = (input || "").trim();
+  if (!target) {
+    setThemeStatus("請輸入擴充套件 ID 或 Marketplace 網址", true);
+    return;
+  }
+  setThemeStatus(`正在下載並解析 ${labelHint || target}...`);
+  try {
+    const res = await invoke("install_marketplace_theme", { input: target });
+    state.themes = res.themes;
+    applyLeafmarkTheme(res.activeTheme);
+    renderInstalledThemes();
+    setThemeStatus(
+      `已安裝 ${res.installed.length} 套主題，並套用「${res.activeTheme.label}」`
+    );
+  } catch (err) {
+    setThemeStatus(`安裝失敗：${err}`, true);
+  }
+}
+
+function formatInstalls(count) {
+  if (!count) return "";
+  if (count >= 1000000) return `${(count / 1000000).toFixed(1)}M`;
+  if (count >= 1000) return `${(count / 1000).toFixed(1)}K`;
+  return String(count);
+}
+
+async function handleThemeSearch() {
+  const query = dom.themeMarketQuery.value.trim();
+  setThemeStatus("搜尋 VS Code Marketplace 中...");
+  dom.themeMarketResults.textContent = "";
+  dom.themeMarketResults.classList.add("hidden");
+  try {
+    const results = await invoke("search_marketplace_themes", { query });
+    if (!results || results.length === 0) {
+      setThemeStatus("找不到符合的主題套件");
+      return;
+    }
+    setThemeStatus(`找到 ${results.length} 個主題套件`);
+    const frag = document.createDocumentFragment();
+    for (const item of results) {
+      const row = document.createElement("div");
+      row.className = "market-item";
+
+      const info = document.createElement("div");
+      info.className = "market-item-info";
+      const title = document.createElement("div");
+      title.className = "market-item-title";
+      const installs = formatInstalls(item.installCount);
+      title.textContent = `${item.displayName} (${item.publisher})${installs ? " · " + installs : ""}`;
+      info.appendChild(title);
+
+      const desc = document.createElement("div");
+      desc.className = "market-item-desc";
+      desc.textContent = item.shortDescription || item.extensionId;
+      info.appendChild(desc);
+      row.appendChild(info);
+
+      const installBtn = document.createElement("button");
+      installBtn.type = "button";
+      installBtn.className = "action-btn primary";
+      installBtn.textContent = "安裝";
+      installBtn.addEventListener("click", () =>
+        installMarketplaceExtension(item.extensionId, item.displayName)
+      );
+      row.appendChild(installBtn);
+
+      frag.appendChild(row);
+    }
+    dom.themeMarketResults.appendChild(frag);
+    dom.themeMarketResults.classList.remove("hidden");
+  } catch (err) {
+    setThemeStatus(`搜尋失敗：${err}`, true);
+  }
+}
+
+async function handleImportThemeFile() {
+  try {
+    const path = await invoke("pick_theme_file");
+    if (!path) return;
+    setThemeStatus("正在匯入主題檔案...");
+    const res = await invoke("import_theme_file", { path });
+    state.themes = res.themes;
+    applyLeafmarkTheme(res.activeTheme);
+    renderInstalledThemes();
+    setThemeStatus(
+      `已匯入 ${res.installed.length} 套主題，並套用「${res.activeTheme.label}」`
+    );
+  } catch (err) {
+    setThemeStatus(`匯入失敗：${err}`, true);
+  }
+}
+
+// ---------- Editor Real-Time Markdown Syntax Highlighting ----------
+
+const CODE_KEYWORDS_RE =
+  /^(?:fn|let|mut|pub|struct|enum|impl|trait|use|mod|match|if|else|for|while|loop|return|const|async|await|def|class|import|from|try|except|with|function|var|export|default|interface|type|new|true|false|null|None|True|False|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|AND|OR|NOT)$/;
+
+function highlightCodeLine(line, lang) {
+  const lower = (lang || "").toLowerCase();
+  const commentPrefix =
+    lower === "py" || lower === "python" || lower === "sh" || lower === "bash" || lower === "yaml" || lower === "yml" || lower === "toml"
+      ? "#"
+      : lower === "sql"
+        ? "--"
+        : "//";
+  const trimmed = line.trimStart();
+  if (commentPrefix && trimmed.startsWith(commentPrefix)) {
+    return `<span class="tok-comment">${escapeHtml(line)}</span>`;
+  }
+  const tokenRe = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b)/g;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(line)) !== null) {
+    if (m.index > last) {
+      out += escapeHtml(line.slice(last, m.index));
+    }
+    const tok = m[0];
+    if (tok[0] === '"' || tok[0] === "'" || tok[0] === "`") {
+      out += `<span class="tok-string">${escapeHtml(tok)}</span>`;
+    } else if (/^\d/.test(tok)) {
+      out += `<span class="tok-number">${escapeHtml(tok)}</span>`;
+    } else if (CODE_KEYWORDS_RE.test(tok)) {
+      out += `<span class="tok-keyword">${escapeHtml(tok)}</span>`;
+    } else {
+      out += escapeHtml(tok);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < line.length) {
+    out += escapeHtml(line.slice(last));
+  }
+  return out;
+}
+
+function highlightInlineMarkdown(text) {
+  const inlineRe =
+    /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\n]+\))/g;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = inlineRe.exec(text)) !== null) {
+    if (m.index > last) {
+      out += escapeHtml(text.slice(last, m.index));
+    }
+    const tok = m[0];
+    if (tok.startsWith("`")) {
+      out += `<span class="md-inline-code">${escapeHtml(tok)}</span>`;
+    } else if (tok.startsWith("**") || tok.startsWith("__")) {
+      out += `<span class="md-bold">${escapeHtml(tok)}</span>`;
+    } else if (tok.startsWith("~~")) {
+      out += `<span class="md-strike">${escapeHtml(tok)}</span>`;
+    } else if (tok.startsWith("*") || tok.startsWith("_")) {
+      out += `<span class="md-italic">${escapeHtml(tok)}</span>`;
+    } else if (tok.startsWith("[")) {
+      const split = tok.indexOf("](");
+      const label = tok.slice(1, split);
+      const url = tok.slice(split + 2, -1);
+      out +=
+        `<span class="md-punct">[</span>` +
+        `<span class="md-link">${escapeHtml(label)}</span>` +
+        `<span class="md-punct">](</span>` +
+        `<span class="md-link-url">${escapeHtml(url)}</span>` +
+        `<span class="md-punct">)</span>`;
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) {
+    out += escapeHtml(text.slice(last));
+  }
+  return out;
+}
+
+function highlightMarkdownToHtml(text) {
+  const lines = text.split("\n");
+  const out = new Array(lines.length);
+  let inFence = false;
+  let fenceLang = "";
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^(\s*)(```|~~~)(.*)$/);
+    if (fenceMatch) {
+      if (!inFence) {
+        inFence = true;
+        fenceLang = fenceMatch[3].trim();
+      } else {
+        inFence = false;
+        fenceLang = "";
+      }
+      out[i] = `<span class="md-code-fence">${escapeHtml(line)}</span>`;
+      continue;
+    }
+    if (inFence) {
+      out[i] = highlightCodeLine(line, fenceLang);
+      continue;
+    }
+    if (/^#{1,6}\s/.test(line)) {
+      out[i] = `<span class="md-heading">${escapeHtml(line)}</span>`;
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      out[i] = `<span class="md-quote">${highlightInlineMarkdown(line)}</span>`;
+      continue;
+    }
+    const listMatch = line.match(/^(\s*(?:[-*+]|\d+\.)\s+)(.*)$/);
+    if (listMatch) {
+      out[i] =
+        `<span class="md-list">${escapeHtml(listMatch[1])}</span>` +
+        highlightInlineMarkdown(listMatch[2]);
+      continue;
+    }
+    out[i] = highlightInlineMarkdown(line);
+  }
+
+  // Keep final empty line height synchronized with textarea
+  return out.join("\n") + (text.endsWith("\n") ? "\n" : "");
+}
+
+function updateEditorHighlight(text) {
+  if (!dom.editorHighlightCode) return;
+  dom.editorHighlightCode.innerHTML = highlightMarkdownToHtml(text);
+  dom.editorHighlight.scrollTop = dom.editor.scrollTop;
+  dom.editorHighlight.scrollLeft = dom.editor.scrollLeft;
 }
 
 function setViewMode(mode) {
@@ -288,6 +743,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
   if (!active) {
     dom.emptyState.classList.remove("hidden");
     dom.editor.value = "";
+    updateEditorHighlight("");
     dom.preview.textContent = "";
     dom.statusPath.textContent = "無開啟文件";
     dom.statusPath.title = "";
@@ -307,7 +763,10 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
     dom.editor.value = active.content;
     if (prevActiveId !== active.id) {
       dom.editor.scrollTop = 0;
+      dom.editor.scrollLeft = 0;
       dom.lineNumbers.scrollTop = 0;
+      dom.editorHighlight.scrollTop = 0;
+      dom.editorHighlight.scrollLeft = 0;
       dom.previewPane.scrollTop = 0;
     }
   }
@@ -317,6 +776,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
   dom.statusEol.textContent = active.lineEnding || "LF";
 
   updateLineNumbers(active.content);
+  updateEditorHighlight(active.content);
   updateCursorAndCounts();
   refreshPreview(active.content);
 
@@ -852,7 +1312,9 @@ function scrollEditorToLine(lineNumber) {
   const lineHeight = parseFloat(style.lineHeight) || 22;
   const targetTop = Math.max(0, (lineNumber - 1) * lineHeight - dom.editor.clientHeight * 0.35);
   dom.editor.scrollTop = targetTop;
-  dom.lineNumbers.scrollTop = targetTop;
+  dom.lineNumbers.scrollTop = dom.editor.scrollTop;
+  dom.editorHighlight.scrollTop = dom.editor.scrollTop;
+  dom.editorHighlight.scrollLeft = dom.editor.scrollLeft;
 }
 
 async function jumpToMatch(index, focusEditor = true) {
@@ -982,6 +1444,7 @@ function handleEditorInput() {
   if (activeId == null) return;
 
   updateLineNumbers(content);
+  updateEditorHighlight(content);
   updateCursorAndCounts();
 
   if (state.editDebounceTimer) clearTimeout(state.editDebounceTimer);
@@ -1060,6 +1523,8 @@ function handleEditorKeydown(e) {
 function setupScrollSync() {
   dom.editor.addEventListener("scroll", () => {
     dom.lineNumbers.scrollTop = dom.editor.scrollTop;
+    dom.editorHighlight.scrollTop = dom.editor.scrollTop;
+    dom.editorHighlight.scrollLeft = dom.editor.scrollLeft;
     if (state.viewMode !== "split" || state.syncingScroll) return;
 
     const maxEditor = dom.editor.scrollHeight - dom.editor.clientHeight;
@@ -1085,6 +1550,7 @@ function setupScrollSync() {
     const ratio = dom.previewPane.scrollTop / maxPreview;
     dom.editor.scrollTop = ratio * maxEditor;
     dom.lineNumbers.scrollTop = dom.editor.scrollTop;
+    dom.editorHighlight.scrollTop = dom.editor.scrollTop;
     requestAnimationFrame(() => {
       state.syncingScroll = false;
     });
@@ -1173,6 +1639,9 @@ function setupShortcuts() {
       } else {
         handleUndo();
       }
+    } else if (e.key === "Escape" && state.themeModalOpen && !state.modalOpen) {
+      e.preventDefault();
+      closeThemeModal();
     } else if (e.key === "Escape" && state.searchOpen && dom.modalBackdrop.classList.contains("hidden")) {
       e.preventDefault();
       closeSearchPanel();
@@ -1267,8 +1736,37 @@ function bindUI() {
     }
   });
 
-  dom.btnTheme.addEventListener("click", () => {
-    applyTheme(state.theme === "dark" ? "light" : "dark");
+  dom.btnThemeManager.addEventListener("click", openThemeModal);
+  dom.btnCloseThemeModal.addEventListener("click", closeThemeModal);
+  dom.btnThemeDone.addEventListener("click", closeThemeModal);
+  dom.btnInstallBear.addEventListener("click", () =>
+    installMarketplaceExtension("dahong.theme-bear", "Bear Theme")
+  );
+  dom.btnThemeSearch.addEventListener("click", handleThemeSearch);
+  dom.btnThemeDirectInstall.addEventListener("click", () =>
+    installMarketplaceExtension(dom.themeMarketQuery.value)
+  );
+  dom.themeMarketQuery.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const val = dom.themeMarketQuery.value.trim();
+      if (val.includes("marketplace.visualstudio.com") || /^[a-z0-9_-]+\.[a-z0-9_-]+$/i.test(val)) {
+        installMarketplaceExtension(val);
+      } else {
+        handleThemeSearch();
+      }
+    }
+  });
+  dom.btnImportThemeFile.addEventListener("click", handleImportThemeFile);
+
+  dom.btnTheme.addEventListener("click", async () => {
+    const targetId = state.theme === "dark" ? "builtin-light" : "builtin-dark";
+    try {
+      const applied = await invoke("set_active_theme", { themeId: targetId });
+      applyLeafmarkTheme(applied);
+    } catch {
+      applyTheme(state.theme === "dark" ? "light" : "dark");
+    }
   });
 
   for (const btn of dom.modeButtons) {
@@ -1343,11 +1841,11 @@ function bindUI() {
 }
 
 async function bootstrap() {
-  initTheme();
   bindUI();
   setupScrollSync();
   setupSplitter();
   setupShortcuts();
+  await initTheme();
   await setupTauriEvents();
 
   try {

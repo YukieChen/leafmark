@@ -1,6 +1,10 @@
 pub mod core;
 
 use crate::core::markdown::render_markdown_safe;
+use crate::core::marketplace::{
+    download_vsix, search_marketplace_themes as marketplace_search, InstallThemeResult,
+    MarketplaceThemeSummary, ThemeStore,
+};
 use crate::core::model::{CloseTabOutcome, WorkspaceSnapshot, WorkspaceState};
 use crate::core::search::{
     replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
@@ -9,6 +13,7 @@ use crate::core::storage::{
     open_file_into_workspace, save_all_tabs as storage_save_all_tabs, save_tab as storage_save_tab,
     save_tab_as as storage_save_tab_as, FailedSaveEntry, SavedTabEntry, UntitledTabEntry,
 };
+use crate::core::theme::{load_themes_from_vsix_bytes, LeafmarkTheme};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +23,7 @@ use tauri_plugin_dialog::DialogExt;
 
 pub struct AppState {
     pub workspace: Mutex<WorkspaceState>,
+    pub themes: Mutex<ThemeStore>,
     pub allow_close: AtomicBool,
 }
 
@@ -31,6 +37,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             workspace: Mutex::new(WorkspaceState::new()),
+            themes: Mutex::new(ThemeStore::load_default()),
             allow_close: AtomicBool::new(false),
         }
     }
@@ -43,6 +50,15 @@ fn lock_workspace<'a>(
         .workspace
         .lock()
         .map_err(|_| "Workspace lock poisoned".to_string())
+}
+
+fn lock_themes<'a>(
+    state: &'a State<'_, AppState>,
+) -> Result<std::sync::MutexGuard<'a, ThemeStore>, String> {
+    state
+        .themes
+        .lock()
+        .map_err(|_| "Theme store lock poisoned".to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -401,6 +417,93 @@ fn confirm_close_window(
     window.close().map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteThemeResult {
+    pub active_theme: LeafmarkTheme,
+    pub themes: Vec<LeafmarkTheme>,
+}
+
+#[tauri::command]
+fn list_themes(state: State<'_, AppState>) -> Result<Vec<LeafmarkTheme>, String> {
+    let store = lock_themes(&state)?;
+    Ok(store.list_themes())
+}
+
+#[tauri::command]
+fn get_active_theme(state: State<'_, AppState>) -> Result<LeafmarkTheme, String> {
+    let store = lock_themes(&state)?;
+    Ok(store.active_theme())
+}
+
+#[tauri::command]
+fn set_active_theme(
+    theme_id: String,
+    state: State<'_, AppState>,
+) -> Result<LeafmarkTheme, String> {
+    let mut store = lock_themes(&state)?;
+    store.set_active_theme(&theme_id)
+}
+
+#[tauri::command]
+async fn search_marketplace_themes(query: String) -> Result<Vec<MarketplaceThemeSummary>, String> {
+    marketplace_search(&query).await
+}
+
+#[tauri::command]
+async fn install_marketplace_theme(
+    input: String,
+    state: State<'_, AppState>,
+) -> Result<InstallThemeResult, String> {
+    let (ext_id, vsix_bytes) = download_vsix(&input).await?;
+    let parsed = load_themes_from_vsix_bytes(&vsix_bytes, "marketplace", Some(ext_id))?;
+    let mut store = lock_themes(&state)?;
+    store.install_themes(parsed, true)
+}
+
+#[tauri::command]
+fn import_theme_file(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<InstallThemeResult, String> {
+    let mut store = lock_themes(&state)?;
+    store.install_theme_from_file(Path::new(&path))
+}
+
+#[tauri::command]
+async fn pick_theme_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .add_filter("VS Code Themes", &["vsix", "json", "jsonc"])
+        .add_filter("All Files", &["*"])
+        .pick_file(move |file| {
+            let _ = tx.send(file);
+        });
+
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| format!("Theme dialog task failed: {e}"))?
+        .map_err(|e| format!("Theme dialog channel closed: {e}"))?;
+
+    Ok(picked
+        .and_then(|fp| fp.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn delete_theme(
+    theme_id: String,
+    state: State<'_, AppState>,
+) -> Result<DeleteThemeResult, String> {
+    let mut store = lock_themes(&state)?;
+    let active_theme = store.delete_theme(&theme_id)?;
+    Ok(DeleteThemeResult {
+        active_theme,
+        themes: store.list_themes(),
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -442,6 +545,14 @@ pub fn run() {
             pick_open_files,
             pick_save_path,
             confirm_close_window,
+            list_themes,
+            get_active_theme,
+            set_active_theme,
+            search_marketplace_themes,
+            install_marketplace_theme,
+            import_theme_file,
+            pick_theme_file,
+            delete_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running leafmark");

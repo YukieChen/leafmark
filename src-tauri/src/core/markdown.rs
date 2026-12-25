@@ -1,9 +1,11 @@
+use crate::core::syntax::{escape_html, highlight_code_html, is_allowed_tok_class};
 use ammonia::Builder;
-use pulldown_cmark::{html, Options, Parser};
+use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-/// Render Markdown (with GFM tables, strikethrough, and task lists) into strictly sanitized HTML.
+/// Render Markdown (with GFM tables, strikethrough, task lists, and syntax-highlighted
+/// fenced code blocks) into strictly sanitized HTML.
 /// Blocks `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`, `on*` event handlers,
 /// unsafe URL schemes, and non-checkbox `<input>` elements.
 pub fn render_markdown_safe(markdown: &str) -> String {
@@ -13,8 +15,39 @@ pub fn render_markdown_safe(markdown: &str) -> String {
     options.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(markdown, options);
+    let mut events = Vec::new();
+    let mut in_fenced_lang: Option<String> = None;
+    let mut code_buf = String::new();
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) => {
+                in_fenced_lang = Some(lang.into_string());
+                code_buf.clear();
+            }
+            Event::Text(text) if in_fenced_lang.is_some() => {
+                code_buf.push_str(&text);
+            }
+            Event::End(TagEnd::CodeBlock) if in_fenced_lang.is_some() => {
+                let lang = in_fenced_lang.take().unwrap_or_default();
+                let lang_token = lang.split_whitespace().next().unwrap_or("");
+                let highlighted = highlight_code_html(lang_token, &code_buf);
+                let html_block = if lang_token.is_empty() {
+                    format!("<pre><code>{highlighted}</code></pre>\n")
+                } else {
+                    let safe_lang = escape_html(lang_token);
+                    format!(
+                        r#"<pre><code class="language-{safe_lang}">{highlighted}</code></pre>"#
+                    ) + "\n"
+                };
+                events.push(Event::Html(html_block.into()));
+            }
+            other => events.push(other),
+        }
+    }
+
     let mut raw_html = String::with_capacity(markdown.len() * 2);
-    html::push_html(&mut raw_html, parser);
+    html::push_html(&mut raw_html, events.into_iter());
 
     sanitize_html(&raw_html)
 }
@@ -28,6 +61,8 @@ pub fn sanitize_html(raw_html: &str) -> String {
         // so raw HTML like `<input type="password">` or bare `<input>` cannot inject text fields.
         .set_tag_attribute_value("input", "type", "checkbox")
         .set_tag_attribute_value("input", "disabled", "")
+        .add_tag_attributes("code", &["class"])
+        .add_tag_attributes("span", &["class"])
         .attribute_filter(|element, attribute, value| {
             if element == "input" && attribute == "type" {
                 if value.eq_ignore_ascii_case("checkbox") {
@@ -35,11 +70,17 @@ pub fn sanitize_html(raw_html: &str) -> String {
                 } else {
                     None
                 }
+            } else if element == "span" && attribute == "class" {
+                // Strictly allow only single whitelisted `tok-*` classes from syntax.rs
+                if is_allowed_tok_class(value) {
+                    Some(Cow::Borrowed(value))
+                } else {
+                    None
+                }
             } else {
                 Some(Cow::Borrowed(value))
             }
         })
-        .add_tag_attributes("code", &["class"])
         .add_clean_content_tags(&["script", "style", "iframe", "object", "embed"])
         .url_schemes(HashSet::from(["http", "https", "mailto"]));
 
@@ -152,5 +193,24 @@ fn main() {}
         assert_eq!(lower.matches("<input").count(), 4);
         assert_eq!(lower.matches(r#"type="checkbox""#).count(), 4);
         assert_eq!(lower.matches("disabled").count(), 4);
+    }
+
+    #[test]
+    fn span_class_filter_allows_only_tok_whitelist_and_highlights_fenced_code() {
+        let md = "```rust\nfn main() {\n    // <script>alert(1)</script>\n    let x = \"hi\";\n}\n```";
+        let html = render_markdown_safe(md);
+        assert!(html.contains(r#"<code class="language-rust">"#));
+        assert!(html.contains(r#"<span class="tok-keyword">fn</span>"#));
+        assert!(html.contains(r#"<span class="tok-comment">// &lt;script&gt;alert(1)&lt;/script&gt;</span>"#));
+        assert!(html.contains(r#"<span class="tok-string">"hi"</span>"#));
+        assert!(!html.contains("<script>"));
+
+        let raw = r#"<span class="tok-keyword">ok</span><span class="evil-class">no</span><span class="tok-keyword evil">no2</span><span class="tok-fake" onclick="alert(1)">no3</span>"#;
+        let clean = sanitize_html(raw);
+        assert!(clean.contains(r#"<span class="tok-keyword">ok</span>"#));
+        assert!(!clean.contains("evil-class"));
+        assert!(!clean.contains("tok-keyword evil"));
+        assert!(!clean.contains("tok-fake"));
+        assert!(!clean.contains("onclick"));
     }
 }
