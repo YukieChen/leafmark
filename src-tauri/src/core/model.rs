@@ -138,6 +138,7 @@ pub struct DocumentTab {
     pub content: String,
     pub saved_content_hash: u64,
     pub line_ending: LineEnding,
+    pub saved_line_ending: LineEnding,
     pub revision: u64,
     undo_stack: VecDeque<String>,
     redo_stack: VecDeque<String>,
@@ -154,6 +155,7 @@ impl DocumentTab {
             content,
             saved_content_hash,
             line_ending: LineEnding::Lf,
+            saved_line_ending: LineEnding::Lf,
             revision: 0,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
@@ -177,6 +179,7 @@ impl DocumentTab {
             content: normalized_content,
             saved_content_hash,
             line_ending,
+            saved_line_ending: line_ending,
             revision: 0,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
@@ -185,6 +188,7 @@ impl DocumentTab {
 
     pub fn is_dirty(&self) -> bool {
         hash_content(&self.content) != self.saved_content_hash
+            || self.line_ending != self.saved_line_ending
     }
 
     pub fn is_pristine_untitled(&self) -> bool {
@@ -264,6 +268,7 @@ impl DocumentTab {
             self.path = Some(clean);
         }
         self.saved_content_hash = hash_content(&self.content);
+        self.saved_line_ending = self.line_ending;
     }
 
     pub fn to_summary(&self) -> TabSummary {
@@ -473,6 +478,21 @@ impl WorkspaceState {
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
         tab.set_content(content);
         Ok(tab.is_dirty())
+    }
+
+    pub fn set_tab_line_ending(
+        &mut self,
+        tab_id: u64,
+        line_ending: LineEnding,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let tab = self
+            .tab_mut(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.line_ending != line_ending {
+            tab.line_ending = line_ending;
+            tab.revision += 1;
+        }
+        Ok(self.snapshot())
     }
 
     pub fn undo_tab(&mut self, tab_id: u64) -> Result<bool, String> {
@@ -805,5 +825,48 @@ mod tests {
         assert_eq!(json["activeTab"]["revision"], 1);
         assert_eq!(json["activeTab"]["canUndo"], true);
         assert_eq!(json["activeTab"]["canRedo"], false);
+    }
+
+    #[test]
+    fn set_tab_line_ending_toggles_dirty_and_restores_on_revert_or_save() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document(
+            PathBuf::from("eol.md"),
+            "line1\nline2".to_string(),
+            LineEnding::Lf,
+        );
+        assert!(!ws.tab(id).unwrap().is_dirty());
+        assert_eq!(ws.tab(id).unwrap().line_ending, LineEnding::Lf);
+        assert_eq!(ws.tab(id).unwrap().saved_line_ending, LineEnding::Lf);
+
+        // No-op switch keeps clean state.
+        let snap_noop = ws.set_tab_line_ending(id, LineEnding::Lf).unwrap();
+        assert!(!snap_noop.active_tab.as_ref().unwrap().dirty);
+
+        // Switching LF -> CRLF marks dirty.
+        let snap_crlf = ws.set_tab_line_ending(id, LineEnding::Crlf).unwrap();
+        let active = snap_crlf.active_tab.as_ref().unwrap();
+        assert_eq!(active.line_ending, LineEnding::Crlf);
+        assert!(active.dirty);
+
+        // Switching back CRLF -> LF clears dirty automatically.
+        let snap_revert = ws.set_tab_line_ending(id, LineEnding::Lf).unwrap();
+        let active = snap_revert.active_tab.as_ref().unwrap();
+        assert_eq!(active.line_ending, LineEnding::Lf);
+        assert!(!active.dirty);
+
+        // Switch to CRLF and mark saved -> saved_line_ending updates, dirty clears.
+        ws.set_tab_line_ending(id, LineEnding::Crlf).unwrap();
+        assert!(ws.tab(id).unwrap().is_dirty());
+        ws.tab_mut(id).unwrap().mark_saved(None);
+        assert!(!ws.tab(id).unwrap().is_dirty());
+        assert_eq!(ws.tab(id).unwrap().saved_line_ending, LineEnding::Crlf);
+
+        // Now switching to LF becomes dirty.
+        ws.set_tab_line_ending(id, LineEnding::Lf).unwrap();
+        assert!(ws.tab(id).unwrap().is_dirty());
+
+        // Missing tab returns Err.
+        assert!(ws.set_tab_line_ending(999, LineEnding::Lf).is_err());
     }
 }

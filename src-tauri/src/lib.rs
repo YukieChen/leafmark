@@ -9,7 +9,7 @@ use crate::core::marketplace::{
     download_vsix, search_marketplace_themes as marketplace_search, InstallThemeResult,
     MarketplaceThemeSummary, ThemeStore,
 };
-use crate::core::model::{CloseTabOutcome, WorkspaceSnapshot, WorkspaceState};
+use crate::core::model::{CloseTabOutcome, LineEnding, WorkspaceSnapshot, WorkspaceState};
 use crate::core::paths::resolve_app_data_dir;
 use crate::core::prefs::{
     resolve_window_placement, DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore, MonitorRect,
@@ -337,6 +337,21 @@ fn set_active_tab(
     let mut ws = lock_workspace(&state)?;
     ws.set_active_tab(tab_id)?;
     Ok(ws.snapshot())
+}
+
+#[tauri::command]
+fn set_tab_line_ending(
+    tab_id: u64,
+    line_ending: String,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let parsed = match line_ending.trim().to_ascii_uppercase().as_str() {
+        "LF" => LineEnding::Lf,
+        "CRLF" => LineEnding::Crlf,
+        other => return Err(format!("不支援的換行符：{other}")),
+    };
+    let mut ws = lock_workspace(&state)?;
+    ws.set_tab_line_ending(tab_id, parsed)
 }
 
 #[tauri::command]
@@ -868,6 +883,7 @@ pub fn run() {
             new_tab,
             open_files,
             set_active_tab,
+            set_tab_line_ending,
             update_tab_content,
             undo_tab,
             redo_tab,

@@ -21,6 +21,7 @@ const MIN_VISIBLE_HEIGHT: i64 = 32;
 const DISPLAY_PREF_KEYS: &[&str] = &[
     "wordWrap",
     "scrollSync",
+    "outlineOpen",
     "zoom",
     "editorFont",
     "editorFontSizePx",
@@ -33,6 +34,10 @@ fn default_word_wrap() -> bool {
 }
 
 fn default_scroll_sync() -> bool {
+    false
+}
+
+fn default_outline_open() -> bool {
     false
 }
 
@@ -69,6 +74,8 @@ pub struct DisplayPrefs {
     pub word_wrap: bool,
     #[serde(default = "default_scroll_sync")]
     pub scroll_sync: bool,
+    #[serde(default = "default_outline_open")]
+    pub outline_open: bool,
     pub zoom: u16,
     pub editor_font: String,
     pub editor_font_size_px: u16,
@@ -81,6 +88,7 @@ impl Default for DisplayPrefs {
         Self {
             word_wrap: default_word_wrap(),
             scroll_sync: default_scroll_sync(),
+            outline_open: default_outline_open(),
             zoom: default_zoom(),
             editor_font: default_font(),
             editor_font_size_px: default_editor_font_size_px(),
@@ -369,6 +377,7 @@ mod tests {
             .save(DisplayPrefs {
                 word_wrap: false,
                 scroll_sync: true,
+                outline_open: true,
                 zoom: 130,
                 editor_font: "Cascadia Mono, monospace".to_string(),
                 editor_font_size_px: 18,
@@ -380,6 +389,7 @@ mod tests {
             .unwrap();
         assert!(!saved.word_wrap);
         assert!(saved.scroll_sync);
+        assert!(saved.outline_open);
         assert_eq!(saved.zoom, 130);
         assert_eq!(saved.editor_font_size_px, 18);
         assert_eq!(
@@ -402,6 +412,7 @@ mod tests {
             .save(DisplayPrefs {
                 word_wrap: true,
                 scroll_sync: false,
+                outline_open: false,
                 zoom: 10,
                 editor_font: "JetBrains Mono; background: red".to_string(),
                 editor_font_size_px: 4,
@@ -419,6 +430,7 @@ mod tests {
             .save(DisplayPrefs {
                 word_wrap: false,
                 scroll_sync: true,
+                outline_open: false,
                 zoom: 999,
                 editor_font: r#""Noto Sans TC", "PingFang TC", sans-serif"#.to_string(),
                 editor_font_size_px: 99,
@@ -470,6 +482,7 @@ mod tests {
         assert!(res.exists);
         assert!(!res.prefs.word_wrap);
         assert!(!res.prefs.scroll_sync);
+        assert!(!res.prefs.outline_open);
         assert_eq!(res.prefs.zoom, 120);
         assert_eq!(res.prefs.editor_font_size_px, 14);
         assert_eq!(res.prefs.preview_font_size_px, 15);
@@ -504,6 +517,7 @@ mod tests {
         let prefs = DisplayPrefs {
             word_wrap: false,
             scroll_sync: false,
+            outline_open: false,
             zoom: 115,
             editor_font: "system".to_string(),
             editor_font_size_px: 15,
@@ -578,6 +592,7 @@ mod tests {
         let prefs = DisplayPrefs {
             word_wrap: false,
             scroll_sync: true,
+            outline_open: true,
             zoom: 125,
             editor_font: "Cascadia Mono, monospace".to_string(),
             editor_font_size_px: 16,

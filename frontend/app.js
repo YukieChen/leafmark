@@ -40,6 +40,7 @@ const DISPLAY_PREFS_KEY = "leafmark.displayPrefs.v1";
 const DEFAULT_DISPLAY_PREFS = {
   wordWrap: true,
   scrollSync: false,
+  outlineOpen: false,
   zoomPercent: 100,
   editorFontFamily: '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace',
   editorFontSizePx: 14,
@@ -72,6 +73,10 @@ const state = {
   editingExportStyleId: null,
   splitRatio: 0.5,
   searchOpen: false,
+  searchDialogPos: null,
+  outlineHeadings: [],
+  activeOutlineLine: -1,
+  gotoLineOpen: false,
   searchOptions: {
     query: "",
     caseSensitive: false,
@@ -111,6 +116,7 @@ const dom = {
   btnSearch: document.getElementById("btn-search"),
   btnExportPdf: document.getElementById("btn-export-pdf"),
   btnPrint: document.getElementById("btn-print"),
+  btnOutline: document.getElementById("btn-outline"),
   btnWordWrap: document.getElementById("btn-word-wrap"),
   btnScrollSync: document.getElementById("btn-scroll-sync"),
   btnDisplaySettings: document.getElementById("btn-display-settings"),
@@ -121,7 +127,8 @@ const dom = {
   tabList: document.getElementById("tab-list"),
   btnAddTab: document.getElementById("btn-add-tab"),
 
-  searchPanel: document.getElementById("search-panel"),
+  searchDialog: document.getElementById("search-dialog"),
+  searchDialogHeader: document.getElementById("search-dialog-header"),
   scopeCurrent: document.getElementById("scope-current"),
   scopeAll: document.getElementById("scope-all"),
   searchInput: document.getElementById("search-input"),
@@ -138,10 +145,21 @@ const dom = {
   searchError: document.getElementById("search-error"),
   searchResults: document.getElementById("search-results"),
 
+  outlinePane: document.getElementById("outline-pane"),
+  btnCloseOutline: document.getElementById("btn-close-outline"),
+  outlineList: document.getElementById("outline-list"),
+
+  gotoLineBackdrop: document.getElementById("goto-line-backdrop"),
+  gotoLineForm: document.getElementById("goto-line-form"),
+  gotoLineLabel: document.getElementById("goto-line-label"),
+  gotoLineInput: document.getElementById("goto-line-input"),
+  btnGotoCancel: document.getElementById("btn-goto-cancel"),
+
   workspace: document.getElementById("workspace"),
   emptyState: document.getElementById("empty-state"),
   btnEmptyNew: document.getElementById("btn-empty-new"),
   btnEmptyOpen: document.getElementById("btn-empty-open"),
+  editorSplitWrap: document.getElementById("editor-split-wrap"),
   editorPane: document.getElementById("editor-pane"),
   editorHost: document.getElementById("editor-host"),
   splitter: document.getElementById("splitter"),
@@ -1168,6 +1186,7 @@ function loadDisplayPrefs() {
     return {
       wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
       scrollSync: typeof parsed.scrollSync === "boolean" ? parsed.scrollSync : DEFAULT_DISPLAY_PREFS.scrollSync,
+      outlineOpen: typeof parsed.outlineOpen === "boolean" ? parsed.outlineOpen : DEFAULT_DISPLAY_PREFS.outlineOpen,
       zoomPercent: Math.round(clampNumber(parsed.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent) / 10) * 10,
       editorFontFamily: safeCssFontFamily(parsed.editorFontFamily) || DEFAULT_DISPLAY_PREFS.editorFontFamily,
       editorFontSizePx: Math.round(clampNumber(parsed.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
@@ -1199,6 +1218,7 @@ function toBackendDisplayPrefs(prefs) {
   return {
     wordWrap: Boolean(prefs.wordWrap),
     scrollSync: Boolean(prefs.scrollSync),
+    outlineOpen: Boolean(prefs.outlineOpen),
     zoom: Math.round(clampNumber(prefs.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent)),
     editorFont: toBackendFontValue(prefs.editorFontFamily, DEFAULT_DISPLAY_PREFS.editorFontFamily),
     editorFontSizePx: Math.round(clampNumber(prefs.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
@@ -1211,6 +1231,7 @@ function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS
   return {
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
     scrollSync: typeof backendPrefs.scrollSync === "boolean" ? backendPrefs.scrollSync : basePrefs.scrollSync,
+    outlineOpen: typeof backendPrefs.outlineOpen === "boolean" ? backendPrefs.outlineOpen : basePrefs.outlineOpen,
     zoomPercent: Math.round(clampNumber(backendPrefs.zoom, 70, 220, basePrefs.zoomPercent) / 10) * 10,
     editorFontFamily: fromBackendFontValue(backendPrefs.editorFont, DEFAULT_DISPLAY_PREFS.editorFontFamily),
     editorFontSizePx: Math.round(clampNumber(backendPrefs.editorFontSizePx, 11, 28, basePrefs.editorFontSizePx)),
@@ -1305,6 +1326,13 @@ function applyDisplayPrefs({ persist = true, immediate = false } = {}) {
     dom.btnScrollSync.classList.toggle("active", prefs.scrollSync);
     dom.btnScrollSync.setAttribute("aria-pressed", String(prefs.scrollSync));
   }
+  if (dom.btnOutline) {
+    dom.btnOutline.classList.toggle("active", prefs.outlineOpen);
+    dom.btnOutline.setAttribute("aria-pressed", String(prefs.outlineOpen));
+  }
+  if (dom.outlinePane) {
+    dom.outlinePane.classList.toggle("hidden", !prefs.outlineOpen);
+  }
   if (dom.statusZoom) {
     dom.statusZoom.textContent = `${prefs.zoomPercent}%`;
   }
@@ -1332,6 +1360,15 @@ function setScrollSync(enabled) {
   state.displayPrefs.scrollSync = Boolean(enabled);
   if (dom.dsScrollSync) dom.dsScrollSync.checked = state.displayPrefs.scrollSync;
   applyDisplayPrefs({ persist: true, immediate: true });
+}
+
+function setOutlineOpen(enabled) {
+  state.displayPrefs.outlineOpen = Boolean(enabled);
+  applyDisplayPrefs({ persist: true, immediate: true });
+  requestEditorMeasure();
+  if (state.displayPrefs.outlineOpen) {
+    renderOutline(getEditorText());
+  }
 }
 
 function setZoomPercent(nextPercent, { immediate = false } = {}) {
@@ -1391,6 +1428,7 @@ function updateCursorAndCounts() {
   if (!editorView) {
     dom.statusCursor.textContent = "Ln 1, Col 1";
     dom.statusCounts.textContent = "1 行 · 0 字";
+    updateActiveOutlineItem(-1);
     return;
   }
   const doc = editorView.state.doc;
@@ -1400,6 +1438,153 @@ function updateCursorAndCounts() {
 
   dom.statusCursor.textContent = `Ln ${line.number}, Col ${col}`;
   dom.statusCounts.textContent = `${doc.lines} 行 · ${doc.length} 字`;
+  updateActiveOutlineItem(line.number);
+}
+
+// ---------- Markdown Outline / TOC (Issue #20) ----------
+
+function cleanInlineMarkdown(raw) {
+  let text = String(raw).trim();
+  let prev = "";
+  while (text !== prev) {
+    prev = text;
+    text = text
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/__([^_]+)__/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .replace(/(^|\s)_([^_]+)_($|\s)/g, "$1$2$3");
+  }
+  return text.trim();
+}
+
+export function extractMarkdownHeadings(text) {
+  const src = typeof text === "string" ? text : "";
+  const headings = [];
+  let offset = 0;
+  let lfOffset = 0;
+  let lineNumber = 1;
+  let fenceChar = null;
+  let fenceLen = 0;
+
+  while (offset <= src.length) {
+    const nextLf = src.indexOf("\n", offset);
+    const lineEnd = nextLf === -1 ? src.length : nextLf;
+    const rawLine = src.slice(offset, lineEnd);
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+
+    if (fenceChar) {
+      const closeMatch = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`).exec(line);
+      if (closeMatch) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    } else {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+      if (
+        openMatch &&
+        !(openMatch[1][0] === "`" && line.slice(openMatch[0].length).includes("`"))
+      ) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+      } else {
+        const headingMatch = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/.exec(line);
+        if (headingMatch) {
+          const level = headingMatch[1].length;
+          const cleaned = cleanInlineMarkdown(headingMatch[2]);
+          if (cleaned) {
+            headings.push({
+              level,
+              text: cleaned,
+              lineNumber,
+              from: lfOffset,
+            });
+          }
+        }
+      }
+    }
+
+    if (nextLf === -1) break;
+    offset = nextLf + 1;
+    lfOffset += line.length + 1;
+    lineNumber += 1;
+  }
+
+  return headings;
+}
+
+function updateActiveOutlineItem(currentLine) {
+  if (!dom.outlineList || state.outlineHeadings.length === 0) {
+    state.activeOutlineLine = -1;
+    return;
+  }
+  let activeLine = -1;
+  for (const h of state.outlineHeadings) {
+    if (h.lineNumber <= currentLine) {
+      activeLine = h.lineNumber;
+    } else {
+      break;
+    }
+  }
+  if (activeLine === state.activeOutlineLine) return;
+  state.activeOutlineLine = activeLine;
+  const items = dom.outlineList.querySelectorAll(".outline-item");
+  for (const el of items) {
+    el.classList.toggle("active", Number(el.dataset.lineNumber) === activeLine);
+  }
+}
+
+function jumpToHeading(heading) {
+  if (!editorView) return;
+  if (state.viewMode === "preview") {
+    setViewMode("split");
+  }
+  const doc = editorView.state.doc;
+  const targetLine = Math.max(1, Math.min(doc.lines, heading.lineNumber));
+  const pos = doc.line(targetLine).from;
+  editorView.dispatch({
+    selection: { anchor: pos },
+    effects: EditorView.scrollIntoView(pos, { y: "start" }),
+  });
+  editorView.focus();
+  updateCursorAndCounts();
+}
+
+function renderOutline(text) {
+  if (!dom.outlineList) return;
+  const headings = extractMarkdownHeadings(text);
+  state.outlineHeadings = headings;
+  state.activeOutlineLine = -1;
+  dom.outlineList.textContent = "";
+
+  if (headings.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "outline-empty";
+    empty.textContent = "此文件尚無標題";
+    dom.outlineList.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const heading of headings) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "outline-item";
+    btn.setAttribute("role", "listitem");
+    btn.dataset.lineNumber = String(heading.lineNumber);
+    btn.style.setProperty("--heading-level", String(heading.level));
+    btn.textContent = heading.text;
+    btn.title = `H${heading.level} · 第 ${heading.lineNumber} 行：${heading.text}`;
+    btn.addEventListener("click", () => jumpToHeading(heading));
+    frag.appendChild(btn);
+  }
+  dom.outlineList.appendChild(frag);
+
+  if (editorView) {
+    const pos = editorView.state.selection.main.head;
+    const line = editorView.state.doc.lineAt(pos);
+    updateActiveOutlineItem(line.number);
+  }
 }
 
 async function refreshPreview(markdown) {
@@ -1466,6 +1651,11 @@ function renderTabs() {
     item.appendChild(closeBtn);
 
     item.addEventListener("click", () => handleSelectTab(tab.id));
+    item.addEventListener("mousedown", (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+      }
+    });
     item.addEventListener("auxclick", (e) => {
       if (e.button === 1) {
         e.preventDefault();
@@ -1507,6 +1697,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
     dom.statusPath.title = "";
     dom.statusEol.textContent = "-";
     updateCursorAndCounts();
+    renderOutline("");
     return;
   }
 
@@ -1533,6 +1724,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
   dom.statusEol.textContent = active.lineEnding || "LF";
 
   updateCursorAndCounts();
+  renderOutline(active.content);
   refreshPreview(active.content);
 
   if (preserveEditorFocus) {
@@ -1901,39 +2093,215 @@ function showModal({ title, body, listItems = [], buttons = [] }) {
   });
 }
 
+// ---------- Go To Line & Line Ending Toggle (Issue #22) ----------
+
+function openGotoLineDialog() {
+  if (!editorView || state.workspace.activeTabId == null) return;
+  if (state.modalOpen || state.exportModalOpen || state.themeModalOpen || state.displayModalOpen) {
+    return;
+  }
+  const doc = editorView.state.doc;
+  const currentLine = doc.lineAt(editorView.state.selection.main.head).number;
+  state.gotoLineOpen = true;
+  dom.gotoLineLabel.textContent = `行號 (1..${doc.lines})`;
+  dom.gotoLineInput.max = String(doc.lines);
+  dom.gotoLineInput.value = String(currentLine);
+  dom.gotoLineBackdrop.classList.remove("hidden");
+  dom.gotoLineInput.focus();
+  dom.gotoLineInput.select();
+}
+
+function closeGotoLineDialog({ restoreFocus = true } = {}) {
+  if (!state.gotoLineOpen) return;
+  state.gotoLineOpen = false;
+  dom.gotoLineBackdrop.classList.add("hidden");
+  if (restoreFocus) {
+    focusEditor();
+  }
+}
+
+function handleGotoLineSubmit(e) {
+  e.preventDefault();
+  if (!editorView) {
+    closeGotoLineDialog({ restoreFocus: false });
+    return;
+  }
+  const raw = parseInt(dom.gotoLineInput.value, 10);
+  if (!Number.isFinite(raw)) {
+    dom.gotoLineInput.focus();
+    dom.gotoLineInput.select();
+    return;
+  }
+  const totalLines = editorView.state.doc.lines;
+  const targetLine = Math.max(1, Math.min(totalLines, raw));
+  const line = editorView.state.doc.line(targetLine);
+  if (state.viewMode === "preview") {
+    setViewMode("split");
+  }
+  closeGotoLineDialog({ restoreFocus: false });
+  editorView.dispatch({
+    selection: { anchor: line.from },
+    effects: EditorView.scrollIntoView(line.from, { y: "center" }),
+  });
+  editorView.focus();
+  updateCursorAndCounts();
+}
+
+async function handleToggleLineEnding() {
+  const active = state.workspace.activeTab;
+  if (!active) return;
+  await flushPendingEdit();
+  const nextEol = active.lineEnding === "CRLF" ? "LF" : "CRLF";
+  try {
+    const snapshot = await invoke("set_tab_line_ending", {
+      tabId: active.id,
+      lineEnding: nextEol,
+    });
+    applyWorkspace(snapshot, { preserveEditorFocus: true });
+    setStatusMessage(`已切換換行符為 ${nextEol}`);
+  } catch (err) {
+    setStatusMessage(`切換換行符失敗：${err}`, true);
+  }
+}
+
 // ---------- Multi-File Search & Replace ----------
 
-function openSearchPanel(scope = null) {
+function clampSearchDialogPosition(left, top) {
+  if (!dom.searchDialog) return { left, top };
+  const rect = dom.searchDialog.getBoundingClientRect();
+  const width = rect.width || 460;
+  const height = rect.height || 180;
+  const maxLeft = Math.max(8, window.innerWidth - width - 8);
+  const maxTop = Math.max(8, window.innerHeight - height - 8);
+  return {
+    left: Math.max(8, Math.min(maxLeft, left)),
+    top: Math.max(8, Math.min(maxTop, top)),
+  };
+}
+
+function applySearchDialogPosition(pos) {
+  if (!dom.searchDialog || !pos) return;
+  const clamped = clampSearchDialogPosition(pos.left, pos.top);
+  state.searchDialogPos = clamped;
+  dom.searchDialog.style.left = `${clamped.left}px`;
+  dom.searchDialog.style.top = `${clamped.top}px`;
+  dom.searchDialog.style.right = "auto";
+}
+
+function setupSearchDialogDrag() {
+  if (!dom.searchDialog || !dom.searchDialogHeader) return;
+  let dragging = false;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  dom.searchDialogHeader.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest("button, input, .scope-switch")) return;
+    const rect = dom.searchDialog.getBoundingClientRect();
+    dragging = true;
+    offsetX = e.clientX - rect.left;
+    offsetY = e.clientY - rect.top;
+    dom.searchDialogHeader.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+
+  dom.searchDialogHeader.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    applySearchDialogPosition({
+      left: e.clientX - offsetX,
+      top: e.clientY - offsetY,
+    });
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    try {
+      dom.searchDialogHeader.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  dom.searchDialogHeader.addEventListener("pointerup", endDrag);
+  dom.searchDialogHeader.addEventListener("pointercancel", endDrag);
+
+  window.addEventListener("resize", () => {
+    if (state.searchDialogPos && state.searchOpen) {
+      applySearchDialogPosition(state.searchDialogPos);
+    }
+  });
+}
+
+function readSingleLineSelection() {
+  if (!editorView) return null;
+  const sel = editorView.state.selection.main;
+  if (sel.empty) return null;
+  const selected = editorView.state.sliceDoc(sel.from, sel.to);
+  if (selected.includes("\n") || selected.length > 120) return null;
+  return selected;
+}
+
+function openSearchPanel(scope = null, focusTarget = "search") {
   state.searchOpen = true;
-  dom.searchPanel.classList.remove("hidden");
+  dom.searchDialog.classList.remove("hidden");
   dom.btnSearch.classList.add("active");
+
+  if (state.searchDialogPos) {
+    applySearchDialogPosition(state.searchDialogPos);
+  }
 
   if (scope) {
     setSearchScope(scope);
   }
 
-  // Prefill selection if non-empty single-line selection exists
-  if (editorView) {
-    const sel = editorView.state.selection.main;
-    if (!sel.empty) {
-      const selected = editorView.state.sliceDoc(sel.from, sel.to);
-      if (!selected.includes("\n") && selected.length <= 120) {
-        dom.searchInput.value = selected;
-        state.searchOptions.query = selected;
-      }
+  const selected = readSingleLineSelection();
+  if (focusTarget === "replace") {
+    if (selected && !dom.searchInput.value) {
+      dom.searchInput.value = selected;
+      state.searchOptions.query = selected;
     }
+    dom.replaceInput.focus();
+    dom.replaceInput.select();
+  } else {
+    if (selected) {
+      dom.searchInput.value = selected;
+      state.searchOptions.query = selected;
+    }
+    dom.searchInput.focus();
+    dom.searchInput.select();
   }
 
-  dom.searchInput.focus();
-  dom.searchInput.select();
-  runSearch();
+  if (dom.searchInput.value) {
+    runSearch();
+  }
 }
 
 function closeSearchPanel() {
   state.searchOpen = false;
-  dom.searchPanel.classList.add("hidden");
+  dom.searchDialog.classList.add("hidden");
   dom.btnSearch.classList.remove("active");
   focusEditor();
+}
+
+async function stepSearchMatch(delta) {
+  if (state.searchDebounceTimer || dom.searchInput.value !== state.searchOptions.query) {
+    if (state.searchDebounceTimer) {
+      clearTimeout(state.searchDebounceTimer);
+      state.searchDebounceTimer = null;
+    }
+    await runSearch({ jumpFirst: true });
+    return;
+  }
+  if (state.searchMatches.length === 0) {
+    if (dom.searchInput.value) {
+      await runSearch({ jumpFirst: true });
+    }
+    return;
+  }
+  const shouldKeepSearchFocus =
+    document.activeElement === dom.searchInput || document.activeElement === dom.replaceInput;
+  jumpToMatch(state.activeMatchIndex + delta, !shouldKeepSearchFocus);
 }
 
 function setSearchScope(scope) {
@@ -1954,16 +2322,16 @@ function renderSearchResults() {
 
   if (matches.length === 0) {
     dom.searchResults.classList.add("hidden");
-    dom.searchSummary.textContent = state.searchOptions.query ? "0 筆結果" : "0 筆結果";
+    dom.searchSummary.textContent = "0 / 0";
     return;
   }
 
   const tabCount = new Set(matches.map((m) => m.tabId)).size;
-  const currentNum = state.activeMatchIndex >= 0 ? `${state.activeMatchIndex + 1} / ` : "";
+  const currentNum = state.activeMatchIndex >= 0 ? state.activeMatchIndex + 1 : 0;
   dom.searchSummary.textContent =
     state.searchOptions.scope === "allOpenTabs"
-      ? `${currentNum}${matches.length} 筆（${tabCount} 個頁籤）`
-      : `${currentNum}${matches.length} 筆`;
+      ? `${currentNum} / ${matches.length}（${tabCount} 頁籤）`
+      : `${currentNum} / ${matches.length}`;
 
   // Group matches by tabId preserving tab order
   const groups = new Map();
@@ -2027,6 +2395,9 @@ function renderSearchResults() {
 
   dom.searchResults.appendChild(frag);
   dom.searchResults.classList.remove("hidden");
+  if (state.searchDialogPos) {
+    applySearchDialogPosition(state.searchDialogPos);
+  }
 
   const activeEl = dom.searchResults.querySelector(".result-item.active");
   if (activeEl) {
@@ -2216,7 +2587,9 @@ function handleEditorInput() {
   if (state.previewDebounceTimer) clearTimeout(state.previewDebounceTimer);
   state.previewDebounceTimer = setTimeout(() => {
     state.previewDebounceTimer = null;
-    refreshPreview(getEditorText());
+    const text = getEditorText();
+    refreshPreview(text);
+    renderOutline(text);
   }, 120);
 
   if (state.searchOpen && state.searchOptions.query) {
@@ -2701,7 +3074,7 @@ function setupSplitter() {
 
   dom.splitter.addEventListener("pointermove", (e) => {
     if (!dragging) return;
-    const rect = dom.workspace.getBoundingClientRect();
+    const rect = dom.editorSplitWrap.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = (e.clientX - rect.left) / rect.width;
     applySplitRatio(ratio);
@@ -2729,7 +3102,11 @@ function setupShortcuts() {
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
     const anyModalOpen =
-      state.modalOpen || state.exportModalOpen || state.themeModalOpen || state.displayModalOpen;
+      state.modalOpen ||
+      state.gotoLineOpen ||
+      state.exportModalOpen ||
+      state.themeModalOpen ||
+      state.displayModalOpen;
 
     if (
       anyModalOpen &&
@@ -2739,6 +3116,8 @@ function setupShortcuts() {
         key === "s" ||
         key === "p" ||
         key === "f" ||
+        key === "h" ||
+        key === "g" ||
         key === "w" ||
         key === "z" ||
         key === "y")
@@ -2787,10 +3166,19 @@ function setupShortcuts() {
       handlePrintDocument();
     } else if (mod && !e.shiftKey && !e.altKey && key === "f") {
       e.preventDefault();
-      openSearchPanel("currentTab");
+      openSearchPanel("currentTab", "search");
+    } else if (mod && !e.shiftKey && !e.altKey && key === "h") {
+      e.preventDefault();
+      openSearchPanel(null, "replace");
     } else if (mod && e.shiftKey && !e.altKey && key === "f") {
       e.preventDefault();
-      openSearchPanel("allOpenTabs");
+      openSearchPanel("allOpenTabs", "search");
+    } else if (mod && !e.shiftKey && !e.altKey && key === "g") {
+      e.preventDefault();
+      openGotoLineDialog();
+    } else if (e.key === "F3" && !mod && !e.altKey && !anyModalOpen) {
+      e.preventDefault();
+      stepSearchMatch(e.shiftKey ? -1 : 1);
     } else if (mod && !e.shiftKey && !e.altKey && key === "w") {
       e.preventDefault();
       if (state.workspace.activeTabId != null) {
@@ -2811,6 +3199,9 @@ function setupShortcuts() {
       } else {
         handleUndo();
       }
+    } else if (e.key === "Escape" && state.gotoLineOpen && !state.modalOpen) {
+      e.preventDefault();
+      closeGotoLineDialog();
     } else if (e.key === "Escape" && state.displayModalOpen && !state.modalOpen) {
       e.preventDefault();
       closeDisplayModal();
@@ -2916,6 +3307,8 @@ function bindUI() {
   });
 
   dom.btnThemeManager.addEventListener("click", openThemeModal);
+  dom.btnOutline?.addEventListener("click", () => setOutlineOpen(!state.displayPrefs.outlineOpen));
+  dom.btnCloseOutline?.addEventListener("click", () => setOutlineOpen(false));
   dom.btnWordWrap.addEventListener("click", () => setWordWrap(!state.displayPrefs.wordWrap));
   dom.btnScrollSync.addEventListener("click", () => setScrollSync(!state.displayPrefs.scrollSync));
   dom.btnDisplaySettings.addEventListener("click", openDisplayModal);
@@ -2962,6 +3355,15 @@ function bindUI() {
   dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
   dom.dsScrollSync.addEventListener("change", () => setScrollSync(dom.dsScrollSync.checked));
   dom.statusZoom.addEventListener("click", () => setZoomPercent(100, { immediate: true }));
+  dom.statusCursor?.addEventListener("click", openGotoLineDialog);
+  dom.statusEol?.addEventListener("click", handleToggleLineEnding);
+  dom.gotoLineForm?.addEventListener("submit", handleGotoLineSubmit);
+  dom.btnGotoCancel?.addEventListener("click", () => closeGotoLineDialog());
+  dom.gotoLineBackdrop?.addEventListener("click", (e) => {
+    if (e.target === dom.gotoLineBackdrop) {
+      closeGotoLineDialog();
+    }
+  });
 
   const onZoomWheel = (e) => {
     if (!e.ctrlKey && !e.metaKey) return;
@@ -3112,20 +3514,12 @@ function bindUI() {
   dom.searchInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      if (state.searchMatches.length === 0) {
-        runSearch({ jumpFirst: true });
-      } else {
-        jumpToMatch(state.activeMatchIndex + (e.shiftKey ? -1 : 1), false);
-      }
+      stepSearchMatch(e.shiftKey ? -1 : 1);
     }
   });
 
-  dom.btnSearchPrev.addEventListener("click", () =>
-    jumpToMatch(state.activeMatchIndex - 1, false)
-  );
-  dom.btnSearchNext.addEventListener("click", () =>
-    jumpToMatch(state.activeMatchIndex + 1, false)
-  );
+  dom.btnSearchPrev.addEventListener("click", () => stepSearchMatch(-1));
+  dom.btnSearchNext.addEventListener("click", () => stepSearchMatch(1));
   dom.btnCloseSearch.addEventListener("click", closeSearchPanel);
   dom.btnReplaceOne.addEventListener("click", handleReplaceOne);
   dom.btnReplaceAll.addEventListener("click", handleReplaceAll);
@@ -3157,6 +3551,7 @@ async function bootstrap() {
   applyDisplayPrefs({ persist: false });
   setupScrollSync();
   setupSplitter();
+  setupSearchDialogDrag();
   setupShortcuts();
   await initTheme();
   await syncDisplayPrefsFromBackend();

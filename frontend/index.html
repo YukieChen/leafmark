@@ -42,7 +42,7 @@
       <div class="toolbar-sep" aria-hidden="true"></div>
 
       <div class="toolbar-group">
-        <button id="btn-search" class="tb-btn" type="button" title="搜尋與取代 (Ctrl+F / Ctrl+Shift+F)">
+        <button id="btn-search" class="tb-btn" type="button" title="搜尋與取代 (Ctrl+F / Ctrl+H / Ctrl+Shift+F)">
           <span class="tb-icon">🔍</span><span>搜尋取代</span>
         </button>
         <button id="btn-export-pdf" class="tb-btn" type="button" title="匯出 PDF 與樣式設定">
@@ -62,6 +62,9 @@
       </div>
 
       <div class="toolbar-group">
+        <button id="btn-outline" class="tb-btn" type="button" title="切換大綱側欄" aria-pressed="false">
+          <span>大綱</span>
+        </button>
         <button id="btn-word-wrap" class="tb-btn active" type="button" title="切換自動折行" aria-pressed="true">
           <span>自動折行</span>
         </button>
@@ -86,42 +89,6 @@
       <button id="btn-add-tab" class="tab-add-btn" type="button" title="新增頁籤 (Ctrl+N)" aria-label="新增頁籤">＋</button>
     </nav>
 
-    <!-- Multi-file Search & Replace Panel -->
-    <section id="search-panel" class="search-panel hidden" aria-label="搜尋與取代">
-      <div class="search-controls">
-        <div class="search-row">
-          <div class="scope-switch" role="group" aria-label="搜尋範圍">
-            <button id="scope-current" class="scope-btn active" type="button" data-scope="currentTab">目前頁籤</button>
-            <button id="scope-all" class="scope-btn" type="button" data-scope="allOpenTabs">所有已開啟頁籤</button>
-          </div>
-
-          <input id="search-input" class="search-field" type="text" placeholder="搜尋內容..." autocomplete="off" spellcheck="false" />
-
-          <div class="search-flags" role="group" aria-label="搜尋選項">
-            <button id="opt-case" class="flag-btn" type="button" title="區分大小寫 (Aa)" aria-pressed="false">Aa</button>
-            <button id="opt-word" class="flag-btn" type="button" title="全字匹配 (W)" aria-pressed="false">W</button>
-            <button id="opt-regex" class="flag-btn" type="button" title="正規表示式 (.*)" aria-pressed="false">.*</button>
-          </div>
-
-          <button id="btn-search-prev" class="mini-btn" type="button" title="上一筆 (Shift+Enter)">↑</button>
-          <button id="btn-search-next" class="mini-btn" type="button" title="下一筆 (Enter)">↓</button>
-          <span id="search-summary" class="search-summary">0 筆結果</span>
-          <button id="btn-close-search" class="mini-btn close-x" type="button" title="關閉搜尋面板 (Esc)" aria-label="關閉搜尋面板">×</button>
-        </div>
-
-        <div class="search-row">
-          <span class="replace-label">取代為</span>
-          <input id="replace-input" class="search-field" type="text" placeholder="取代文字..." autocomplete="off" spellcheck="false" />
-          <button id="btn-replace-one" class="action-btn" type="button" title="取代目前選中匹配">取代單筆</button>
-          <button id="btn-replace-all" class="action-btn primary" type="button" title="取代範圍內所有匹配（僅修改記憶體並標記未存）">全部取代</button>
-        </div>
-
-        <div id="search-error" class="search-error hidden" role="alert"></div>
-      </div>
-
-      <div id="search-results" class="search-results hidden" aria-label="匹配結果清單"></div>
-    </section>
-
     <!-- Main Editor & Preview Split Area -->
     <main id="workspace" class="workspace mode-split">
       <!-- Empty Workspace State -->
@@ -137,18 +104,30 @@
         </div>
       </div>
 
-      <!-- Editor Pane -->
-      <section id="editor-pane" class="pane editor-pane" aria-label="Markdown 編輯器">
-        <div id="editor-host" class="editor-host"></div>
-      </section>
+      <!-- Collapsible Markdown Outline Sidebar -->
+      <aside id="outline-pane" class="outline-pane hidden" aria-label="文件大綱">
+        <div class="outline-header">
+          <span class="outline-title">大綱</span>
+          <button id="btn-close-outline" class="mini-btn close-x outline-close-btn" type="button" title="關閉大綱" aria-label="關閉大綱">×</button>
+        </div>
+        <div id="outline-list" class="outline-list" role="list"></div>
+      </aside>
 
-      <!-- Draggable Splitter -->
-      <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="調整編輯與預覽寬度"></div>
+      <!-- Editor & Preview Split Container -->
+      <div id="editor-split-wrap" class="editor-split-wrap">
+        <!-- Editor Pane -->
+        <section id="editor-pane" class="pane editor-pane" aria-label="Markdown 編輯器">
+          <div id="editor-host" class="editor-host"></div>
+        </section>
 
-      <!-- Preview Pane -->
-      <section id="preview-pane" class="pane preview-pane" aria-label="即時預覽">
-        <article id="preview" class="markdown-body"></article>
-      </section>
+        <!-- Draggable Splitter -->
+        <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="調整編輯與預覽寬度"></div>
+
+        <!-- Preview Pane -->
+        <section id="preview-pane" class="pane preview-pane" aria-label="即時預覽">
+          <article id="preview" class="markdown-body"></article>
+        </section>
+      </div>
     </main>
 
     <!-- Status Bar -->
@@ -159,12 +138,67 @@
       </div>
       <div class="status-right">
         <button id="status-zoom" class="status-item status-zoom-btn" type="button" title="點擊重設縮放為 100%（Ctrl++ / Ctrl+- / Ctrl+0）">100%</button>
-        <span id="status-cursor" class="status-item">Ln 1, Col 1</span>
+        <button id="status-cursor" class="status-item status-action-btn" type="button" title="點擊或按 Ctrl+G 跳至指定行號">Ln 1, Col 1</button>
         <span id="status-counts" class="status-item">1 行 · 0 字</span>
         <span id="status-encoding" class="status-item">UTF-8</span>
-        <span id="status-eol" class="status-item">LF</span>
+        <button id="status-eol" class="status-item status-action-btn" type="button" title="點擊切換換行符 (LF / CRLF)">LF</button>
       </div>
     </footer>
+  </div>
+
+  <!-- Floating Draggable Search & Replace Dialog -->
+  <section id="search-dialog" class="search-dialog hidden" role="dialog" aria-modal="false" aria-label="搜尋與取代">
+    <div id="search-dialog-header" class="search-dialog-header">
+      <span class="search-dialog-title">搜尋與取代</span>
+      <div class="scope-switch" role="group" aria-label="搜尋範圍">
+        <button id="scope-current" class="scope-btn active" type="button" data-scope="currentTab">目前頁籤</button>
+        <button id="scope-all" class="scope-btn" type="button" data-scope="allOpenTabs">全部頁籤</button>
+      </div>
+      <button id="btn-close-search" class="mini-btn close-x search-dialog-close" type="button" title="關閉搜尋視窗 (Esc)" aria-label="關閉搜尋視窗">×</button>
+    </div>
+
+    <div class="search-dialog-body">
+      <div class="search-row">
+        <label class="search-row-label" for="search-input">尋找</label>
+        <input id="search-input" class="search-field" type="text" placeholder="搜尋內容..." autocomplete="off" spellcheck="false" />
+        <button id="btn-search-prev" class="mini-btn" type="button" title="上一筆 (Shift+F3 / Shift+Enter)">↑</button>
+        <button id="btn-search-next" class="mini-btn" type="button" title="下一筆 (F3 / Enter)">↓</button>
+        <span id="search-summary" class="search-summary">0 / 0</span>
+      </div>
+
+      <div class="search-row">
+        <label class="search-row-label" for="replace-input">取代</label>
+        <input id="replace-input" class="search-field" type="text" placeholder="取代文字..." autocomplete="off" spellcheck="false" />
+        <button id="btn-replace-one" class="action-btn" type="button" title="取代目前選中匹配">取代</button>
+        <button id="btn-replace-all" class="action-btn primary" type="button" title="取代範圍內所有匹配（僅修改記憶體並標記未存）">全部取代</button>
+      </div>
+
+      <div class="search-row search-options-row">
+        <div class="search-flags" role="group" aria-label="搜尋選項">
+          <button id="opt-case" class="flag-btn" type="button" title="區分大小寫 (Aa)" aria-pressed="false">Aa</button>
+          <button id="opt-word" class="flag-btn" type="button" title="全字匹配 (W)" aria-pressed="false">W</button>
+          <button id="opt-regex" class="flag-btn" type="button" title="正規表示式 (.*)" aria-pressed="false">.*</button>
+        </div>
+        <span class="search-hint">F3 下一筆 · Shift+F3 上一筆 · Esc 關閉</span>
+      </div>
+
+      <div id="search-error" class="search-error hidden" role="alert"></div>
+    </div>
+
+    <div id="search-results" class="search-results hidden" aria-label="匹配結果清單"></div>
+  </section>
+
+  <!-- Go To Line Dialog -->
+  <div id="goto-line-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="goto-line-title">
+    <form id="goto-line-form" class="modal-card goto-line-card" novalidate>
+      <h3 id="goto-line-title" class="modal-title">跳至指定行號</h3>
+      <label id="goto-line-label" class="goto-line-label" for="goto-line-input">行號 (1..1)</label>
+      <input id="goto-line-input" class="search-field goto-line-input" type="number" min="1" step="1" inputmode="numeric" autocomplete="off" />
+      <div class="modal-actions">
+        <button id="btn-goto-cancel" class="action-btn" type="button">取消</button>
+        <button id="btn-goto-confirm" class="action-btn primary" type="submit">跳轉</button>
+      </div>
+    </form>
   </div>
 
   <!-- Drag & Drop Overlay -->
