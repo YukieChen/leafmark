@@ -39,6 +39,7 @@ const listen = tauriApi?.event?.listen
 const DISPLAY_PREFS_KEY = "leafmark.displayPrefs.v1";
 const DEFAULT_DISPLAY_PREFS = {
   wordWrap: true,
+  scrollSync: false,
   zoomPercent: 100,
   editorFontFamily: '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace',
   editorFontSizePx: 14,
@@ -110,6 +111,7 @@ const dom = {
   btnExportPdf: document.getElementById("btn-export-pdf"),
   btnPrint: document.getElementById("btn-print"),
   btnWordWrap: document.getElementById("btn-word-wrap"),
+  btnScrollSync: document.getElementById("btn-scroll-sync"),
   btnDisplaySettings: document.getElementById("btn-display-settings"),
   btnThemeManager: document.getElementById("btn-theme-manager"),
   btnTheme: document.getElementById("btn-theme"),
@@ -234,6 +236,7 @@ const dom = {
   dsPreviewSize: document.getElementById("ds-preview-size"),
   dsZoomPercent: document.getElementById("ds-zoom-percent"),
   dsWordWrap: document.getElementById("ds-word-wrap"),
+  dsScrollSync: document.getElementById("ds-scroll-sync"),
   displayStatus: document.getElementById("display-status"),
 
   modalBackdrop: document.getElementById("modal-backdrop"),
@@ -1154,6 +1157,7 @@ function loadDisplayPrefs() {
     const parsed = JSON.parse(raw);
     return {
       wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
+      scrollSync: typeof parsed.scrollSync === "boolean" ? parsed.scrollSync : DEFAULT_DISPLAY_PREFS.scrollSync,
       zoomPercent: Math.round(clampNumber(parsed.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent) / 10) * 10,
       editorFontFamily: safeCssFontFamily(parsed.editorFontFamily) || DEFAULT_DISPLAY_PREFS.editorFontFamily,
       editorFontSizePx: Math.round(clampNumber(parsed.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
@@ -1184,6 +1188,7 @@ function fromBackendFontValue(fontValue, defaultStack) {
 function toBackendDisplayPrefs(prefs) {
   return {
     wordWrap: Boolean(prefs.wordWrap),
+    scrollSync: Boolean(prefs.scrollSync),
     zoom: Math.round(clampNumber(prefs.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent)),
     editorFont: toBackendFontValue(prefs.editorFontFamily, DEFAULT_DISPLAY_PREFS.editorFontFamily),
     editorFontSizePx: Math.round(clampNumber(prefs.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
@@ -1195,6 +1200,7 @@ function toBackendDisplayPrefs(prefs) {
 function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS) {
   return {
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
+    scrollSync: typeof backendPrefs.scrollSync === "boolean" ? backendPrefs.scrollSync : basePrefs.scrollSync,
     zoomPercent: Math.round(clampNumber(backendPrefs.zoom, 70, 220, basePrefs.zoomPercent) / 10) * 10,
     editorFontFamily: fromBackendFontValue(backendPrefs.editorFont, DEFAULT_DISPLAY_PREFS.editorFontFamily),
     editorFontSizePx: Math.round(clampNumber(backendPrefs.editorFontSizePx, 11, 28, basePrefs.editorFontSizePx)),
@@ -1285,6 +1291,10 @@ function applyDisplayPrefs({ persist = true, immediate = false } = {}) {
     dom.btnWordWrap.classList.toggle("active", prefs.wordWrap);
     dom.btnWordWrap.setAttribute("aria-pressed", String(prefs.wordWrap));
   }
+  if (dom.btnScrollSync) {
+    dom.btnScrollSync.classList.toggle("active", prefs.scrollSync);
+    dom.btnScrollSync.setAttribute("aria-pressed", String(prefs.scrollSync));
+  }
   if (dom.statusZoom) {
     dom.statusZoom.textContent = `${prefs.zoomPercent}%`;
   }
@@ -1303,6 +1313,12 @@ function setWordWrap(enabled) {
   state.displayPrefs.wordWrap = Boolean(enabled);
   if (dom.dsWordWrap) dom.dsWordWrap.checked = state.displayPrefs.wordWrap;
   applyDisplayPrefs({ immediate: true });
+}
+
+function setScrollSync(enabled) {
+  state.displayPrefs.scrollSync = Boolean(enabled);
+  if (dom.dsScrollSync) dom.dsScrollSync.checked = state.displayPrefs.scrollSync;
+  applyDisplayPrefs({ persist: true, immediate: true });
 }
 
 function setZoomPercent(nextPercent, { immediate = false } = {}) {
@@ -1338,6 +1354,7 @@ function fillDisplaySettingsForm() {
   dom.dsPreviewSize.value = String(p.previewFontSizePx);
   dom.dsZoomPercent.value = String(p.zoomPercent);
   dom.dsWordWrap.checked = p.wordWrap;
+  if (dom.dsScrollSync) dom.dsScrollSync.checked = p.scrollSync;
 }
 
 function openDisplayModal() {
@@ -2626,6 +2643,7 @@ function setupScrollSync() {
   if (!scroller) return;
 
   scroller.addEventListener("scroll", () => {
+    if (!state.displayPrefs.scrollSync) return;
     if (state.viewMode !== "split" || state.syncingScroll) return;
 
     const maxEditor = scroller.scrollHeight - scroller.clientHeight;
@@ -2641,6 +2659,7 @@ function setupScrollSync() {
   });
 
   dom.previewPane.addEventListener("scroll", () => {
+    if (!state.displayPrefs.scrollSync) return;
     if (state.viewMode !== "split" || state.syncingScroll) return;
 
     const maxEditor = scroller.scrollHeight - scroller.clientHeight;
@@ -2885,6 +2904,7 @@ function bindUI() {
 
   dom.btnThemeManager.addEventListener("click", openThemeModal);
   dom.btnWordWrap.addEventListener("click", () => setWordWrap(!state.displayPrefs.wordWrap));
+  dom.btnScrollSync.addEventListener("click", () => setScrollSync(!state.displayPrefs.scrollSync));
   dom.btnDisplaySettings.addEventListener("click", openDisplayModal);
   dom.btnCloseDisplayModal.addEventListener("click", closeDisplayModal);
   dom.btnDisplayClose.addEventListener("click", closeDisplayModal);
@@ -2927,6 +2947,7 @@ function bindUI() {
     applyDisplayPrefs();
   });
   dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
+  dom.dsScrollSync.addEventListener("change", () => setScrollSync(dom.dsScrollSync.checked));
   dom.statusZoom.addEventListener("click", () => setZoomPercent(100, { immediate: true }));
 
   const onZoomWheel = (e) => {

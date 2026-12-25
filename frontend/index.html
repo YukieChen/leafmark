@@ -65,6 +65,9 @@
         <button id="btn-word-wrap" class="tb-btn active" type="button" title="切換自動折行" aria-pressed="true">
           <span>自動折行</span>
         </button>
+        <button id="btn-scroll-sync" class="tb-btn" type="button" title="切換編輯區與預覽區同步捲動" aria-pressed="false">
+          <span>同步捲動</span>
+        </button>
         <button id="btn-display-settings" class="tb-btn" type="button" title="顯示設定（字體、字級、自動折行、縮放）" aria-label="開啟顯示設定">
           <span class="tb-icon">⚙</span><span>顯示設定</span>
         </button>
@@ -381,6 +384,10 @@
         <label class="export-check-row">
           <input id="ds-word-wrap" type="checkbox" checked />
           <span>自動折行（消除底部橫捲軸，行號自動對齊）</span>
+        </label>
+        <label class="export-check-row">
+          <input id="ds-scroll-sync" type="checkbox" />
+          <span>編輯區與預覽區同步捲動</span>
         </label>
       </div>
 
