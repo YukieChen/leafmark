@@ -526,12 +526,40 @@ fn list_export_styles(state: State<'_, AppState>) -> Result<ExportStylesSnapshot
 }
 
 #[tauri::command]
+fn reload_export_styles(state: State<'_, AppState>) -> Result<ExportStylesSnapshot, String> {
+    let mut store = lock_export_styles(&state)?;
+    store.reload_from_disk();
+    Ok(store.list_styles())
+}
+
+#[tauri::command]
+fn open_export_styles_dir(state: State<'_, AppState>) -> Result<String, String> {
+    let dir = {
+        let store = lock_export_styles(&state)?;
+        store.styles_dir().to_path_buf()
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("無法建立匯出樣式資料夾 '{}'：{e}", dir.display()))?;
+
+    #[cfg(target_os = "windows")]
+    let spawn_res = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open").arg(&dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn_res = std::process::Command::new("xdg-open").arg(&dir).spawn();
+
+    spawn_res.map_err(|e| format!("無法開啟樣式資料夾 '{}'：{e}", dir.display()))?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 fn save_export_style(
     style: ExportStyle,
+    allow_overwrite: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<ExportStylesSnapshot, String> {
     let mut store = lock_export_styles(&state)?;
-    store.save_custom_style(style)?;
+    store.save_style_file(style, allow_overwrite.unwrap_or(true))?;
     Ok(store.list_styles())
 }
 
@@ -541,7 +569,7 @@ fn delete_export_style(
     state: State<'_, AppState>,
 ) -> Result<ExportStylesSnapshot, String> {
     let mut store = lock_export_styles(&state)?;
-    store.delete_custom_style(&style_id)
+    store.delete_style_file(&style_id)
 }
 
 #[tauri::command]
@@ -639,6 +667,7 @@ async fn export_tab_to_pdf(
             .ok_or_else(|| format!("找不到匯出樣式：{style_id}"))?
     };
 
+    let used_style_id = style.id.clone();
     let target_path = PathBuf::from(output_path);
     let result_path = target_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -646,6 +675,11 @@ async fn export_tab_to_pdf(
     })
     .await
     .map_err(|e| format!("PDF 匯出執行緒錯誤：{e}"))??;
+
+    // Remember the last successfully exported style as the next default.
+    if let Ok(mut store) = lock_export_styles(&state) {
+        let _ = store.set_active_style(&used_style_id);
+    }
 
     Ok(result_path.to_string_lossy().into_owned())
 }
@@ -700,6 +734,8 @@ pub fn run() {
             pick_theme_file,
             delete_theme,
             list_export_styles,
+            reload_export_styles,
+            open_export_styles_dir,
             save_export_style,
             delete_export_style,
             set_active_export_style,

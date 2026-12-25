@@ -1,9 +1,10 @@
-//! Export styles, print-isolated CSS/HTML generation, and headless Chromium/Edge PDF export.
+//! Export styles stored as standalone JSON/JSONC profiles in `export-styles/*.json`,
+//! print-isolated CSS/HTML generation, and headless Chromium/Edge PDF export.
 //! Never inherits the screen dark editor theme; all colors come strictly from validated `ExportStyle`.
 
 use crate::core::markdown::render_markdown_safe;
 use crate::core::syntax::escape_html;
-use crate::core::theme::validate_css_hex;
+use crate::core::theme::{strip_jsonc, validate_css_hex};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -15,15 +16,20 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-pub const BUILTIN_SCREEN_COLOR_ID: &str = "builtin-screen-color";
-pub const BUILTIN_PRINT_BW_ID: &str = "builtin-print-bw";
+pub const DEFAULT_STYLE_ID: &str = "default";
+pub const PRINT_BW_STYLE_ID: &str = "print-bw";
+pub const EXPORT_STYLES_SUBDIR: &str = "export-styles";
+pub const EXPORT_STATE_FILE: &str = "export-state.json";
 
+pub const MIN_HEADING_SIZE_PT: f32 = 8.0;
+pub const MAX_HEADING_SIZE_PT: f32 = 48.0;
 pub const MIN_FONT_SIZE_PT: f32 = 8.0;
 pub const MAX_FONT_SIZE_PT: f32 = 24.0;
 pub const MIN_LINE_HEIGHT: f32 = 1.1;
 pub const MAX_LINE_HEIGHT: f32 = 2.5;
 pub const MIN_MARGIN_MM: f32 = 5.0;
 pub const MAX_MARGIN_MM: f32 = 40.0;
+const MAX_STYLE_ID_LEN: usize = 64;
 
 const PDF_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const PDF_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -36,15 +42,61 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ExportStyle {
-    pub id: String,
+pub struct HeadingStyle {
+    pub size_pt: f32,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HeadingLevels {
+    pub h1: HeadingStyle,
+    pub h2: HeadingStyle,
+    pub h3: HeadingStyle,
+    pub h4: HeadingStyle,
+    pub h5: HeadingStyle,
+    pub h6: HeadingStyle,
+}
+
+impl Default for HeadingLevels {
+    fn default() -> Self {
+        Self {
+            h1: HeadingStyle {
+                size_pt: 20.0,
+                color: "#1d4ed8".to_string(),
+            },
+            h2: HeadingStyle {
+                size_pt: 16.0,
+                color: "#2563eb".to_string(),
+            },
+            h3: HeadingStyle {
+                size_pt: 13.5,
+                color: "#0369a1".to_string(),
+            },
+            h4: HeadingStyle {
+                size_pt: 12.0,
+                color: "#334155".to_string(),
+            },
+            h5: HeadingStyle {
+                size_pt: 11.0,
+                color: "#475569".to_string(),
+            },
+            h6: HeadingStyle {
+                size_pt: 10.5,
+                color: "#64748b".to_string(),
+            },
+        }
+    }
+}
+
+/// Clean, human-editable JSON schema stored on disk at `export-styles/<id>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExportStyleFile {
     pub name: String,
-    pub builtin: bool,
     pub page_background: String,
     pub text_color: String,
-    pub h1_color: String,
-    pub h2_color: String,
-    pub h3_color: String,
+    pub headings: HeadingLevels,
     pub link_color: String,
     pub code_bg: String,
     pub code_text: String,
@@ -57,12 +109,110 @@ pub struct ExportStyle {
     pub grayscale_print: bool,
 }
 
+impl Default for ExportStyleFile {
+    fn default() -> Self {
+        Self {
+            name: "Default (螢幕閱讀彩色)".to_string(),
+            page_background: "#ffffff".to_string(),
+            text_color: "#1f2937".to_string(),
+            headings: HeadingLevels::default(),
+            link_color: "#1d4ed8".to_string(),
+            code_bg: "#f3f4f6".to_string(),
+            code_text: "#111827".to_string(),
+            code_border: "#d1d5db".to_string(),
+            blockquote_border: "#93c5fd".to_string(),
+            blockquote_text: "#374151".to_string(),
+            font_size_pt: 11.0,
+            line_height: 1.65,
+            margin_mm: 16.0,
+            grayscale_print: false,
+        }
+    }
+}
+
+/// Runtime export style DTO exchanged between Rust and the frontend.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportStyle {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub is_default_preset: bool,
+    pub name: String,
+    pub page_background: String,
+    pub text_color: String,
+    #[serde(default)]
+    pub headings: HeadingLevels,
+    pub link_color: String,
+    pub code_bg: String,
+    pub code_text: String,
+    pub code_border: String,
+    pub blockquote_border: String,
+    pub blockquote_text: String,
+    pub font_size_pt: f32,
+    pub line_height: f32,
+    pub margin_mm: f32,
+    pub grayscale_print: bool,
+}
+
+impl ExportStyle {
+    fn from_file(id: String, file_path: &Path, file: ExportStyleFile) -> Self {
+        let file_name = format!("{id}.json");
+        let is_default_preset = is_default_preset_id(&id);
+        Self {
+            id,
+            file_name,
+            file_path: file_path.to_string_lossy().into_owned(),
+            is_default_preset,
+            name: file.name,
+            page_background: file.page_background,
+            text_color: file.text_color,
+            headings: file.headings,
+            link_color: file.link_color,
+            code_bg: file.code_bg,
+            code_text: file.code_text,
+            code_border: file.code_border,
+            blockquote_border: file.blockquote_border,
+            blockquote_text: file.blockquote_text,
+            font_size_pt: file.font_size_pt,
+            line_height: file.line_height,
+            margin_mm: file.margin_mm,
+            grayscale_print: file.grayscale_print,
+        }
+    }
+
+    fn to_file(&self) -> ExportStyleFile {
+        ExportStyleFile {
+            name: self.name.clone(),
+            page_background: self.page_background.clone(),
+            text_color: self.text_color.clone(),
+            headings: self.headings.clone(),
+            link_color: self.link_color.clone(),
+            code_bg: self.code_bg.clone(),
+            code_text: self.code_text.clone(),
+            code_border: self.code_border.clone(),
+            blockquote_border: self.blockquote_border.clone(),
+            blockquote_text: self.blockquote_text.clone(),
+            font_size_pt: self.font_size_pt,
+            line_height: self.line_height,
+            margin_mm: self.margin_mm,
+            grayscale_print: self.grayscale_print,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportStylesSnapshot {
     pub styles: Vec<ExportStyle>,
     pub active_style_id: String,
     pub print_style_id: String,
+    pub styles_dir: String,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,41 +222,50 @@ pub struct PrintDocument {
     pub css: String,
 }
 
-/// Built-in style: white paper, vivid blue H1, clean color headings & code background.
-pub fn builtin_screen_color_style() -> ExportStyle {
-    ExportStyle {
-        id: BUILTIN_SCREEN_COLOR_ID.to_string(),
-        name: "螢幕閱讀（彩色標題）".to_string(),
-        builtin: true,
-        page_background: "#ffffff".to_string(),
-        text_color: "#1f2937".to_string(),
-        h1_color: "#1d4ed8".to_string(),
-        h2_color: "#2563eb".to_string(),
-        h3_color: "#0369a1".to_string(),
-        link_color: "#1d4ed8".to_string(),
-        code_bg: "#f3f4f6".to_string(),
-        code_text: "#111827".to_string(),
-        code_border: "#d1d5db".to_string(),
-        blockquote_border: "#93c5fd".to_string(),
-        blockquote_text: "#374151".to_string(),
-        font_size_pt: 11.0,
-        line_height: 1.65,
-        margin_mm: 16.0,
-        grayscale_print: false,
-    }
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportStateFile {
+    last_export_style_id: Option<String>,
+    print_style_id: Option<String>,
 }
 
-/// Built-in style: pure white background, pure black text, zero fill backgrounds (toner-saving).
-pub fn builtin_print_bw_style() -> ExportStyle {
-    ExportStyle {
-        id: BUILTIN_PRINT_BW_ID.to_string(),
-        name: "黑白列印（省碳粉）".to_string(),
-        builtin: true,
+/// Default preset: `default.json` (screen reading with color headings).
+pub fn default_screen_color_style_file() -> ExportStyleFile {
+    ExportStyleFile::default()
+}
+
+/// Default preset: `print-bw.json` (toner-saving black-and-white print style).
+pub fn default_print_bw_style_file() -> ExportStyleFile {
+    ExportStyleFile {
+        name: "黑白列印 (省碳粉)".to_string(),
         page_background: "#ffffff".to_string(),
         text_color: "#000000".to_string(),
-        h1_color: "#000000".to_string(),
-        h2_color: "#000000".to_string(),
-        h3_color: "#000000".to_string(),
+        headings: HeadingLevels {
+            h1: HeadingStyle {
+                size_pt: 20.0,
+                color: "#000000".to_string(),
+            },
+            h2: HeadingStyle {
+                size_pt: 16.0,
+                color: "#111111".to_string(),
+            },
+            h3: HeadingStyle {
+                size_pt: 13.5,
+                color: "#111111".to_string(),
+            },
+            h4: HeadingStyle {
+                size_pt: 12.0,
+                color: "#222222".to_string(),
+            },
+            h5: HeadingStyle {
+                size_pt: 11.0,
+                color: "#222222".to_string(),
+            },
+            h6: HeadingStyle {
+                size_pt: 10.5,
+                color: "#333333".to_string(),
+            },
+        },
         link_color: "#000000".to_string(),
         code_bg: "#ffffff".to_string(),
         code_text: "#000000".to_string(),
@@ -120,8 +279,87 @@ pub fn builtin_print_bw_style() -> ExportStyle {
     }
 }
 
-pub fn is_builtin_style_id(id: &str) -> bool {
-    id == BUILTIN_SCREEN_COLOR_ID || id == BUILTIN_PRINT_BW_ID
+pub fn default_screen_color_style() -> ExportStyle {
+    ExportStyle::from_file(
+        DEFAULT_STYLE_ID.to_string(),
+        Path::new("default.json"),
+        default_screen_color_style_file(),
+    )
+}
+
+pub fn default_print_bw_style() -> ExportStyle {
+    ExportStyle::from_file(
+        PRINT_BW_STYLE_ID.to_string(),
+        Path::new("print-bw.json"),
+        default_print_bw_style_file(),
+    )
+}
+
+pub fn is_default_preset_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case(DEFAULT_STYLE_ID) || id.eq_ignore_ascii_case(PRINT_BW_STYLE_ID)
+}
+
+fn is_windows_reserved_name(id: &str) -> bool {
+    let upper = id.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Strictly validates a style profile ID (filename without `.json`).
+/// Blocks leading/trailing whitespace, path traversal (`..`, `/`, `\`), control chars, spaces,
+/// and Windows reserved device names.
+pub fn validate_style_id(raw: &str) -> Result<String, String> {
+    if raw != raw.trim() {
+        return Err(format!("樣式檔名 ID 不可包含前後空白：{raw:?}"));
+    }
+    if raw.is_empty() {
+        return Err("樣式檔名 ID 不可為空白".to_string());
+    }
+    if raw.len() > MAX_STYLE_ID_LEN {
+        return Err(format!("樣式檔名 ID 不可超過 {MAX_STYLE_ID_LEN} 個字元"));
+    }
+    if raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return Err(format!("樣式檔名 ID 含有不安全的路徑字元：{raw}"));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "樣式檔名 ID 僅允許英數字、連字號 (-) 與底線 (_)：{raw}"
+        ));
+    }
+    if is_windows_reserved_name(raw) {
+        return Err(format!("樣式檔名 ID 不可使用系統保留名稱：{raw}"));
+    }
+    Ok(raw.to_string())
 }
 
 fn require_hex(field: &str, raw: &str) -> Result<String, String> {
@@ -138,22 +376,45 @@ fn require_range(field: &str, value: f32, min: f32, max: f32) -> Result<f32, Str
     Ok(value)
 }
 
+fn validate_heading_style(field: &str, hs: &HeadingStyle) -> Result<HeadingStyle, String> {
+    let size_pt = require_range(
+        &format!("{field}.sizePt"),
+        hs.size_pt,
+        MIN_HEADING_SIZE_PT,
+        MAX_HEADING_SIZE_PT,
+    )?;
+    let color = require_hex(&format!("{field}.color"), &hs.color)?;
+    Ok(HeadingStyle { size_pt, color })
+}
+
+fn validate_heading_levels(levels: &HeadingLevels) -> Result<HeadingLevels, String> {
+    Ok(HeadingLevels {
+        h1: validate_heading_style("headings.h1", &levels.h1)?,
+        h2: validate_heading_style("headings.h2", &levels.h2)?,
+        h3: validate_heading_style("headings.h3", &levels.h3)?,
+        h4: validate_heading_style("headings.h4", &levels.h4)?,
+        h5: validate_heading_style("headings.h5", &levels.h5)?,
+        h6: validate_heading_style("headings.h6", &levels.h6)?,
+    })
+}
+
 /// Validates and normalizes an `ExportStyle`, rejecting CSS injection payloads and out-of-range metrics.
 pub fn validate_export_style(style: &ExportStyle) -> Result<ExportStyle, String> {
     let name = style.name.trim();
     if name.is_empty() {
         return Err("匯出樣式名稱不可為空白".to_string());
     }
+    let id = style.id.trim().to_string();
 
     Ok(ExportStyle {
-        id: style.id.trim().to_string(),
+        id,
+        file_name: style.file_name.clone(),
+        file_path: style.file_path.clone(),
+        is_default_preset: style.is_default_preset,
         name: name.to_string(),
-        builtin: style.builtin,
         page_background: require_hex("pageBackground", &style.page_background)?,
         text_color: require_hex("textColor", &style.text_color)?,
-        h1_color: require_hex("h1Color", &style.h1_color)?,
-        h2_color: require_hex("h2Color", &style.h2_color)?,
-        h3_color: require_hex("h3Color", &style.h3_color)?,
+        headings: validate_heading_levels(&style.headings)?,
         link_color: require_hex("linkColor", &style.link_color)?,
         code_bg: require_hex("codeBg", &style.code_bg)?,
         code_text: require_hex("codeText", &style.code_text)?,
@@ -177,19 +438,14 @@ pub fn validate_export_style(style: &ExportStyle) -> Result<ExportStyle, String>
     })
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct PersistedExportStyles {
-    active_style_id: Option<String>,
-    print_style_id: Option<String>,
-    custom_styles: Vec<ExportStyle>,
-}
-
-/// Persistent store for built-in and user-defined PDF/print export styles.
+/// Persistent directory-backed store for `export-styles/*.json` and `export-state.json`.
 pub struct ExportStyleStore {
-    path: PathBuf,
+    styles_dir: PathBuf,
+    state_path: PathBuf,
+    styles: Vec<ExportStyle>,
     active_style_id: String,
     print_style_id: String,
-    custom_styles: Vec<ExportStyle>,
+    warnings: Vec<String>,
 }
 
 impl ExportStyleStore {
@@ -203,95 +459,280 @@ impl ExportStyleStore {
         Self::load_from_dir(Self::default_dir())
     }
 
-    pub fn load_from_dir(dir: PathBuf) -> Self {
-        let path = dir.join("export_styles.json");
-        let persisted = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<PersistedExportStyles>(&s).ok())
-            .unwrap_or_default();
-
-        let custom_styles: Vec<ExportStyle> = persisted
-            .custom_styles
-            .into_iter()
-            .filter(|s| !is_builtin_style_id(&s.id))
-            .filter_map(|mut s| {
-                s.builtin = false;
-                validate_export_style(&s).ok()
-            })
-            .collect();
-
+    pub fn load_from_dir(base_dir: PathBuf) -> Self {
+        let styles_dir = base_dir.join(EXPORT_STYLES_SUBDIR);
+        let state_path = base_dir.join(EXPORT_STATE_FILE);
         let mut store = Self {
-            path,
-            active_style_id: persisted
-                .active_style_id
-                .unwrap_or_else(|| BUILTIN_SCREEN_COLOR_ID.to_string()),
-            print_style_id: persisted
-                .print_style_id
-                .unwrap_or_else(|| BUILTIN_PRINT_BW_ID.to_string()),
-            custom_styles,
+            styles_dir,
+            state_path,
+            styles: Vec::new(),
+            active_style_id: DEFAULT_STYLE_ID.to_string(),
+            print_style_id: PRINT_BW_STYLE_ID.to_string(),
+            warnings: Vec::new(),
         };
-
-        if store.get_style(&store.active_style_id).is_none() {
-            store.active_style_id = BUILTIN_SCREEN_COLOR_ID.to_string();
-        }
-        if store.get_style(&store.print_style_id).is_none() {
-            store.print_style_id = BUILTIN_PRINT_BW_ID.to_string();
-        }
+        store.reload_from_disk();
         store
     }
 
-    fn persist(&self) -> Result<(), String> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "Failed to create export styles dir '{}': {e}",
-                parent.display()
-            )
-        })?;
+    pub fn styles_dir(&self) -> &Path {
+        &self.styles_dir
+    }
 
-        let state = PersistedExportStyles {
-            active_style_id: Some(self.active_style_id.clone()),
+    fn ensure_default_files(&mut self) {
+        if let Err(e) = fs::create_dir_all(&self.styles_dir) {
+            self.warnings.push(format!(
+                "無法建立匯出樣式資料夾 '{}'：{e}",
+                self.styles_dir.display()
+            ));
+            return;
+        }
+
+        let defaults = [
+            (DEFAULT_STYLE_ID, default_screen_color_style_file()),
+            (PRINT_BW_STYLE_ID, default_print_bw_style_file()),
+        ];
+
+        for (id, preset) in defaults {
+            let path = self.styles_dir.join(format!("{id}.json"));
+            // Never overwrite an existing user-edited preset file.
+            if path.exists() {
+                continue;
+            }
+            match serde_json::to_vec_pretty(&preset) {
+                Ok(bytes) => {
+                    if let Err(e) = atomic_write_bytes(&path, &bytes) {
+                        self.warnings
+                            .push(format!("寫入預設樣式檔 '{id}.json' 失敗：{e}"));
+                    }
+                }
+                Err(e) => {
+                    self.warnings
+                        .push(format!("序列化預設樣式 '{id}.json' 失敗：{e}"));
+                }
+            }
+        }
+    }
+
+    /// Re-scans `export-styles/*.json` from disk and reloads `export-state.json`.
+    pub fn reload_from_disk(&mut self) {
+        self.warnings.clear();
+        self.ensure_default_files();
+
+        let mut loaded: Vec<ExportStyle> = Vec::new();
+        let entries = match fs::read_dir(&self.styles_dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                self.warnings.push(format!(
+                    "讀取匯出樣式資料夾 '{}' 失敗：{e}",
+                    self.styles_dir.display()
+                ));
+                self.apply_fallback_if_empty(&mut loaded);
+                self.styles = loaded;
+                self.reconcile_selected_ids();
+                return;
+            }
+        };
+
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    self.warnings.push(format!("讀取資料夾項目失敗：{e}"));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_json = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            if !is_json {
+                continue;
+            }
+
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("<unknown>")
+                .to_string();
+            let raw_id = match path.file_stem().and_then(|s| s.to_str()) {
+                Some(stem) => stem,
+                None => {
+                    self.warnings
+                        .push(format!("跳過無效檔名：'{file_name}'"));
+                    continue;
+                }
+            };
+
+            let id = match validate_style_id(raw_id) {
+                Ok(valid) => valid,
+                Err(reason) => {
+                    self.warnings
+                        .push(format!("跳過樣式檔 '{file_name}'：{reason}"));
+                    continue;
+                }
+            };
+
+            if let Some(existing) = loaded.iter().find(|s| s.id.eq_ignore_ascii_case(&id)) {
+                self.warnings.push(format!(
+                    "跳過樣式檔 '{file_name}'：與已載入的樣式 '{}' 發生大小寫名稱衝突",
+                    existing.file_name
+                ));
+                continue;
+            }
+
+            let raw_content = match fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.warnings
+                        .push(format!("讀取樣式檔 '{file_name}' 失敗：{e}"));
+                    continue;
+                }
+            };
+
+            let raw_no_bom = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
+            let stripped = strip_jsonc(raw_no_bom);
+            let parsed: ExportStyleFile = match serde_json::from_str(&stripped) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.warnings
+                        .push(format!("樣式檔 '{file_name}' JSON 解析失敗：{e}"));
+                    continue;
+                }
+            };
+
+            let candidate = ExportStyle::from_file(id, &path, parsed);
+            match validate_export_style(&candidate) {
+                Ok(valid) => loaded.push(valid),
+                Err(reason) => {
+                    self.warnings
+                        .push(format!("樣式檔 '{file_name}' 驗證失敗：{reason}"));
+                }
+            }
+        }
+
+        self.apply_fallback_if_empty(&mut loaded);
+        sort_styles(&mut loaded);
+        self.styles = loaded;
+        self.reconcile_selected_ids();
+    }
+
+    fn apply_fallback_if_empty(&mut self, loaded: &mut Vec<ExportStyle>) {
+        if loaded.is_empty() {
+            self.warnings.push(
+                "未載入任何有效樣式檔，暫時使用內建預設值（不覆寫現有檔案）".to_string(),
+            );
+            loaded.push(ExportStyle::from_file(
+                DEFAULT_STYLE_ID.to_string(),
+                &self.styles_dir.join("default.json"),
+                default_screen_color_style_file(),
+            ));
+            loaded.push(ExportStyle::from_file(
+                PRINT_BW_STYLE_ID.to_string(),
+                &self.styles_dir.join("print-bw.json"),
+                default_print_bw_style_file(),
+            ));
+        }
+    }
+
+    fn reconcile_selected_ids(&mut self) {
+        let persisted = fs::read_to_string(&self.state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ExportStateFile>(&s).ok())
+            .unwrap_or_default();
+
+        if let Some(last_id) = persisted.last_export_style_id {
+            if let Some(found) = self.styles.iter().find(|s| s.id.eq_ignore_ascii_case(&last_id)) {
+                self.active_style_id = found.id.clone();
+            } else {
+                self.active_style_id = self.fallback_style_id(DEFAULT_STYLE_ID);
+            }
+        } else if !self
+            .styles
+            .iter()
+            .any(|s| s.id.eq_ignore_ascii_case(&self.active_style_id))
+        {
+            self.active_style_id = self.fallback_style_id(DEFAULT_STYLE_ID);
+        }
+
+        if let Some(print_id) = persisted.print_style_id {
+            if let Some(found) = self
+                .styles
+                .iter()
+                .find(|s| s.id.eq_ignore_ascii_case(&print_id))
+            {
+                self.print_style_id = found.id.clone();
+            } else {
+                self.print_style_id = self.fallback_style_id(PRINT_BW_STYLE_ID);
+            }
+        } else if !self
+            .styles
+            .iter()
+            .any(|s| s.id.eq_ignore_ascii_case(&self.print_style_id))
+        {
+            self.print_style_id = self.fallback_style_id(PRINT_BW_STYLE_ID);
+        }
+    }
+
+    fn fallback_style_id(&self, preferred: &str) -> String {
+        if let Some(found) = self.styles.iter().find(|s| s.id.eq_ignore_ascii_case(preferred)) {
+            return found.id.clone();
+        }
+        if let Some(found) = self
+            .styles
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(DEFAULT_STYLE_ID))
+        {
+            return found.id.clone();
+        }
+        self.styles
+            .first()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| DEFAULT_STYLE_ID.to_string())
+    }
+
+    fn persist_state(&self) -> Result<(), String> {
+        let state = ExportStateFile {
+            last_export_style_id: Some(self.active_style_id.clone()),
             print_style_id: Some(self.print_style_id.clone()),
-            custom_styles: self.custom_styles.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| format!("Failed to serialize export styles: {e}"))?;
-
-        atomic_write_bytes(&self.path, &bytes)
+            .map_err(|e| format!("Failed to serialize export state: {e}"))?;
+        atomic_write_bytes(&self.state_path, &bytes)
     }
 
     pub fn list_styles(&self) -> ExportStylesSnapshot {
-        let mut styles = Vec::with_capacity(2 + self.custom_styles.len());
-        styles.push(builtin_screen_color_style());
-        styles.push(builtin_print_bw_style());
-        styles.extend(self.custom_styles.iter().cloned());
         ExportStylesSnapshot {
-            styles,
+            styles: self.styles.clone(),
             active_style_id: self.active_style_id.clone(),
             print_style_id: self.print_style_id.clone(),
+            styles_dir: self.styles_dir.to_string_lossy().into_owned(),
+            warnings: self.warnings.clone(),
         }
     }
 
     pub fn get_style(&self, id: &str) -> Option<ExportStyle> {
-        match id {
-            BUILTIN_SCREEN_COLOR_ID => Some(builtin_screen_color_style()),
-            BUILTIN_PRINT_BW_ID => Some(builtin_print_bw_style()),
-            _ => self.custom_styles.iter().find(|s| s.id == id).cloned(),
-        }
+        self.styles
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(id))
+            .cloned()
     }
 
     pub fn active_style(&self) -> ExportStyle {
         self.get_style(&self.active_style_id)
-            .unwrap_or_else(builtin_screen_color_style)
+            .or_else(|| self.styles.first().cloned())
+            .unwrap_or_else(default_screen_color_style)
     }
 
     pub fn print_style(&self) -> ExportStyle {
         self.get_style(&self.print_style_id)
-            .unwrap_or_else(builtin_print_bw_style)
+            .or_else(|| self.get_style(PRINT_BW_STYLE_ID))
+            .or_else(|| self.styles.first().cloned())
+            .unwrap_or_else(default_print_bw_style)
     }
 
     fn allocate_custom_id(&self) -> String {
@@ -299,96 +740,172 @@ impl ExportStyleStore {
         loop {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = format!("custom-{pid}-{seq}");
-            if !self.custom_styles.iter().any(|s| s.id == candidate) {
+            if !self
+                .styles
+                .iter()
+                .any(|s| s.id.eq_ignore_ascii_case(&candidate))
+                && !self.styles_dir.join(format!("{candidate}.json")).exists()
+            {
                 return candidate;
             }
         }
     }
 
-    /// Creates or updates a custom export style. Built-in IDs cannot be overwritten.
-    pub fn save_custom_style(&mut self, style: ExportStyle) -> Result<ExportStyle, String> {
-        let mut validated = validate_export_style(&style)?;
-        if is_builtin_style_id(&validated.id) {
-            return Err("內建匯出樣式不可覆寫，請另存為自訂樣式".to_string());
-        }
-        validated.builtin = false;
-        if validated.id.is_empty() {
-            validated.id = self.allocate_custom_id();
-        } else if !validated
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err("自訂樣式 ID 僅允許英數字、連字號與底線".to_string());
-        }
-
-        if let Some(existing) = self.custom_styles.iter_mut().find(|s| s.id == validated.id) {
-            *existing = validated.clone();
+    /// Saves a style profile as prettified `export-styles/<id>.json`.
+    /// When `allow_overwrite` is `false`, rejects any case-insensitive ID collision.
+    /// When `allow_overwrite` is `true`, overwrites the canonical existing entry in place
+    /// (preserving original ID casing and `is_default_preset`) without creating duplicates.
+    pub fn save_style_file(
+        &mut self,
+        style: ExportStyle,
+        allow_overwrite: bool,
+    ) -> Result<ExportStyle, String> {
+        let requested_id = if style.id.is_empty() {
+            self.allocate_custom_id()
         } else {
-            self.custom_styles.push(validated.clone());
+            validate_style_id(&style.id)?
+        };
+
+        let existing_idx = self
+            .styles
+            .iter()
+            .position(|s| s.id.eq_ignore_ascii_case(&requested_id));
+
+        if !allow_overwrite && existing_idx.is_some() {
+            let existing_id = &self.styles[existing_idx.unwrap()].id;
+            return Err(format!(
+                "設定檔 '{existing_id}.json' 已存在，請更換不同的檔名 ID"
+            ));
         }
 
-        self.persist()?;
-        Ok(validated)
+        let canonical_id = match existing_idx {
+            Some(idx) => self.styles[idx].id.clone(),
+            None => requested_id,
+        };
+
+        let mut validated = validate_export_style(&style)?;
+        validated.id = canonical_id.clone();
+        let target_path = self.styles_dir.join(format!("{canonical_id}.json"));
+        let saved = ExportStyle::from_file(canonical_id.clone(), &target_path, validated.to_file());
+
+        let bytes = serde_json::to_vec_pretty(&saved.to_file())
+            .map_err(|e| format!("序列化匯出樣式失敗：{e}"))?;
+        atomic_write_bytes(&target_path, &bytes)?;
+
+        if let Some(idx) = existing_idx {
+            self.styles[idx] = saved.clone();
+        } else {
+            self.styles.push(saved.clone());
+            sort_styles(&mut self.styles);
+        }
+
+        Ok(saved)
     }
 
-    /// Deletes a custom export style. Falls back to built-in defaults if the deleted style was active.
-    pub fn delete_custom_style(&mut self, id: &str) -> Result<ExportStylesSnapshot, String> {
-        if is_builtin_style_id(id) {
-            return Err("內建匯出樣式無法刪除".to_string());
-        }
-        let before = self.custom_styles.len();
-        self.custom_styles.retain(|s| s.id != id);
-        if self.custom_styles.len() == before {
-            return Err(format!("找不到要刪除的匯出樣式：{id}"));
+    /// Deletes a custom style file `export-styles/<id>.json`.
+    /// Protects `default` and `print-bw` presets (case-insensitively) so baseline profiles always exist.
+    pub fn delete_style_file(&mut self, id: &str) -> Result<ExportStylesSnapshot, String> {
+        let valid_id = validate_style_id(id)?;
+        if is_default_preset_id(&valid_id) {
+            return Err("預設設定檔（default.json / print-bw.json）無法刪除，但可直接編輯或手改內容".to_string());
         }
 
-        if self.active_style_id == id {
-            self.active_style_id = BUILTIN_SCREEN_COLOR_ID.to_string();
+        let canonical_id = self
+            .styles
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(&valid_id))
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| valid_id.clone());
+
+        let target_path = self.styles_dir.join(format!("{canonical_id}.json"));
+        let existed_in_mem = self
+            .styles
+            .iter()
+            .any(|s| s.id.eq_ignore_ascii_case(&canonical_id));
+        let existed_on_disk = target_path.exists();
+        if !existed_in_mem && !existed_on_disk {
+            return Err(format!("找不到要刪除的匯出樣式：{valid_id}"));
         }
-        if self.print_style_id == id {
-            self.print_style_id = BUILTIN_PRINT_BW_ID.to_string();
+
+        if existed_on_disk {
+            fs::remove_file(&target_path)
+                .map_err(|e| format!("刪除樣式檔 '{canonical_id}.json' 失敗：{e}"))?;
         }
-        self.persist()?;
+        self.styles
+            .retain(|s| !s.id.eq_ignore_ascii_case(&canonical_id));
+
+        let mut state_dirty = false;
+        if self.active_style_id.eq_ignore_ascii_case(&canonical_id) {
+            self.active_style_id = self.fallback_style_id(DEFAULT_STYLE_ID);
+            state_dirty = true;
+        }
+        if self.print_style_id.eq_ignore_ascii_case(&canonical_id) {
+            self.print_style_id = self.fallback_style_id(PRINT_BW_STYLE_ID);
+            state_dirty = true;
+        }
+        if state_dirty {
+            self.persist_state()?;
+        }
+
         Ok(self.list_styles())
     }
 
+    /// Updates and persists `lastExportStyleId` in `export-state.json`.
     pub fn set_active_style(&mut self, id: &str) -> Result<ExportStyle, String> {
         let style = self
             .get_style(id)
             .ok_or_else(|| format!("找不到匯出樣式：{id}"))?;
         self.active_style_id = style.id.clone();
-        self.persist()?;
+        self.persist_state()?;
         Ok(style)
     }
 }
 
+fn sort_styles(styles: &mut [ExportStyle]) {
+    styles.sort_by(|a, b| {
+        let rank = |id: &str| match id {
+            DEFAULT_STYLE_ID => 0,
+            PRINT_BW_STYLE_ID => 1,
+            _ => 2,
+        };
+        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// Generates print-ready CSS from a validated `ExportStyle`.
+/// Explicitly emits `font-size` (pt) and `color` for H1–H6.
 /// When `scope` is `Some("#print-sheet")`, rules are scoped to that container for WebView `@media print`.
 pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<String, String> {
     let s = validate_export_style(style)?;
     let root = scope.unwrap_or("body");
     let sel = |sub: &str| format!("{root} {sub}");
 
-    let (page_bg, text_color, h1_color, h2_color, h3_color, link_color) = if s.grayscale_print {
-        (
-            "#ffffff",
-            "#000000",
-            "#000000",
-            "#000000",
-            "#000000",
-            "#000000",
-        )
-    } else {
-        (
-            s.page_background.as_str(),
-            s.text_color.as_str(),
-            s.h1_color.as_str(),
-            s.h2_color.as_str(),
-            s.h3_color.as_str(),
-            s.link_color.as_str(),
-        )
-    };
+    let (page_bg, text_color, link_color, h1_color, h2_color, h3_color, h4_color, h5_color, h6_color) =
+        if s.grayscale_print {
+            (
+                "#ffffff",
+                "#000000",
+                "#000000",
+                "#000000",
+                "#111111",
+                "#111111",
+                "#222222",
+                "#222222",
+                "#333333",
+            )
+        } else {
+            (
+                s.page_background.as_str(),
+                s.text_color.as_str(),
+                s.link_color.as_str(),
+                s.headings.h1.color.as_str(),
+                s.headings.h2.color.as_str(),
+                s.headings.h3.color.as_str(),
+                s.headings.h4.color.as_str(),
+                s.headings.h5.color.as_str(),
+                s.headings.h6.color.as_str(),
+            )
+        };
 
     let (code_bg, code_text, code_border, bq_border, bq_text, table_head_bg) =
         if s.grayscale_print {
@@ -428,7 +945,7 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
   font-weight: 700;
 }}"#,
             sel("[class^=\"tok-\"]"),
-            format!("{}, {}", sel(".tok-keyword"), sel(".tok-heading")),
+            sel(".tok-keyword"),
         )
     } else {
         format!(
@@ -498,24 +1015,32 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
   page-break-after: avoid;
 }}
 {h1} {{
-  font-size: 1.85em;
+  font-size: {h1_size:.2}pt;
   color: {h1_color};
   padding-bottom: 0.25em;
   border-bottom: 1.5px solid {h1_color};
 }}
 {h2} {{
-  font-size: 1.45em;
+  font-size: {h2_size:.2}pt;
   color: {h2_color};
   padding-bottom: 0.15em;
   border-bottom: 1px solid {code_border};
 }}
 {h3} {{
-  font-size: 1.2em;
+  font-size: {h3_size:.2}pt;
   color: {h3_color};
 }}
-{h4}, {h5}, {h6} {{
-  font-size: 1.05em;
-  color: {h3_color};
+{h4} {{
+  font-size: {h4_size:.2}pt;
+  color: {h4_color};
+}}
+{h5} {{
+  font-size: {h5_size:.2}pt;
+  color: {h5_color};
+}}
+{h6} {{
+  font-size: {h6_size:.2}pt;
+  color: {h6_color};
 }}
 {p} {{
   margin: 0.6em 0;
@@ -603,6 +1128,12 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
         margin_mm = s.margin_mm,
         font_size_pt = s.font_size_pt,
         line_height = s.line_height,
+        h1_size = s.headings.h1.size_pt,
+        h2_size = s.headings.h2.size_pt,
+        h3_size = s.headings.h3.size_pt,
+        h4_size = s.headings.h4.size_pt,
+        h5_size = s.headings.h5.size_pt,
+        h6_size = s.headings.h6.size_pt,
         h1 = sel("h1"),
         h2 = sel("h2"),
         h3 = sel("h3"),
@@ -951,92 +1482,274 @@ mod tests {
     }
 
     #[test]
-    fn builtin_styles_have_expected_defaults() {
-        let color = builtin_screen_color_style();
-        assert_eq!(color.id, BUILTIN_SCREEN_COLOR_ID);
-        assert!(color.builtin);
+    fn default_presets_have_expected_h1_to_h6_values() {
+        let color = default_screen_color_style();
+        assert_eq!(color.id, DEFAULT_STYLE_ID);
+        assert!(color.is_default_preset);
+        assert_eq!(color.file_name, "default.json");
+        assert_eq!(color.name, "Default (螢幕閱讀彩色)");
         assert_eq!(color.page_background, "#ffffff");
-        assert_eq!(color.h1_color, "#1d4ed8");
+        assert_eq!(color.text_color, "#1f2937");
         assert!(!color.grayscale_print);
+        assert_eq!(color.headings.h1, HeadingStyle { size_pt: 20.0, color: "#1d4ed8".to_string() });
+        assert_eq!(color.headings.h2, HeadingStyle { size_pt: 16.0, color: "#2563eb".to_string() });
+        assert_eq!(color.headings.h3, HeadingStyle { size_pt: 13.5, color: "#0369a1".to_string() });
+        assert_eq!(color.headings.h4, HeadingStyle { size_pt: 12.0, color: "#334155".to_string() });
+        assert_eq!(color.headings.h5, HeadingStyle { size_pt: 11.0, color: "#475569".to_string() });
+        assert_eq!(color.headings.h6, HeadingStyle { size_pt: 10.5, color: "#64748b".to_string() });
         assert!(validate_export_style(&color).is_ok());
 
-        let bw = builtin_print_bw_style();
-        assert_eq!(bw.id, BUILTIN_PRINT_BW_ID);
-        assert!(bw.builtin);
+        let bw = default_print_bw_style();
+        assert_eq!(bw.id, PRINT_BW_STYLE_ID);
+        assert!(bw.is_default_preset);
+        assert_eq!(bw.file_name, "print-bw.json");
+        assert_eq!(bw.name, "黑白列印 (省碳粉)");
         assert_eq!(bw.page_background, "#ffffff");
         assert_eq!(bw.text_color, "#000000");
-        assert_eq!(bw.h1_color, "#000000");
         assert!(bw.grayscale_print);
+        assert_eq!(bw.headings.h1, HeadingStyle { size_pt: 20.0, color: "#000000".to_string() });
+        assert_eq!(bw.headings.h2, HeadingStyle { size_pt: 16.0, color: "#111111".to_string() });
+        assert_eq!(bw.headings.h3, HeadingStyle { size_pt: 13.5, color: "#111111".to_string() });
+        assert_eq!(bw.headings.h4, HeadingStyle { size_pt: 12.0, color: "#222222".to_string() });
+        assert_eq!(bw.headings.h5, HeadingStyle { size_pt: 11.0, color: "#222222".to_string() });
+        assert_eq!(bw.headings.h6, HeadingStyle { size_pt: 10.5, color: "#333333".to_string() });
         assert!(validate_export_style(&bw).is_ok());
     }
 
     #[test]
+    fn rejects_unsafe_style_ids() {
+        for bad in [
+            "",
+            "   ",
+            "../evil",
+            "..\\evil",
+            "a/b",
+            "a\\b",
+            "foo.bar",
+            "con",
+            "CON",
+            "nul",
+            "com1",
+            "lpt9",
+            "bad\nid",
+            "has space",
+        ] {
+            assert!(
+                validate_style_id(bad).is_err(),
+                "expected unsafe style id to be rejected: {bad:?}"
+            );
+        }
+        for good in ["default", "print-bw", "screen-blue", "report_2026"] {
+            assert!(
+                validate_style_id(good).is_ok(),
+                "expected valid style id to pass: {good:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_css_injection_and_out_of_range_values() {
-        let mut bad_color = builtin_screen_color_style();
-        bad_color.h1_color = "#1d4ed8; } body { display: none".to_string();
+        let mut bad_color = default_screen_color_style();
+        bad_color.headings.h1.color = "#1d4ed8; } body { display: none".to_string();
         assert!(validate_export_style(&bad_color).is_err());
 
-        let mut bad_url = builtin_screen_color_style();
+        let mut bad_h6_size = default_screen_color_style();
+        bad_h6_size.headings.h6.size_pt = 60.0;
+        assert!(validate_export_style(&bad_h6_size).is_err());
+
+        let mut low_h1_size = default_screen_color_style();
+        low_h1_size.headings.h1.size_pt = 4.0;
+        assert!(validate_export_style(&low_h1_size).is_err());
+
+        let mut bad_url = default_screen_color_style();
         bad_url.page_background = "url(javascript:alert(1))".to_string();
         assert!(validate_export_style(&bad_url).is_err());
 
-        let mut bad_font = builtin_screen_color_style();
+        let mut bad_font = default_screen_color_style();
         bad_font.font_size_pt = 40.0;
         assert!(validate_export_style(&bad_font).is_err());
 
-        let mut nan_line = builtin_screen_color_style();
+        let mut nan_line = default_screen_color_style();
         nan_line.line_height = f32::NAN;
         assert!(validate_export_style(&nan_line).is_err());
 
-        let mut bad_margin = builtin_screen_color_style();
+        let mut bad_margin = default_screen_color_style();
         bad_margin.margin_mm = 2.0;
         assert!(validate_export_style(&bad_margin).is_err());
 
-        let mut empty_name = builtin_screen_color_style();
+        let mut empty_name = default_screen_color_style();
         empty_name.name = "   ".to_string();
         assert!(validate_export_style(&empty_name).is_err());
     }
 
     #[test]
-    fn export_style_store_crud_persistence_and_guards() {
+    fn first_launch_creates_presets_and_never_overwrites_user_edits() {
+        let dir = temp_dir("presets");
+        let _ = fs::remove_dir_all(&dir);
+
+        let store = ExportStyleStore::load_from_dir(dir.clone());
+        let styles_dir = dir.join(EXPORT_STYLES_SUBDIR);
+        assert!(styles_dir.join("default.json").is_file());
+        assert!(styles_dir.join("print-bw.json").is_file());
+        assert_eq!(store.list_styles().styles.len(), 2);
+        assert_eq!(store.list_styles().active_style_id, DEFAULT_STYLE_ID);
+        assert_eq!(store.list_styles().print_style_id, PRINT_BW_STYLE_ID);
+        assert!(store.list_styles().warnings.is_empty());
+
+        // Simulate user hand-editing default.json
+        let mut edited = default_screen_color_style_file();
+        edited.name = "使用者自訂 Default".to_string();
+        edited.headings.h1 = HeadingStyle {
+            size_pt: 24.0,
+            color: "#7c3aed".to_string(),
+        };
+        fs::write(
+            styles_dir.join("default.json"),
+            serde_json::to_vec_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+
+        // Reload must NOT overwrite default.json
+        let reloaded = ExportStyleStore::load_from_dir(dir.clone());
+        let def = reloaded.get_style(DEFAULT_STYLE_ID).unwrap();
+        assert_eq!(def.name, "使用者自訂 Default");
+        assert_eq!(def.headings.h1.size_pt, 24.0);
+        assert_eq!(def.headings.h1.color, "#7c3aed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_multiple_custom_jsonc_profiles_and_emits_heading_css() {
+        let dir = temp_dir("jsonc");
+        let _ = fs::remove_dir_all(&dir);
+
+        let styles_dir = dir.join(EXPORT_STYLES_SUBDIR);
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        // Hand-written JSONC with comments, trailing commas, and omitted h4-h6
+        let custom_jsonc = r##"{
+  // Custom blue report profile
+  "name": "Blue Screen",
+  "pageBackground": "#ffffff",
+  "textColor": "#111827",
+  "headings": {
+    "h1": { "sizePt": 22, "color": "#0f766e" },
+    "h2": { "sizePt": 17, "color": "#0d9488" },
+    "h3": { "sizePt": 14, "color": "#14b8a6" },
+  },
+  "grayscalePrint": false,
+}"##;
+        fs::write(styles_dir.join("screen-blue.json"), custom_jsonc).unwrap();
+
+        let store = ExportStyleStore::load_from_dir(dir.clone());
+        let snap = store.list_styles();
+        assert!(snap.warnings.is_empty(), "unexpected warnings: {:?}", snap.warnings);
+        assert_eq!(snap.styles.len(), 3);
+
+        let blue = store.get_style("screen-blue").unwrap();
+        assert_eq!(blue.file_name, "screen-blue.json");
+        assert!(!blue.is_default_preset);
+        assert_eq!(blue.headings.h1.size_pt, 22.0);
+        assert_eq!(blue.headings.h1.color, "#0f766e");
+        // Omitted h4-h6 receive defaults
+        assert_eq!(blue.headings.h4.size_pt, 12.0);
+        assert_eq!(blue.headings.h6.size_pt, 10.5);
+
+        let css = build_export_css(&blue, None).unwrap();
+        assert!(css.contains("font-size: 22.00pt;"));
+        assert!(css.contains("color: #0f766e;"));
+        assert!(css.contains("font-size: 17.00pt;"));
+        assert!(css.contains("color: #0d9488;"));
+        assert!(css.contains("font-size: 14.00pt;"));
+        assert!(css.contains("color: #14b8a6;"));
+        assert!(css.contains("font-size: 12.00pt;"));
+        assert!(css.contains("font-size: 10.50pt;"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_single_file_produces_warning_without_breaking_list() {
+        let dir = temp_dir("corrupt");
+        let _ = fs::remove_dir_all(&dir);
+
+        let styles_dir = dir.join(EXPORT_STYLES_SUBDIR);
+        fs::create_dir_all(&styles_dir).unwrap();
+        fs::write(styles_dir.join("broken.json"), "{ not valid json").unwrap();
+        fs::write(
+            styles_dir.join("bad-color.json"),
+            r#"{"name":"Bad","headings":{"h1":{"sizePt":20,"color":"javascript:alert(1)"}}}"#,
+        )
+        .unwrap();
+
+        let store = ExportStyleStore::load_from_dir(dir.clone());
+        let snap = store.list_styles();
+        assert_eq!(snap.styles.len(), 2);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("broken.json")),
+            "expected warning for broken.json, got {:?}",
+            snap.warnings
+        );
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("bad-color.json")),
+            "expected warning for bad-color.json, got {:?}",
+            snap.warnings
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_style_store_crud_and_last_style_persistence() {
         let dir = temp_dir("store");
         let _ = fs::remove_dir_all(&dir);
 
         let mut store = ExportStyleStore::load_from_dir(dir.clone());
         let snap = store.list_styles();
         assert_eq!(snap.styles.len(), 2);
-        assert_eq!(snap.active_style_id, BUILTIN_SCREEN_COLOR_ID);
-        assert_eq!(snap.print_style_id, BUILTIN_PRINT_BW_ID);
+        assert_eq!(snap.active_style_id, DEFAULT_STYLE_ID);
+        assert_eq!(snap.print_style_id, PRINT_BW_STYLE_ID);
 
-        // Cannot overwrite or delete built-in styles
-        let mut overwrite = builtin_screen_color_style();
-        overwrite.name = "Hacked".to_string();
-        assert!(store.save_custom_style(overwrite).is_err());
-        assert!(store.delete_custom_style(BUILTIN_SCREEN_COLOR_ID).is_err());
-        assert!(store.delete_custom_style(BUILTIN_PRINT_BW_ID).is_err());
+        // Cannot delete default presets
+        assert!(store.delete_style_file(DEFAULT_STYLE_ID).is_err());
+        assert!(store.delete_style_file(PRINT_BW_STYLE_ID).is_err());
 
-        // Create custom style
-        let mut custom = builtin_screen_color_style();
-        custom.id = String::new();
+        // Create custom style with explicit ID
+        let mut custom = default_screen_color_style();
+        custom.id = "report-blue".to_string();
         custom.name = "報告專用藍".to_string();
-        custom.h1_color = "#0f766e".to_string();
-        let saved = store.save_custom_style(custom).unwrap();
-        assert!(!saved.builtin);
-        assert!(!saved.id.is_empty());
+        custom.headings.h1 = HeadingStyle {
+            size_pt: 23.0,
+            color: "#0f766e".to_string(),
+        };
+        let saved = store.save_style_file(custom, true).unwrap();
+        assert_eq!(saved.id, "report-blue");
+        assert_eq!(saved.file_name, "report-blue.json");
+        assert!(!saved.is_default_preset);
+        assert!(dir.join(EXPORT_STYLES_SUBDIR).join("report-blue.json").is_file());
 
-        // Set active and reload
+        // Persist last used style
         store.set_active_style(&saved.id).unwrap();
         let mut reloaded = ExportStyleStore::load_from_dir(dir.clone());
         assert_eq!(reloaded.list_styles().styles.len(), 3);
-        assert_eq!(reloaded.active_style().id, saved.id);
-        assert_eq!(reloaded.active_style().h1_color, "#0f766e");
-        // Print default remains toner-saving BW
-        assert_eq!(reloaded.print_style().id, BUILTIN_PRINT_BW_ID);
+        assert_eq!(reloaded.active_style().id, "report-blue");
+        assert_eq!(reloaded.active_style().headings.h1.color, "#0f766e");
+        assert_eq!(reloaded.print_style().id, PRINT_BW_STYLE_ID);
 
-        // Deleting active custom style falls back to builtin-screen-color
-        let after_del = reloaded.delete_custom_style(&saved.id).unwrap();
+        // Deleting active custom style falls back to default
+        let after_del = reloaded.delete_style_file("report-blue").unwrap();
         assert_eq!(after_del.styles.len(), 2);
-        assert_eq!(after_del.active_style_id, BUILTIN_SCREEN_COLOR_ID);
+        assert_eq!(after_del.active_style_id, DEFAULT_STYLE_ID);
+
+        // Simulate deleted lastExportStyleId in export-state.json -> safe fallback
+        fs::write(
+            dir.join(EXPORT_STATE_FILE),
+            r#"{"lastExportStyleId":"missing-file","printStyleId":"print-bw"}"#,
+        )
+        .unwrap();
+        let after_missing = ExportStyleStore::load_from_dir(dir.clone());
+        assert_eq!(after_missing.active_style().id, DEFAULT_STYLE_ID);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1045,26 +1758,28 @@ mod tests {
     fn build_export_html_preserves_color_and_grayscale_and_blocks_xss() {
         let md = "# 標題\n\n<script>alert('xss')</script>\n\n```rust\nfn main() {}\n```\n";
 
-        let color_html = build_export_html("<Title>", md, &builtin_screen_color_style()).unwrap();
+        let color_html = build_export_html("<Title>", md, &default_screen_color_style()).unwrap();
         assert!(color_html.contains("<title>&lt;Title&gt;</title>"));
         assert!(color_html.contains("color: #1d4ed8;"));
+        assert!(color_html.contains("font-size: 20.00pt;"));
         assert!(color_html.contains("print-color-adjust: exact;"));
         assert!(color_html.contains("<h1>標題</h1>"));
         assert!(!color_html.contains("<script>"));
         assert!(color_html.contains("break-after: avoid;"));
         assert!(color_html.contains("thead"));
 
-        let bw_html = build_export_html("Doc", md, &builtin_print_bw_style()).unwrap();
+        let bw_html = build_export_html("Doc", md, &default_print_bw_style()).unwrap();
         assert!(bw_html.contains("print-color-adjust: economy;"));
         assert!(bw_html.contains("color: #000000 !important;"));
         assert!(bw_html.contains("background: #ffffff;"));
+        assert!(bw_html.contains("font-size: 20.00pt;"));
         assert!(!bw_html.contains("#1d4ed8"));
         assert!(!bw_html.contains("<script>"));
     }
 
     #[test]
     fn build_print_document_scopes_css_to_print_sheet() {
-        let doc = build_print_document("Test", "# Hello", &builtin_print_bw_style()).unwrap();
+        let doc = build_print_document("Test", "# Hello", &default_print_bw_style()).unwrap();
         assert!(doc.css.contains("#print-sheet h1"));
         assert!(doc.css.contains("print-color-adjust: economy;"));
         assert!(doc.html.contains("<h1>Hello</h1>"));
@@ -1083,7 +1798,7 @@ mod tests {
 
     #[test]
     fn color_export_css_covers_all_allowed_tok_classes() {
-        let style = builtin_screen_color_style();
+        let style = default_screen_color_style();
         let standalone_css = build_export_css(&style, None).unwrap();
         let scoped_css = build_export_css(&style, Some("#print-sheet")).unwrap();
 
@@ -1115,7 +1830,8 @@ mod tests {
             .expect("spawn sh");
 
         let stderr = child.stderr.take().expect("stderr piped");
-        let handle = std::thread::spawn(move || drain_stderr_capped(stderr, MAX_STDERR_CAPTURE_BYTES));
+        let handle =
+            std::thread::spawn(move || drain_stderr_capped(stderr, MAX_STDERR_CAPTURE_BYTES));
         let status = child.wait().expect("wait sh");
         let captured = join_stderr(Some(handle));
 
@@ -1155,5 +1871,138 @@ mod tests {
         assert!(!profile_dir.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_whitespace_padded_style_ids_and_case_insensitive_preset_delete() {
+        for padded in [" foo", "foo ", " default ", "\tbar", "baz\n"] {
+            assert!(
+                validate_style_id(padded).is_err(),
+                "expected whitespace-padded style id to be rejected: {padded:?}"
+            );
+        }
+
+        assert!(is_default_preset_id("DEFAULT"));
+        assert!(is_default_preset_id("Default"));
+        assert!(is_default_preset_id("PRINT-BW"));
+        assert!(is_default_preset_id("Print-Bw"));
+        assert!(!is_default_preset_id("custom-default"));
+
+        let dir = temp_dir("case_delete");
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ExportStyleStore::load_from_dir(dir.clone());
+
+        assert!(store.delete_style_file("DEFAULT").is_err());
+        assert!(store.delete_style_file("Default").is_err());
+        assert!(store.delete_style_file("PRINT-BW").is_err());
+        assert!(store.delete_style_file(" default ").is_err());
+        assert_eq!(store.list_styles().styles.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_style_file_prevents_overwrite_and_avoids_case_duplicates() {
+        let dir = temp_dir("case_save");
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ExportStyleStore::load_from_dir(dir.clone());
+
+        // allow_overwrite=false rejects existing preset with different casing
+        let mut dup_default = default_screen_color_style();
+        dup_default.id = "Default".to_string();
+        dup_default.name = "Should Fail".to_string();
+        assert!(store.save_style_file(dup_default, false).is_err());
+        assert_eq!(store.list_styles().styles.len(), 2);
+
+        // allow_overwrite=true updates canonical "default" in place without creating duplicates
+        let mut edit_default = default_screen_color_style();
+        edit_default.id = "DEFAULT".to_string();
+        edit_default.name = "Edited Default".to_string();
+        let saved_default = store.save_style_file(edit_default, true).unwrap();
+        assert_eq!(saved_default.id, DEFAULT_STYLE_ID);
+        assert!(saved_default.is_default_preset);
+        assert_eq!(store.list_styles().styles.len(), 2);
+        assert_eq!(
+            store.get_style(DEFAULT_STYLE_ID).unwrap().name,
+            "Edited Default"
+        );
+
+        // Whitespace-padded ID is rejected even when saving with allow_overwrite=true
+        let mut padded = default_screen_color_style();
+        padded.id = " my-style ".to_string();
+        assert!(store.save_style_file(padded, true).is_err());
+
+        // Creating a new custom profile succeeds with allow_overwrite=false,
+        // and re-saving with different casing and allow_overwrite=false fails.
+        let mut custom = default_screen_color_style();
+        custom.id = "report-blue".to_string();
+        custom.name = "Report Blue".to_string();
+        let saved_custom = store.save_style_file(custom, false).unwrap();
+        assert_eq!(saved_custom.id, "report-blue");
+        assert_eq!(store.list_styles().styles.len(), 3);
+
+        let mut dup_custom = default_screen_color_style();
+        dup_custom.id = "REPORT-BLUE".to_string();
+        dup_custom.name = "Duplicate".to_string();
+        assert!(store.save_style_file(dup_custom, false).is_err());
+        assert_eq!(store.list_styles().styles.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_from_disk_handles_utf8_bom_and_skips_case_collisions() {
+        let dir = temp_dir("bom_collision");
+        let _ = fs::remove_dir_all(&dir);
+        let styles_dir = dir.join(EXPORT_STYLES_SUBDIR);
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        // UTF-8 BOM JSON file (e.g., saved by Windows Notepad/PowerShell)
+        let bom_json = "\u{feff}{\"name\":\"BOM Profile\",\"pageBackground\":\"#ffffff\"}";
+        fs::write(styles_dir.join("bom-style.json"), bom_json.as_bytes()).unwrap();
+
+        // Whitespace-padded filename should be skipped with a warning
+        fs::write(
+            styles_dir.join(" bad-name .json"),
+            r#"{"name":"Padded"}"#,
+        )
+        .unwrap();
+
+        // Case-insensitive collision with default.json (on case-sensitive filesystems)
+        fs::write(
+            styles_dir.join("DEFAULT.json"),
+            r#"{"name":"Duplicate Default"}"#,
+        )
+        .unwrap();
+
+        let store = ExportStyleStore::load_from_dir(dir.clone());
+        let snap = store.list_styles();
+        assert!(store.get_style("bom-style").is_some());
+        assert_eq!(store.get_style("bom-style").unwrap().name, "BOM Profile");
+        assert!(
+            snap.styles.iter().filter(|s| s.id.eq_ignore_ascii_case("default")).count() == 1,
+            "expected exactly one default style, got {:?}",
+            snap.styles.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("bad-name")),
+            "expected warning for whitespace-padded filename, got {:?}",
+            snap.warnings
+        );
+        #[cfg(not(windows))]
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("大小寫名稱衝突")),
+            "expected warning for case collision, got {:?}",
+            snap.warnings
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grayscale_print_css_omits_dead_tok_heading_rule() {
+        let css = build_export_css(&default_print_bw_style(), None).unwrap();
+        assert!(!css.contains(".tok-heading"));
+        assert!(css.contains(".tok-keyword"));
     }
 }

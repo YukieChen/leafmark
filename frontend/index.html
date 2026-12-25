@@ -227,11 +227,20 @@
         <button id="btn-close-export-modal" class="mini-btn close-x" type="button" title="關閉 (Esc)" aria-label="關閉匯出視窗">×</button>
       </div>
 
+      <div class="export-dir-bar">
+        <span class="export-dir-label">設定檔資料夾：</span>
+        <code id="export-styles-dir" class="export-styles-dir" title="">—</code>
+        <button id="btn-export-open-dir" class="action-btn" type="button" title="以檔案總管開啟 export-styles 資料夾">開啟資料夾</button>
+        <button id="btn-export-reload-styles" class="action-btn" type="button" title="重新掃描 export-styles/*.json">重新掃描</button>
+      </div>
+
+      <div id="export-warnings" class="export-warnings hidden" role="alert"></div>
+
       <div class="export-section">
-        <label class="export-label" for="export-style-select">匯出樣式</label>
+        <label class="export-label" for="export-style-select">匯出樣式（自動記憶上次選取）</label>
         <div class="export-select-row">
           <select id="export-style-select" class="export-select"></select>
-          <button id="btn-export-new-style" class="action-btn" type="button">新增自訂</button>
+          <button id="btn-export-new-style" class="action-btn" type="button">新增設定檔</button>
           <button id="btn-export-edit-style" class="action-btn" type="button">編輯樣式</button>
           <button id="btn-export-delete-style" class="action-btn danger" type="button">刪除</button>
         </div>
@@ -250,17 +259,58 @@
       </div>
 
       <div id="export-editor-panel" class="export-editor-panel hidden">
-        <div class="theme-section-title" id="export-editor-title">編輯自訂樣式</div>
+        <div class="theme-section-title" id="export-editor-title">編輯樣式設定檔</div>
         <div class="export-form-row">
-          <label for="es-name">名稱</label>
+          <label for="es-id">檔名 ID</label>
+          <input id="es-id" class="search-field" type="text" placeholder="例如：screen-blue（自動加上 .json）" maxlength="64" spellcheck="false" />
+        </div>
+        <div class="export-form-row">
+          <label for="es-name">顯示名稱</label>
           <input id="es-name" class="search-field" type="text" placeholder="例如：報告專用藍色" maxlength="64" />
         </div>
+        <div class="theme-section-title">標題層級（H1–H6 獨立字級與色彩）</div>
+        <div class="export-heading-grid">
+          <div class="heading-field">
+            <span class="heading-tag">H1</span>
+            <input id="es-h1-size" type="number" min="8" max="48" step="0.5" title="H1 字級 (pt)" />
+            <span class="heading-unit">pt</span>
+            <input id="es-h1-color" type="color" title="H1 顏色" />
+          </div>
+          <div class="heading-field">
+            <span class="heading-tag">H2</span>
+            <input id="es-h2-size" type="number" min="8" max="48" step="0.5" title="H2 字級 (pt)" />
+            <span class="heading-unit">pt</span>
+            <input id="es-h2-color" type="color" title="H2 顏色" />
+          </div>
+          <div class="heading-field">
+            <span class="heading-tag">H3</span>
+            <input id="es-h3-size" type="number" min="8" max="48" step="0.5" title="H3 字級 (pt)" />
+            <span class="heading-unit">pt</span>
+            <input id="es-h3-color" type="color" title="H3 顏色" />
+          </div>
+          <div class="heading-field">
+            <span class="heading-tag">H4</span>
+            <input id="es-h4-size" type="number" min="8" max="48" step="0.5" title="H4 字級 (pt)" />
+            <span class="heading-unit">pt</span>
+            <input id="es-h4-color" type="color" title="H4 顏色" />
+          </div>
+          <div class="heading-field">
+            <span class="heading-tag">H5</span>
+            <input id="es-h5-size" type="number" min="8" max="48" step="0.5" title="H5 字級 (pt)" />
+            <span class="heading-unit">pt</span>
+            <input id="es-h5-color" type="color" title="H5 顏色" />
+          </div>
+          <div class="heading-field">
+            <span class="heading-tag">H6</span>
+            <input id="es-h6-size" type="number" min="8" max="48" step="0.5" title="H6 字級 (pt)" />
+            <span class="heading-unit">pt</span>
+            <input id="es-h6-color" type="color" title="H6 顏色" />
+          </div>
+        </div>
+        <div class="theme-section-title">頁面與區塊色彩</div>
         <div class="export-color-grid">
           <label class="color-field"><span>頁面底色</span><input id="es-page-bg" type="color" /></label>
           <label class="color-field"><span>內文文字</span><input id="es-text" type="color" /></label>
-          <label class="color-field"><span>H1 標題</span><input id="es-h1" type="color" /></label>
-          <label class="color-field"><span>H2 標題</span><input id="es-h2" type="color" /></label>
-          <label class="color-field"><span>H3 標題</span><input id="es-h3" type="color" /></label>
           <label class="color-field"><span>連結顏色</span><input id="es-link" type="color" /></label>
           <label class="color-field"><span>程式碼底色</span><input id="es-code-bg" type="color" /></label>
           <label class="color-field"><span>程式碼文字</span><input id="es-code-text" type="color" /></label>
@@ -269,17 +319,18 @@
           <label class="color-field"><span>引用文字</span><input id="es-bq-text" type="color" /></label>
         </div>
         <div class="export-num-grid">
-          <label class="num-field"><span>字級 (pt)</span><input id="es-font-size" type="number" min="8" max="24" step="0.5" /></label>
+          <label class="num-field"><span>內文字級 (pt)</span><input id="es-font-size" type="number" min="8" max="24" step="0.5" /></label>
           <label class="num-field"><span>行高</span><input id="es-line-height" type="number" min="1.1" max="2.5" step="0.05" /></label>
           <label class="num-field"><span>邊距 (mm)</span><input id="es-margin" type="number" min="5" max="40" step="1" /></label>
         </div>
         <label class="export-check-row">
           <input id="es-grayscale" type="checkbox" />
-          <span>黑白省碳粉模式（移除填滿底色、文字／連結／語法高亮皆轉純黑）</span>
+          <span>黑白省碳粉模式（保留 H1–H6 字級，移除填滿底色並壓為純黑／灰階）</span>
         </label>
         <div class="export-editor-actions">
           <button id="btn-export-cancel-edit" class="action-btn" type="button">取消</button>
-          <button id="btn-export-save-style" class="action-btn primary" type="button">儲存樣式</button>
+          <button id="btn-export-save-as-new" class="action-btn" type="button">另存為新設定檔</button>
+          <button id="btn-export-save-style" class="action-btn primary" type="button">儲存覆寫此設定檔</button>
         </div>
       </div>
 
