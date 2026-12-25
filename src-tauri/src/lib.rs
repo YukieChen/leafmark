@@ -1,5 +1,9 @@
 pub mod core;
 
+use crate::core::export::{
+    build_print_document as core_build_print_document, export_markdown_to_pdf, ExportStyle,
+    ExportStyleStore, ExportStylesSnapshot, PrintDocument,
+};
 use crate::core::markdown::render_markdown_safe;
 use crate::core::marketplace::{
     download_vsix, search_marketplace_themes as marketplace_search, InstallThemeResult,
@@ -24,6 +28,7 @@ use tauri_plugin_dialog::DialogExt;
 pub struct AppState {
     pub workspace: Mutex<WorkspaceState>,
     pub themes: Mutex<ThemeStore>,
+    pub export_styles: Mutex<ExportStyleStore>,
     pub allow_close: AtomicBool,
 }
 
@@ -38,6 +43,7 @@ impl AppState {
         Self {
             workspace: Mutex::new(WorkspaceState::new()),
             themes: Mutex::new(ThemeStore::load_default()),
+            export_styles: Mutex::new(ExportStyleStore::load_default()),
             allow_close: AtomicBool::new(false),
         }
     }
@@ -59,6 +65,15 @@ fn lock_themes<'a>(
         .themes
         .lock()
         .map_err(|_| "Theme store lock poisoned".to_string())
+}
+
+fn lock_export_styles<'a>(
+    state: &'a State<'_, AppState>,
+) -> Result<std::sync::MutexGuard<'a, ExportStyleStore>, String> {
+    state
+        .export_styles
+        .lock()
+        .map_err(|_| "Export style store lock poisoned".to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -504,6 +519,137 @@ fn delete_theme(
     })
 }
 
+#[tauri::command]
+fn list_export_styles(state: State<'_, AppState>) -> Result<ExportStylesSnapshot, String> {
+    let store = lock_export_styles(&state)?;
+    Ok(store.list_styles())
+}
+
+#[tauri::command]
+fn save_export_style(
+    style: ExportStyle,
+    state: State<'_, AppState>,
+) -> Result<ExportStylesSnapshot, String> {
+    let mut store = lock_export_styles(&state)?;
+    store.save_custom_style(style)?;
+    Ok(store.list_styles())
+}
+
+#[tauri::command]
+fn delete_export_style(
+    style_id: String,
+    state: State<'_, AppState>,
+) -> Result<ExportStylesSnapshot, String> {
+    let mut store = lock_export_styles(&state)?;
+    store.delete_custom_style(&style_id)
+}
+
+#[tauri::command]
+fn set_active_export_style(
+    style_id: String,
+    state: State<'_, AppState>,
+) -> Result<ExportStyle, String> {
+    let mut store = lock_export_styles(&state)?;
+    store.set_active_style(&style_id)
+}
+
+#[tauri::command]
+fn build_print_document(
+    tab_id: Option<u64>,
+    style_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<PrintDocument, String> {
+    let (title, markdown) = {
+        let ws = lock_workspace(&state)?;
+        let target_id = tab_id.or(ws.active_tab_id);
+        let tab = target_id
+            .and_then(|id| ws.tab(id))
+            .ok_or_else(|| "沒有可列印的文件頁籤".to_string())?;
+        (tab.title.clone(), tab.content.clone())
+    };
+    let style = {
+        let store = lock_export_styles(&state)?;
+        match style_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => store
+                .get_style(id)
+                .ok_or_else(|| format!("找不到匯出樣式：{id}"))?,
+            _ => store.print_style(),
+        }
+    };
+    core_build_print_document(&title, &markdown, &style)
+}
+
+#[tauri::command]
+async fn pick_export_pdf_path(
+    default_name: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut builder = app.dialog().file().add_filter("PDF 文件", &["pdf"]);
+
+    if let Some(name) = default_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let pdf_name = if trimmed.to_ascii_lowercase().ends_with(".pdf") {
+                trimmed.to_string()
+            } else {
+                let stem = Path::new(trimmed)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed);
+                format!("{stem}.pdf")
+            };
+            builder = builder.set_file_name(pdf_name);
+        }
+    }
+
+    builder.save_file(move |file| {
+        let _ = tx.send(file);
+    });
+
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| format!("PDF save dialog task failed: {e}"))?
+        .map_err(|e| format!("PDF save dialog channel closed: {e}"))?;
+
+    Ok(picked
+        .and_then(|fp| fp.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+async fn export_tab_to_pdf(
+    tab_id: u64,
+    style_id: String,
+    output_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let (title, markdown) = {
+        let ws = lock_workspace(&state)?;
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        (tab.title.clone(), tab.content.clone())
+    };
+    let style = {
+        let store = lock_export_styles(&state)?;
+        store
+            .get_style(&style_id)
+            .ok_or_else(|| format!("找不到匯出樣式：{style_id}"))?
+    };
+
+    let target_path = PathBuf::from(output_path);
+    let result_path = target_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        export_markdown_to_pdf(&title, &markdown, &style, &target_path)
+    })
+    .await
+    .map_err(|e| format!("PDF 匯出執行緒錯誤：{e}"))??;
+
+    Ok(result_path.to_string_lossy().into_owned())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -553,6 +699,13 @@ pub fn run() {
             import_theme_file,
             pick_theme_file,
             delete_theme,
+            list_export_styles,
+            save_export_style,
+            delete_export_style,
+            set_active_export_style,
+            build_print_document,
+            pick_export_pdf_path,
+            export_tab_to_pdf,
         ])
         .run(tauri::generate_context!())
         .expect("error while running leafmark");

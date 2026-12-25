@@ -118,7 +118,7 @@ fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), String>
     ))
 }
 
-fn rename_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let mut last_err = None;

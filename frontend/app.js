@@ -22,6 +22,11 @@ const state = {
   themes: [],
   activeTheme: null,
   themeModalOpen: false,
+  exportModalOpen: false,
+  exportStyles: [],
+  activeExportStyleId: "builtin-screen-color",
+  printStyleId: "builtin-print-bw",
+  editingExportStyleId: null,
   splitRatio: 0.5,
   searchOpen: false,
   searchOptions: {
@@ -56,6 +61,8 @@ const dom = {
   btnUndo: document.getElementById("btn-undo"),
   btnRedo: document.getElementById("btn-redo"),
   btnSearch: document.getElementById("btn-search"),
+  btnExportPdf: document.getElementById("btn-export-pdf"),
+  btnPrint: document.getElementById("btn-print"),
   btnThemeManager: document.getElementById("btn-theme-manager"),
   btnTheme: document.getElementById("btn-theme"),
   modeButtons: Array.from(document.querySelectorAll(".seg-btn[data-mode]")),
@@ -111,6 +118,49 @@ const dom = {
   themeStatus: document.getElementById("theme-status"),
   themeMarketResults: document.getElementById("theme-market-results"),
   btnImportThemeFile: document.getElementById("btn-import-theme-file"),
+
+  exportModalBackdrop: document.getElementById("export-modal-backdrop"),
+  btnCloseExportModal: document.getElementById("btn-close-export-modal"),
+  exportStyleSelect: document.getElementById("export-style-select"),
+  btnExportNewStyle: document.getElementById("btn-export-new-style"),
+  btnExportEditStyle: document.getElementById("btn-export-edit-style"),
+  btnExportDeleteStyle: document.getElementById("btn-export-delete-style"),
+  exportPreviewBox: document.getElementById("export-preview-box"),
+  epH1: document.getElementById("ep-h1"),
+  epH2: document.getElementById("ep-h2"),
+  epH3: document.getElementById("ep-h3"),
+  epP: document.getElementById("ep-p"),
+  epLink: document.getElementById("ep-link"),
+  epInlineCode: document.getElementById("ep-inline-code"),
+  epBlockquote: document.getElementById("ep-blockquote"),
+  epPre: document.getElementById("ep-pre"),
+  epCode: document.getElementById("ep-code"),
+  exportEditorPanel: document.getElementById("export-editor-panel"),
+  exportEditorTitle: document.getElementById("export-editor-title"),
+  esName: document.getElementById("es-name"),
+  esPageBg: document.getElementById("es-page-bg"),
+  esText: document.getElementById("es-text"),
+  esH1: document.getElementById("es-h1"),
+  esH2: document.getElementById("es-h2"),
+  esH3: document.getElementById("es-h3"),
+  esLink: document.getElementById("es-link"),
+  esCodeBg: document.getElementById("es-code-bg"),
+  esCodeText: document.getElementById("es-code-text"),
+  esCodeBorder: document.getElementById("es-code-border"),
+  esBqBorder: document.getElementById("es-bq-border"),
+  esBqText: document.getElementById("es-bq-text"),
+  esFontSize: document.getElementById("es-font-size"),
+  esLineHeight: document.getElementById("es-line-height"),
+  esMargin: document.getElementById("es-margin"),
+  esGrayscale: document.getElementById("es-grayscale"),
+  btnExportCancelEdit: document.getElementById("btn-export-cancel-edit"),
+  btnExportSaveStyle: document.getElementById("btn-export-save-style"),
+  exportStatus: document.getElementById("export-status"),
+  btnExportPrintWithStyle: document.getElementById("btn-export-print-with-style"),
+  btnExportCancel: document.getElementById("btn-export-cancel"),
+  btnExportRunPdf: document.getElementById("btn-export-run-pdf"),
+  printSheet: document.getElementById("print-sheet"),
+
   modalBackdrop: document.getElementById("modal-backdrop"),
   modalTitle: document.getElementById("modal-title"),
   modalBody: document.getElementById("modal-body"),
@@ -362,6 +412,9 @@ function renderInstalledThemes() {
 }
 
 async function openThemeModal() {
+  if (state.exportModalOpen) {
+    closeExportModal();
+  }
   state.themeModalOpen = true;
   setThemeStatus("");
   dom.themeModalBackdrop.classList.remove("hidden");
@@ -815,10 +868,14 @@ function syncLocalTabMeta(tabId, dirty, revision, canUndo, canRedo, content) {
 }
 
 async function syncEditorContentNow(tabId, content) {
-  const p = invoke("update_tab_content", { tabId, content }).then((res) => {
-    syncLocalTabMeta(res.tabId, res.dirty, res.revision, res.canUndo, res.canRedo, content);
-    return res;
-  });
+  const prev = state.editFlushPromise || Promise.resolve();
+  const p = prev
+    .catch(() => {})
+    .then(async () => {
+      const res = await invoke("update_tab_content", { tabId, content });
+      syncLocalTabMeta(res.tabId, res.dirty, res.revision, res.canUndo, res.canRedo, content);
+      return res;
+    });
   state.editFlushPromise = p;
   try {
     return await p;
@@ -841,7 +898,8 @@ async function flushPendingEdit() {
         setStatusMessage(`同步內容失敗：${err}`, true);
       }
     }
-  } else if (state.editFlushPromise) {
+  }
+  while (state.editFlushPromise) {
     try {
       await state.editFlushPromise;
     } catch {
@@ -1472,9 +1530,361 @@ function handleEditorInput() {
   }
 }
 
+// ---------- Smart List Continuation (Issue #8) ----------
+
+/**
+ * Pure function computing the Enter key action inside Markdown ordered/unordered/task lists.
+ * Returns `{ value, cursor }` when handled, or `null` to fall back to default newline.
+ */
+function computeListEnterAction(val, start, end) {
+  if (start !== end) return null;
+
+  const lineStart = start === 0 ? 0 : val.lastIndexOf("\n", start - 1) + 1;
+  const nextNl = val.indexOf("\n", start);
+  const lineEnd = nextNl === -1 ? val.length : nextNl;
+  const beforeCursor = val.slice(lineStart, start);
+  const afterCursor = val.slice(start, lineEnd);
+
+  // Unordered / task list: ^([ \t]*)([-*+])(\s+\[[ xX]\])?([ \t]+)(.*)$
+  const unordered = /^([ \t]*)([-*+])(\s+\[[ xX]\])?([ \t]+)(.*)$/.exec(beforeCursor);
+  if (unordered) {
+    const [, indent, marker, taskBox, space, itemText] = unordered;
+    if (itemText.trim() === "" && afterCursor.trim() === "") {
+      // Second Enter on empty list item: remove list prefix cleanly
+      const nextVal = val.slice(0, lineStart) + val.slice(lineEnd);
+      return { value: nextVal, cursor: lineStart };
+    }
+    const nextTask = taskBox ? " [ ]" : "";
+    const insertion = `\n${indent}${marker}${nextTask}${space}`;
+    const nextVal = val.slice(0, start) + insertion + val.slice(start);
+    return { value: nextVal, cursor: start + insertion.length };
+  }
+
+  // Ordered list: ^([ \t]*)(\d+)([.)])([ \t]+)(.*)$
+  const ordered = /^([ \t]*)(\d+)([.)])([ \t]+)(.*)$/.exec(beforeCursor);
+  if (ordered) {
+    const [, indent, numStr, delim, space, itemText] = ordered;
+    if (itemText.trim() === "" && afterCursor.trim() === "") {
+      // Second Enter on empty numbered item: remove list prefix cleanly
+      const nextVal = val.slice(0, lineStart) + val.slice(lineEnd);
+      return { value: nextVal, cursor: lineStart };
+    }
+    const nextNum = Number(numStr) + 1;
+    const insertion = `\n${indent}${nextNum}${delim}${space}`;
+    const nextVal = val.slice(0, start) + insertion + val.slice(start);
+    return { value: nextVal, cursor: start + insertion.length };
+  }
+
+  return null;
+}
+
+// ---------- Export PDF & Print Isolation (Issue #7) ----------
+
+function setExportStatus(msg, isError = false) {
+  if (!msg) {
+    dom.exportStatus.classList.add("hidden");
+    dom.exportStatus.textContent = "";
+    dom.exportStatus.classList.remove("error");
+    return;
+  }
+  dom.exportStatus.textContent = msg;
+  dom.exportStatus.classList.toggle("error", isError);
+  dom.exportStatus.classList.remove("hidden");
+}
+
+function getSelectedExportStyle() {
+  return (
+    state.exportStyles.find((s) => s.id === state.activeExportStyleId) ||
+    state.exportStyles[0] ||
+    null
+  );
+}
+
+function applyExportPreview(style) {
+  if (!style) return;
+  const bw = Boolean(style.grayscalePrint);
+  const pageBg = bw ? "#ffffff" : style.pageBackground;
+  const text = bw ? "#000000" : style.textColor;
+  const h1 = bw ? "#000000" : style.h1Color;
+  const h2 = bw ? "#000000" : style.h2Color;
+  const h3 = bw ? "#000000" : style.h3Color;
+  const link = bw ? "#000000" : style.linkColor;
+  const codeBg = bw ? "#ffffff" : style.codeBg;
+  const codeText = bw ? "#000000" : style.codeText;
+  const codeBorder = bw ? "#444444" : style.codeBorder;
+  const bqBorder = bw ? "#444444" : style.blockquoteBorder;
+  const bqText = bw ? "#000000" : style.blockquoteText;
+
+  dom.exportPreviewBox.style.background = pageBg;
+  dom.exportPreviewBox.style.color = text;
+  dom.exportPreviewBox.style.fontSize = `${Math.max(9, Math.min(18, style.fontSizePt))}pt`;
+  dom.exportPreviewBox.style.lineHeight = String(style.lineHeight);
+  dom.epH1.style.color = h1;
+  dom.epH1.style.borderBottomColor = h1;
+  dom.epH2.style.color = h2;
+  dom.epH3.style.color = h3;
+  dom.epP.style.color = text;
+  dom.epLink.style.color = link;
+  dom.epInlineCode.style.background = codeBg;
+  dom.epInlineCode.style.color = codeText;
+  dom.epInlineCode.style.borderColor = codeBorder;
+  dom.epBlockquote.style.borderLeftColor = bqBorder;
+  dom.epBlockquote.style.color = bqText;
+  dom.epPre.style.background = codeBg;
+  dom.epPre.style.color = codeText;
+  dom.epPre.style.borderColor = codeBorder;
+  dom.epCode.style.color = codeText;
+}
+
+function populateExportStyleSelect() {
+  dom.exportStyleSelect.innerHTML = "";
+  for (const s of state.exportStyles) {
+    const opt = document.createElement("option");
+    opt.value = s.id;
+    opt.textContent = s.builtin ? `${s.name}（內建）` : s.name;
+    if (s.id === state.activeExportStyleId) {
+      opt.selected = true;
+    }
+    dom.exportStyleSelect.appendChild(opt);
+  }
+  const selected = getSelectedExportStyle();
+  const isBuiltin = !selected || selected.builtin;
+  dom.btnExportEditStyle.disabled = isBuiltin;
+  dom.btnExportDeleteStyle.disabled = isBuiltin;
+  applyExportPreview(selected);
+}
+
+async function loadExportStyles() {
+  const snap = await invoke("list_export_styles");
+  state.exportStyles = Array.isArray(snap.styles) ? snap.styles : [];
+  state.activeExportStyleId = snap.activeStyleId || "builtin-screen-color";
+  state.printStyleId = snap.printStyleId || "builtin-print-bw";
+  populateExportStyleSelect();
+}
+
+function readStyleFromForm() {
+  return {
+    id: state.editingExportStyleId || "",
+    name: dom.esName.value.trim(),
+    builtin: false,
+    pageBackground: dom.esPageBg.value,
+    textColor: dom.esText.value,
+    h1Color: dom.esH1.value,
+    h2Color: dom.esH2.value,
+    h3Color: dom.esH3.value,
+    linkColor: dom.esLink.value,
+    codeBg: dom.esCodeBg.value,
+    codeText: dom.esCodeText.value,
+    codeBorder: dom.esCodeBorder.value,
+    blockquoteBorder: dom.esBqBorder.value,
+    blockquoteText: dom.esBqText.value,
+    fontSizePt: Number(dom.esFontSize.value),
+    lineHeight: Number(dom.esLineHeight.value),
+    marginMm: Number(dom.esMargin.value),
+    grayscalePrint: dom.esGrayscale.checked,
+  };
+}
+
+function fillStyleForm(style) {
+  dom.esName.value = style.name || "";
+  dom.esPageBg.value = style.pageBackground || "#ffffff";
+  dom.esText.value = style.textColor || "#1f2937";
+  dom.esH1.value = style.h1Color || "#1d4ed8";
+  dom.esH2.value = style.h2Color || "#2563eb";
+  dom.esH3.value = style.h3Color || "#0369a1";
+  dom.esLink.value = style.linkColor || "#1d4ed8";
+  dom.esCodeBg.value = style.codeBg || "#f3f4f6";
+  dom.esCodeText.value = style.codeText || "#111827";
+  dom.esCodeBorder.value = style.codeBorder || "#d1d5db";
+  dom.esBqBorder.value = style.blockquoteBorder || "#93c5fd";
+  dom.esBqText.value = style.blockquoteText || "#374151";
+  dom.esFontSize.value = String(style.fontSizePt ?? 11);
+  dom.esLineHeight.value = String(style.lineHeight ?? 1.65);
+  dom.esMargin.value = String(style.marginMm ?? 16);
+  dom.esGrayscale.checked = Boolean(style.grayscalePrint);
+}
+
+function openExportEditorPanel(style, isNew) {
+  state.editingExportStyleId = isNew ? "" : style.id;
+  dom.exportEditorTitle.textContent = isNew ? "新增自訂樣式" : `編輯樣式：${style.name}`;
+  fillStyleForm(isNew ? { ...style, id: "", name: `${style.name} 副本`, builtin: false } : style);
+  dom.exportEditorPanel.classList.remove("hidden");
+  applyExportPreview(readStyleFromForm());
+  dom.esName.focus();
+}
+
+function closeExportEditorPanel() {
+  state.editingExportStyleId = null;
+  dom.exportEditorPanel.classList.add("hidden");
+  applyExportPreview(getSelectedExportStyle());
+}
+
+async function openExportModal() {
+  if (state.themeModalOpen) {
+    closeThemeModal();
+  }
+  await flushPendingEdit();
+  if (state.workspace.activeTabId == null) {
+    setStatusMessage("請先開啟或新增文件頁籤", true);
+    return;
+  }
+  setExportStatus("");
+  closeExportEditorPanel();
+  try {
+    await loadExportStyles();
+  } catch (err) {
+    setExportStatus(`載入匯出樣式失敗：${err}`, true);
+  }
+  state.exportModalOpen = true;
+  dom.exportModalBackdrop.classList.remove("hidden");
+}
+
+function closeExportModal() {
+  state.exportModalOpen = false;
+  closeExportEditorPanel();
+  dom.exportModalBackdrop.classList.add("hidden");
+  dom.editor.focus();
+}
+
+async function handleSaveExportStyle() {
+  const draft = readStyleFromForm();
+  if (!draft.name) {
+    setExportStatus("請輸入樣式名稱", true);
+    return;
+  }
+  try {
+    const snap = await invoke("save_export_style", { style: draft });
+    state.exportStyles = Array.isArray(snap.styles) ? snap.styles : [];
+    const createdOrUpdated = draft.id
+      ? draft.id
+      : state.exportStyles[state.exportStyles.length - 1]?.id;
+    if (createdOrUpdated) {
+      await invoke("set_active_export_style", { styleId: createdOrUpdated });
+      state.activeExportStyleId = createdOrUpdated;
+    }
+    closeExportEditorPanel();
+    populateExportStyleSelect();
+    setExportStatus("已儲存自訂匯出樣式");
+  } catch (err) {
+    setExportStatus(`儲存樣式失敗：${err}`, true);
+  }
+}
+
+async function handleDeleteExportStyle() {
+  const selected = getSelectedExportStyle();
+  if (!selected || selected.builtin) return;
+  try {
+    const snap = await invoke("delete_export_style", { styleId: selected.id });
+    state.exportStyles = Array.isArray(snap.styles) ? snap.styles : [];
+    state.activeExportStyleId = snap.activeStyleId || "builtin-screen-color";
+    state.printStyleId = snap.printStyleId || "builtin-print-bw";
+    populateExportStyleSelect();
+    setExportStatus(`已刪除樣式「${selected.name}」`);
+  } catch (err) {
+    setExportStatus(`刪除樣式失敗：${err}`, true);
+  }
+}
+
+async function handlePrintDocument(styleId = null) {
+  await flushPendingEdit();
+  const activeId = state.workspace.activeTabId;
+  if (activeId == null) {
+    setStatusMessage("沒有可列印的文件頁籤", true);
+    return;
+  }
+  try {
+    const doc = await invoke("build_print_document", {
+      tabId: activeId,
+      styleId: styleId || state.printStyleId || "builtin-print-bw",
+    });
+    let styleEl = document.getElementById("print-style-sheet");
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = "print-style-sheet";
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = `@media print {\n${doc.css}\n}`;
+    dom.printSheet.innerHTML = doc.html;
+    if (state.exportModalOpen) {
+      closeExportModal();
+    }
+    window.print();
+  } catch (err) {
+    const msg = `準備列印失敗：${err}`;
+    if (state.exportModalOpen) {
+      setExportStatus(msg, true);
+    } else {
+      setStatusMessage(msg, true);
+    }
+  }
+}
+
+async function handleExportTabToPdf() {
+  await flushPendingEdit();
+  const activeTab = state.workspace.activeTab;
+  if (!activeTab) return;
+  const styleId = state.activeExportStyleId || "builtin-screen-color";
+  try {
+    const outputPath = await invoke("pick_export_pdf_path", {
+      defaultName: activeTab.title || "document",
+    });
+    if (!outputPath) return;
+    setExportStatus("正在產生 PDF...");
+    dom.btnExportRunPdf.disabled = true;
+    const savedPath = await invoke("export_tab_to_pdf", {
+      tabId: activeTab.id,
+      styleId,
+      outputPath,
+    });
+    setExportStatus(`PDF 已匯出至：${savedPath}`);
+    setStatusMessage(`已匯出 PDF：${savedPath}`);
+  } catch (err) {
+    const msg = String(err);
+    if (msg.includes("BROWSER_NOT_FOUND")) {
+      setExportStatus(
+        "找不到 Edge/Chrome 執行檔，請點選「以此樣式列印」並選擇「另存為 PDF」。",
+        true
+      );
+    } else {
+      setExportStatus(`匯出 PDF 失敗：${msg}`, true);
+    }
+  } finally {
+    dom.btnExportRunPdf.disabled = false;
+  }
+}
+
 function handleEditorKeydown(e) {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
+
+  if (
+    e.key === "Enter" &&
+    !e.shiftKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.metaKey &&
+    !e.isComposing &&
+    e.keyCode !== 229
+  ) {
+    const val = dom.editor.value;
+    const start = dom.editor.selectionStart;
+    const end = dom.editor.selectionEnd;
+    const action = computeListEnterAction(val, start, end);
+    if (action) {
+      e.preventDefault();
+      // Flush pending pre-Enter edit so Rust keeps a clean undo boundary
+      const activeId = state.workspace.activeTabId;
+      if (state.editDebounceTimer && activeId != null) {
+        clearTimeout(state.editDebounceTimer);
+        state.editDebounceTimer = null;
+        syncEditorContentNow(activeId, val).catch(() => {});
+      }
+      dom.editor.value = action.value;
+      dom.editor.setSelectionRange(action.cursor, action.cursor);
+      handleEditorInput();
+      return;
+    }
+  }
 
   if (mod && !e.altKey && key === "z") {
     e.preventDefault();
@@ -1597,6 +2007,12 @@ function setupShortcuts() {
   document.addEventListener("keydown", (e) => {
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
+    const anyModalOpen = state.modalOpen || state.exportModalOpen || state.themeModalOpen;
+
+    if (anyModalOpen && mod && !e.altKey && (key === "w" || key === "n" || key === "f")) {
+      e.preventDefault();
+      return;
+    }
 
     if (mod && !e.shiftKey && !e.altKey && key === "n") {
       e.preventDefault();
@@ -1613,6 +2029,9 @@ function setupShortcuts() {
     } else if (mod && e.altKey && key === "s") {
       e.preventDefault();
       handleSaveAll();
+    } else if (mod && !e.shiftKey && !e.altKey && key === "p") {
+      e.preventDefault();
+      handlePrintDocument();
     } else if (mod && !e.shiftKey && !e.altKey && key === "f") {
       e.preventDefault();
       openSearchPanel("currentTab");
@@ -1639,6 +2058,9 @@ function setupShortcuts() {
       } else {
         handleUndo();
       }
+    } else if (e.key === "Escape" && state.exportModalOpen && !state.modalOpen) {
+      e.preventDefault();
+      closeExportModal();
     } else if (e.key === "Escape" && state.themeModalOpen && !state.modalOpen) {
       e.preventDefault();
       closeThemeModal();
@@ -1737,6 +2159,74 @@ function bindUI() {
   });
 
   dom.btnThemeManager.addEventListener("click", openThemeModal);
+  dom.btnExportPdf.addEventListener("click", openExportModal);
+  dom.btnPrint.addEventListener("click", () => handlePrintDocument());
+  dom.btnCloseExportModal.addEventListener("click", closeExportModal);
+  dom.btnExportCancel.addEventListener("click", closeExportModal);
+  dom.exportStyleSelect.addEventListener("change", async () => {
+    const styleId = dom.exportStyleSelect.value;
+    state.activeExportStyleId = styleId;
+    closeExportEditorPanel();
+    populateExportStyleSelect();
+    try {
+      await invoke("set_active_export_style", { styleId });
+    } catch (err) {
+      setExportStatus(`切換樣式失敗：${err}`, true);
+    }
+  });
+  dom.btnExportNewStyle.addEventListener("click", () => {
+    const base = getSelectedExportStyle() || {
+      name: "自訂樣式",
+      pageBackground: "#ffffff",
+      textColor: "#1f2937",
+      h1Color: "#1d4ed8",
+      h2Color: "#2563eb",
+      h3Color: "#0369a1",
+      linkColor: "#1d4ed8",
+      codeBg: "#f3f4f6",
+      codeText: "#111827",
+      codeBorder: "#d1d5db",
+      blockquoteBorder: "#93c5fd",
+      blockquoteText: "#374151",
+      fontSizePt: 11,
+      lineHeight: 1.65,
+      marginMm: 16,
+      grayscalePrint: false,
+    };
+    openExportEditorPanel(base, true);
+  });
+  dom.btnExportEditStyle.addEventListener("click", () => {
+    const selected = getSelectedExportStyle();
+    if (selected && !selected.builtin) {
+      openExportEditorPanel(selected, false);
+    }
+  });
+  dom.btnExportDeleteStyle.addEventListener("click", handleDeleteExportStyle);
+  dom.btnExportCancelEdit.addEventListener("click", closeExportEditorPanel);
+  dom.btnExportSaveStyle.addEventListener("click", handleSaveExportStyle);
+  dom.btnExportPrintWithStyle.addEventListener("click", () =>
+    handlePrintDocument(state.activeExportStyleId)
+  );
+  dom.btnExportRunPdf.addEventListener("click", handleExportTabToPdf);
+  for (const el of [
+    dom.esPageBg,
+    dom.esText,
+    dom.esH1,
+    dom.esH2,
+    dom.esH3,
+    dom.esLink,
+    dom.esCodeBg,
+    dom.esCodeText,
+    dom.esCodeBorder,
+    dom.esBqBorder,
+    dom.esBqText,
+    dom.esFontSize,
+    dom.esLineHeight,
+    dom.esMargin,
+    dom.esGrayscale,
+  ]) {
+    el.addEventListener("input", () => applyExportPreview(readStyleFromForm()));
+  }
   dom.btnCloseThemeModal.addEventListener("click", closeThemeModal);
   dom.btnThemeDone.addEventListener("click", closeThemeModal);
   dom.btnInstallBear.addEventListener("click", () =>

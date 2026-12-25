@@ -45,6 +45,12 @@
         <button id="btn-search" class="tb-btn" type="button" title="搜尋與取代 (Ctrl+F / Ctrl+Shift+F)">
           <span class="tb-icon">🔍</span><span>搜尋取代</span>
         </button>
+        <button id="btn-export-pdf" class="tb-btn" type="button" title="匯出 PDF 與樣式設定">
+          <span class="tb-icon">📄</span><span>匯出 PDF</span>
+        </button>
+        <button id="btn-print" class="tb-btn" type="button" title="列印 (Ctrl+P)">
+          <span class="tb-icon">🖨️</span><span>列印</span>
+        </button>
       </div>
 
       <div class="toolbar-spacer"></div>
@@ -213,6 +219,82 @@
     </div>
   </div>
 
+  <!-- Export PDF & Style Settings Modal -->
+  <div id="export-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+    <div class="modal-card export-modal-card">
+      <div class="theme-modal-header">
+        <h3 id="export-modal-title" class="modal-title">匯出 PDF / 匯出樣式設定</h3>
+        <button id="btn-close-export-modal" class="mini-btn close-x" type="button" title="關閉 (Esc)" aria-label="關閉匯出視窗">×</button>
+      </div>
+
+      <div class="export-section">
+        <label class="export-label" for="export-style-select">匯出樣式</label>
+        <div class="export-select-row">
+          <select id="export-style-select" class="export-select"></select>
+          <button id="btn-export-new-style" class="action-btn" type="button">新增自訂</button>
+          <button id="btn-export-edit-style" class="action-btn" type="button">編輯樣式</button>
+          <button id="btn-export-delete-style" class="action-btn danger" type="button">刪除</button>
+        </div>
+      </div>
+
+      <div class="export-section">
+        <div class="theme-section-title">即時樣式預覽</div>
+        <div id="export-preview-box" class="export-preview-box">
+          <h1 id="ep-h1">H1 主標題（文件標題）</h1>
+          <h2 id="ep-h2">H2 區段標題</h2>
+          <h3 id="ep-h3">H3 小標題</h3>
+          <p id="ep-p">這是內文範例，包含 <a id="ep-link" href="#preview" tabindex="-1">超連結文字</a> 與 <code id="ep-inline-code">inline_code</code>。</p>
+          <blockquote id="ep-blockquote">這是引用區塊範例文字。</blockquote>
+          <pre id="ep-pre"><code id="ep-code">fn main() { println!("Hello Leafmark"); }</code></pre>
+        </div>
+      </div>
+
+      <div id="export-editor-panel" class="export-editor-panel hidden">
+        <div class="theme-section-title" id="export-editor-title">編輯自訂樣式</div>
+        <div class="export-form-row">
+          <label for="es-name">名稱</label>
+          <input id="es-name" class="search-field" type="text" placeholder="例如：報告專用藍色" maxlength="64" />
+        </div>
+        <div class="export-color-grid">
+          <label class="color-field"><span>頁面底色</span><input id="es-page-bg" type="color" /></label>
+          <label class="color-field"><span>內文文字</span><input id="es-text" type="color" /></label>
+          <label class="color-field"><span>H1 標題</span><input id="es-h1" type="color" /></label>
+          <label class="color-field"><span>H2 標題</span><input id="es-h2" type="color" /></label>
+          <label class="color-field"><span>H3 標題</span><input id="es-h3" type="color" /></label>
+          <label class="color-field"><span>連結顏色</span><input id="es-link" type="color" /></label>
+          <label class="color-field"><span>程式碼底色</span><input id="es-code-bg" type="color" /></label>
+          <label class="color-field"><span>程式碼文字</span><input id="es-code-text" type="color" /></label>
+          <label class="color-field"><span>程式碼框線</span><input id="es-code-border" type="color" /></label>
+          <label class="color-field"><span>引用邊框</span><input id="es-bq-border" type="color" /></label>
+          <label class="color-field"><span>引用文字</span><input id="es-bq-text" type="color" /></label>
+        </div>
+        <div class="export-num-grid">
+          <label class="num-field"><span>字級 (pt)</span><input id="es-font-size" type="number" min="8" max="24" step="0.5" /></label>
+          <label class="num-field"><span>行高</span><input id="es-line-height" type="number" min="1.1" max="2.5" step="0.05" /></label>
+          <label class="num-field"><span>邊距 (mm)</span><input id="es-margin" type="number" min="5" max="40" step="1" /></label>
+        </div>
+        <label class="export-check-row">
+          <input id="es-grayscale" type="checkbox" />
+          <span>黑白省碳粉模式（移除填滿底色、文字／連結／語法高亮皆轉純黑）</span>
+        </label>
+        <div class="export-editor-actions">
+          <button id="btn-export-cancel-edit" class="action-btn" type="button">取消</button>
+          <button id="btn-export-save-style" class="action-btn primary" type="button">儲存樣式</button>
+        </div>
+      </div>
+
+      <div id="export-status" class="theme-status hidden" role="status"></div>
+
+      <div class="theme-modal-footer">
+        <button id="btn-export-print-with-style" class="action-btn" type="button">以此樣式列印</button>
+        <div class="export-footer-right">
+          <button id="btn-export-cancel" class="action-btn" type="button">關閉</button>
+          <button id="btn-export-run-pdf" class="action-btn primary" type="button">匯出 PDF...</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Unsaved Changes Modal Dialog -->
   <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-card">
@@ -222,6 +304,9 @@
       <div id="modal-actions" class="modal-actions"></div>
     </div>
   </div>
+
+  <!-- Isolated Print Sheet (never inherits dark editor theme) -->
+  <div id="print-sheet" class="print-sheet" aria-hidden="true"></div>
 
   <script type="module" src="./app.js"></script>
 </body>

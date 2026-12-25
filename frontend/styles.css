@@ -1272,3 +1272,234 @@ body {
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
 }
+
+/* ---------- Export PDF Modal ---------- */
+
+.export-modal-card {
+  width: min(720px, 94vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.export-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.export-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.export-select-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.export-select {
+  flex: 1;
+  min-width: 220px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.export-preview-box {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 14px 18px;
+  background: #ffffff;
+  color: #1f2937;
+  font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+.export-preview-box h1 {
+  margin: 0 0 6px;
+  font-size: 1.45em;
+  padding-bottom: 3px;
+  border-bottom: 1.5px solid currentColor;
+}
+
+.export-preview-box h2 {
+  margin: 8px 0 4px;
+  font-size: 1.2em;
+}
+
+.export-preview-box h3 {
+  margin: 6px 0 4px;
+  font-size: 1.05em;
+}
+
+.export-preview-box p {
+  margin: 4px 0;
+}
+
+.export-preview-box blockquote {
+  margin: 6px 0;
+  padding: 3px 10px;
+  border-left: 3px solid #93c5fd;
+  background: transparent;
+}
+
+.export-preview-box pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid #d1d5db;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  overflow-x: auto;
+}
+
+.export-preview-box code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid #d1d5db;
+}
+
+.export-preview-box pre code {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.export-editor-panel {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.export-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.export-form-row label {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 40px;
+}
+
+.export-color-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 8px;
+}
+
+.color-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 4px 6px;
+}
+
+.color-field input[type="color"] {
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.export-num-grid {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.num-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.num-field input[type="number"] {
+  width: 72px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.export-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.export-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.export-footer-right {
+  display: flex;
+  gap: 6px;
+}
+
+/* ---------- Isolated Print Sheet ---------- */
+
+@media screen {
+  .print-sheet {
+    display: none;
+  }
+}
+
+@media print {
+  html,
+  body {
+    width: auto !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  body > *:not(#print-sheet) {
+    display: none !important;
+  }
+
+  #print-sheet {
+    display: block !important;
+    background: #ffffff;
+    color: #000000;
+    margin: 0;
+    padding: 0;
+  }
+}
