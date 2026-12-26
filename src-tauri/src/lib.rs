@@ -25,17 +25,18 @@ use crate::core::prefs::{
 };
 use crate::core::recovery::RecoveryStore;
 use crate::core::search::{
-    replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
+    replace_all, replace_one, search_workspace, FolderSearchResult, SearchMatch, SearchOptions,
+    SearchQuery,
 };
 use crate::core::storage::{
-    open_file_into_workspace, read_file_chunk, read_utf8_file, save_all_tabs as storage_save_all_tabs,
+    self, open_file_into_workspace, read_file_chunk, read_utf8_file, save_all_tabs as storage_save_all_tabs,
     save_tab_as as storage_save_tab_as, save_tab_with_mode, FailedSaveEntry, SaveMode, SavedTabEntry,
     UntitledTabEntry,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
@@ -45,6 +46,7 @@ pub struct AppState {
     pub export_styles: Mutex<ExportStyleStore>,
     pub display_prefs: Mutex<DisplayPrefsStore>,
     authorized_folder_root: Mutex<Option<PathBuf>>,
+    folder_search_gen: Arc<AtomicU64>,
     pub preview_assets: Mutex<PreviewAssetRegistry>,
     pub recovery: RecoveryStore,
     pub recovered_count: AtomicUsize,
@@ -77,6 +79,7 @@ impl AppState {
             export_styles: Mutex::new(ExportStyleStore::load_in_dir(data_dir)),
             display_prefs: Mutex::new(display_prefs),
             authorized_folder_root: Mutex::new(authorized_folder_root),
+            folder_search_gen: Arc::new(AtomicU64::new(0)),
             preview_assets: Mutex::new(PreviewAssetRegistry::default()),
             recovery,
             recovered_count: AtomicUsize::new(0),
@@ -777,6 +780,44 @@ fn save_all_tabs(state: State<'_, AppState>) -> Result<SaveAllResult, String> {
 }
 
 #[tauri::command]
+fn cancel_folder_search(state: State<'_, AppState>) {
+    state.folder_search_gen.fetch_add(1, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn search_in_folder(
+    app: tauri::AppHandle,
+    query: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+) -> Result<FolderSearchResult, String> {
+    let gen_arc = Arc::clone(&app.state::<AppState>().folder_search_gen);
+    let gen = gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cancelled = || gen_arc.load(Ordering::Relaxed) != gen;
+        let state = app.state::<AppState>();
+        let root = state.folder_root()?;
+        let open_tabs = {
+            let ws = lock_workspace(&state)?;
+            if cancelled() {
+                return Ok(FolderSearchResult::default());
+            }
+            core::search::folder_tab_snapshot(&root, &ws.tabs)
+        };
+        let options = SearchQuery {
+            query,
+            case_sensitive,
+            whole_word,
+            use_regex,
+        };
+        core::search::search_canonical_folder(&root, &open_tabs, &options, cancelled)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn search_documents(
     options: SearchOptions,
     state: State<'_, AppState>,
@@ -958,13 +999,16 @@ fn open_folder_file(
     state: State<'_, AppState>,
 ) -> Result<WorkspaceSnapshot, String> {
     let root = state.folder_root()?;
-    let (snapshot, path) = {
+    let (opened_path, file, meta) =
+        folder::open_regular_file_inside_root(&root, Path::new(&target_path))?;
+    let snapshot = {
         let mut ws = lock_workspace(&state)?;
-        let path = folder::resolve_regular_file_inside_root(&root, Path::new(&target_path))?;
-        open_file_into_workspace(&mut ws, &path)?;
-        (ws.snapshot(), core::model::normalize_path(&path))
+        storage::open_opened_file_into_workspace(&mut ws, opened_path, file, meta)?;
+        ws.snapshot()
     };
-    record_recent_paths(&state, &[path.to_string_lossy().into_owned()]);
+    if let Some(path) = snapshot.active_tab.as_ref().and_then(|tab| tab.path.as_ref()) {
+        record_recent_paths(&state, std::slice::from_ref(path));
+    }
     Ok(snapshot)
 }
 
@@ -1692,6 +1736,8 @@ pub fn run() {
             get_recent_files,
             clear_recent_files,
             search_documents,
+            search_in_folder,
+            cancel_folder_search,
             replace_single,
             replace_all_documents,
             render_markdown,

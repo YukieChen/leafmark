@@ -17,6 +17,25 @@ export function initSearch(deps = {}) {
   hooks = { ...hooks, ...deps };
 }
 
+let searchSeq = 0;
+let navInFlight = false;
+let requestedMatchIndex = null;
+let pendingNav = null;
+let navSeq = 0;
+let navCancelledByClose = false;
+let completedSearchSeq = 0;
+let folderRoot;
+
+export function updateFolderScope(root) {
+  if (root === folderRoot) return;
+  folderRoot = root;
+  dom.scopeFolder.disabled = !root;
+  if (!root && state.searchOptions.scope === "folder") {
+    setSearchScope("currentTab");
+    if (state.searchOpen) runSearch();
+  }
+}
+
 // ---------- Multi-File Search & Replace ----------
 
 export function getSearchDialogMinTop() {
@@ -123,7 +142,9 @@ export function openSearchPanel(scope = null, focusTarget = "search") {
 
   updateSearchDialogPosition();
 
-  if (scope) {
+  if (focusTarget === "replace" && state.searchOptions.scope === "folder") {
+    setSearchScope("currentTab");
+  } else if (scope) {
     setSearchScope(scope);
   }
 
@@ -149,37 +170,74 @@ export function openSearchPanel(scope = null, focusTarget = "search") {
   }
 }
 
+function clearSearchDebounce() {
+  clearTimeout(state.searchDebounceTimer);
+  state.searchDebounceTimer = null;
+}
+
+function cancelFolderSearch() {
+  clearSearchDebounce();
+  invoke("cancel_folder_search").catch(() => {});
+}
+
+function cancelNavigation() {
+  navSeq++;
+  pendingNav = null;
+  requestedMatchIndex = null;
+}
+
 export function closeSearchPanel() {
+  navCancelledByClose = true;
+  cancelNavigation();
+  const searchPending = completedSearchSeq !== searchSeq;
+  if (searchPending) searchSeq++;
+  if (searchPending && state.searchOptions.scope === "folder") cancelFolderSearch();
+  else clearSearchDebounce();
   state.searchOpen = false;
   dom.searchDialog.classList.add("hidden");
   dom.btnSearch.classList.remove("active");
   hooks.focusEditor();
 }
 
+function resultsAreCurrent() {
+  return completedSearchSeq === searchSeq && state.searchOptions.query === dom.searchInput.value;
+}
+
 export async function stepSearchMatch(delta) {
-  if (state.searchDebounceTimer || dom.searchInput.value !== state.searchOptions.query) {
-    if (state.searchDebounceTimer) {
-      clearTimeout(state.searchDebounceTimer);
-      state.searchDebounceTimer = null;
-    }
+  if (state.searchDebounceTimer || !resultsAreCurrent()) {
+    clearSearchDebounce();
     await runSearch({ jumpFirst: true });
     return;
   }
-  if (state.searchMatches.length === 0) {
+  const matches = state.searchMatches;
+  if (matches.length === 0) {
     if (dom.searchInput.value) {
       await runSearch({ jumpFirst: true });
     }
     return;
   }
-  const shouldKeepSearchFocus =
-    document.activeElement === dom.searchInput || document.activeElement === dom.replaceInput;
-  jumpToMatch(state.activeMatchIndex + delta, !shouldKeepSearchFocus);
+  const base = navInFlight && requestedMatchIndex !== null ? requestedMatchIndex : state.activeMatchIndex;
+  const next = base < 0 ? (delta > 0 ? 0 : matches.length - 1) : base + delta;
+  await jumpToMatch(next, true);
 }
 
 export function setSearchScope(scope) {
+  if (scope === "folder" && dom.scopeFolder.disabled) return;
+  if (scope !== state.searchOptions.scope) {
+    cancelNavigation();
+    if (state.searchOptions.scope === "folder") cancelFolderSearch();
+    searchSeq++;
+    state.searchMatches = [];
+    state.activeMatchIndex = -1;
+    state.searchTruncated = false;
+    renderSearchResults();
+  }
   state.searchOptions.scope = scope;
   dom.scopeCurrent.classList.toggle("active", scope === "currentTab");
   dom.scopeAll.classList.toggle("active", scope === "allOpenTabs");
+  dom.scopeFolder.classList.toggle("active", scope === "folder");
+  dom.replaceRow.classList.toggle("hidden", scope === "folder");
+  dom.btnReplaceOne.disabled = dom.btnReplaceAll.disabled = scope === "folder";
 }
 
 export function toggleSearchOption(key, buttonEl) {
@@ -191,6 +249,7 @@ export function toggleSearchOption(key, buttonEl) {
 export function renderSearchResults() {
   const matches = state.searchMatches;
   dom.searchResults.textContent = "";
+  dom.searchTruncated.classList.toggle("hidden", !state.searchTruncated);
 
   if (matches.length === 0) {
     dom.searchResults.classList.add("hidden");
@@ -205,13 +264,14 @@ export function renderSearchResults() {
       ? t("search.summaryAll", { current: currentNum, total: matches.length, tabs: tabCount })
       : `${currentNum} / ${matches.length}`;
 
-  // Group matches by tabId preserving tab order
+  // Unopened files all have null tab IDs.
   const groups = new Map();
   matches.forEach((m, index) => {
-    if (!groups.has(m.tabId)) {
-      groups.set(m.tabId, { title: m.tabTitle, items: [] });
+    const key = m.filePath ?? m.tabId;
+    if (!groups.has(key)) {
+      groups.set(key, { title: m.relPath ?? m.tabTitle, items: [] });
     }
-    groups.get(m.tabId).items.push({ match: m, index });
+    groups.get(key).items.push({ match: m, index });
   });
 
   const frag = document.createDocumentFragment();
@@ -221,6 +281,7 @@ export function renderSearchResults() {
 
     const nameSpan = document.createElement("span");
     nameSpan.textContent = group.title;
+    nameSpan.title = group.title;
     header.appendChild(nameSpan);
 
     const countSpan = document.createElement("span");
@@ -237,7 +298,7 @@ export function renderSearchResults() {
 
       const loc = document.createElement("span");
       loc.className = "result-loc";
-      loc.textContent = `${match.line}:${match.column}`;
+      loc.textContent = `${match.line}:${match.col ?? match.column}`;
       btn.appendChild(loc);
 
       const snippet = document.createElement("span");
@@ -278,12 +339,20 @@ export function renderSearchResults() {
 }
 
 export async function runSearch({ jumpFirst = false } = {}) {
-  await hooks.flushPendingEdit();
+  cancelNavigation();
+  const seq = ++searchSeq;
+  if (dom.searchInput.value) {
+    if ((await hooks.flushPendingEdit()) === false || seq !== searchSeq) return;
+  }
   state.searchOptions.query = dom.searchInput.value;
+  const { scope, query, caseSensitive, wholeWord, useRegex } = state.searchOptions;
+  state.searchTruncated = false;
 
   if (!state.searchOptions.query) {
+    if (scope === "folder") cancelFolderSearch();
     state.searchMatches = [];
     state.activeMatchIndex = -1;
+    completedSearchSeq = seq;
     dom.searchError.classList.add("hidden");
     dom.searchError.textContent = "";
     renderSearchResults();
@@ -291,18 +360,23 @@ export async function runSearch({ jumpFirst = false } = {}) {
   }
 
   try {
-    const matches = await invoke("search_documents", {
-      options: { ...state.searchOptions },
-    });
+    const result = scope === "folder"
+      ? await invoke("search_in_folder", { query, caseSensitive, wholeWord, useRegex })
+      : { matches: await invoke("search_documents", { options: { ...state.searchOptions } }) };
+    if (seq !== searchSeq || query !== dom.searchInput.value) return;
+    const { matches, truncated = false } = result;
+    state.searchTruncated = truncated;
     dom.searchError.classList.add("hidden");
     dom.searchError.textContent = "";
     state.searchMatches = matches;
-    state.activeMatchIndex = matches.length > 0 ? 0 : -1;
+    state.activeMatchIndex = jumpFirst ? -1 : (matches.length > 0 ? 0 : -1);
+    completedSearchSeq = seq;
     renderSearchResults();
     if (jumpFirst && matches.length > 0) {
       await jumpToMatch(0, false);
     }
   } catch (err) {
+    if (seq !== searchSeq || query !== dom.searchInput.value) return;
     state.searchMatches = [];
     state.activeMatchIndex = -1;
     dom.searchError.textContent = String(err);
@@ -311,40 +385,149 @@ export async function runSearch({ jumpFirst = false } = {}) {
   }
 }
 
+function hashUtf16(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function isUtf16Boundary(text, offset) {
+  if (!Number.isInteger(offset) || offset < 0 || offset > text.length) return false;
+  const prev = text.charCodeAt(offset - 1);
+  const next = text.charCodeAt(offset);
+  return !(prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff);
+}
+
+function sameFilePath(a, b) {
+  const windows = /^(?:\\\\\?\\|[A-Za-z]:[\\/]|\\\\)/;
+  if (!windows.test(a) || !windows.test(b)) return a === b;
+  function norm(path) {
+    return path.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").toLowerCase();
+  }
+  return norm(a) === norm(b);
+}
+
 export async function jumpToMatch(index, shouldFocusEditor = true) {
   const matches = state.searchMatches;
-  if (matches.length === 0) return;
-
+  if (!matches.length) return;
   const wrapped = ((index % matches.length) + matches.length) % matches.length;
-  state.activeMatchIndex = wrapped;
-  const match = matches[wrapped];
+  requestedMatchIndex = wrapped;
+  const token = ++navSeq;
+  navCancelledByClose = false;
+  pendingNav = { wrapped, shouldFocusEditor, matches, token };
+  if (navInFlight) return;
 
-  if (match.tabId !== state.workspace.activeTabId) {
-    if (!(await hooks.handleSelectTab(match.tabId, { fromSearch: true }))) return;
+  navInFlight = true;
+  try {
+    while (pendingNav && !navCancelledByClose) {
+      const target = pendingNav;
+      const { matches, token } = target;
+      pendingNav = null;
+      if (!resultsAreCurrent() || matches !== state.searchMatches) break;
+      const match = matches[target.wrapped];
+      const prevActiveTabId = state.workspace.activeTabId;
+
+      try {
+        if (match.tabId != null) {
+          const tab = state.workspace.tabs.find((t) => t.id === match.tabId);
+          if (!tab || (match.filePath && !sameFilePath(tab.path, match.filePath))) {
+            if (!match.filePath) {
+              await runSearch();
+              break;
+            }
+            for (const item of matches) {
+              if (item.filePath === match.filePath) item.tabId = null;
+            }
+          }
+        }
+        if (match.tabId == null) {
+          if ((await hooks.flushPendingEdit()) === false || token !== navSeq || !resultsAreCurrent()) continue;
+          const seq = hooks.beginWorkspaceMutation();
+          const ws = await invoke("open_folder_file", { targetPath: match.filePath });
+          for (const item of matches) {
+            if (item.filePath === match.filePath) item.tabId = ws.activeTabId;
+          }
+          // A queued jump must start from the backend's complete post-open workspace.
+          if (pendingNav) {
+            hooks.applyWorkspace(ws, { seq });
+            continue;
+          }
+          if (token !== navSeq && prevActiveTabId != null && ws.activeTabId !== prevActiveTabId &&
+              ws.tabs.some(tab => tab.id === prevActiveTabId)) {
+            await restoreActiveTab(prevActiveTabId);
+            continue;
+          }
+          if (!hooks.applyWorkspace(ws, { seq })) continue;
+        } else if (match.tabId !== prevActiveTabId) {
+          const ok = await hooks.handleSelectTab(match.tabId, { fromSearch: true });
+          if (!ok || pendingNav) continue;
+          if (token !== navSeq && prevActiveTabId != null && state.workspace.activeTabId !== prevActiveTabId) {
+            await restoreActiveTab(prevActiveTabId);
+            continue;
+          }
+        }
+      } catch (err) {
+        setStatusMessage(t("folder.error", { err }), true);
+        continue;
+      }
+
+      if (token !== navSeq || pendingNav || matches !== state.searchMatches || !resultsAreCurrent()) continue;
+      state.activeMatchIndex = target.wrapped;
+      await selectMatch(match, target.shouldFocusEditor);
+    }
+  } finally {
+    navInFlight = false;
+    requestedMatchIndex = null;
   }
+}
 
+async function restoreActiveTab(tabId) {
+  const seq = hooks.beginWorkspaceMutation();
+  const restored = await invoke("set_active_tab", { tabId });
+  hooks.applyWorkspace(restored, { seq });
+}
+
+function selectMatch(match, shouldFocusEditor) {
   if (state.viewMode === "preview") {
     hooks.setViewMode("split");
   }
 
-  if (hooks.getEditorView()) {
-    const docLen = hooks.getEditorView().state.doc.length;
-    const anchor = Math.max(0, Math.min(docLen, match.utf16Start));
-    const head = Math.max(0, Math.min(docLen, match.utf16End));
-    hooks.getEditorView().dispatch({
+  const view = hooks.getEditorView();
+  if (view) {
+    const doc = view.state.doc;
+    let anchor = Math.max(0, Math.min(doc.length, match.utf16Start));
+    let head = Math.max(0, Math.min(doc.length, match.utf16End));
+    let stale = false;
+    if (state.searchOptions.scope === "folder") {
+      const editorText = hooks.getEditorText();
+      stale = editorText.length !== match.docUtf16Len ||
+        hashUtf16(editorText) !== match.docHash ||
+        !isUtf16Boundary(editorText, match.utf16Start) ||
+        !isUtf16Boundary(editorText, match.utf16End) ||
+        match.utf16Start > match.utf16End;
+      if (stale) {
+        const line = Number.isInteger(match.line) ? match.line : 1;
+        anchor = doc.line(Math.max(1, Math.min(doc.lines, line))).from;
+        head = anchor;
+      }
+    }
+    view.dispatch({
       selection: { anchor, head },
       effects: EditorView.scrollIntoView(anchor, { y: "center" }),
     });
     hooks.updateCursorAndCounts();
     if (shouldFocusEditor) {
-      hooks.getEditorView().focus();
+      view.focus();
     }
+    if (stale) return runSearch();
   }
   renderSearchResults();
 }
 
 export async function handleReplaceOne() {
-  if (state.replaceInFlight) return;
+  if (state.replaceInFlight || state.searchOptions.scope === "folder") return;
   state.replaceInFlight = true;
 
   try {
@@ -376,6 +559,7 @@ export async function handleReplaceOne() {
       if (!match) return;
     }
 
+    if (state.searchOptions.scope === "folder" || match.filePath) return;
     const seq = hooks.beginWorkspaceMutation();
     const res = await invoke("replace_single", {
       tabId: match.tabId,
@@ -402,7 +586,7 @@ export async function handleReplaceOne() {
 }
 
 export async function handleReplaceAll() {
-  if (state.replaceInFlight) return;
+  if (state.replaceInFlight || state.searchOptions.scope === "folder") return;
   state.replaceInFlight = true;
 
   try {
@@ -412,7 +596,7 @@ export async function handleReplaceAll() {
     }
     await hooks.flushPendingEdit();
     state.searchOptions.query = dom.searchInput.value;
-    if (!state.searchOptions.query) return;
+    if (!state.searchOptions.query || state.searchOptions.scope === "folder") return;
 
     const seq = hooks.beginWorkspaceMutation();
     const res = await invoke("replace_all_documents", {
@@ -449,11 +633,19 @@ export function bindSearchEvents() {
     setSearchScope("allOpenTabs");
     runSearch();
   });
+  dom.scopeFolder.addEventListener("click", () => {
+    setSearchScope("folder");
+    runSearch();
+  });
   dom.optCase.addEventListener("click", () => toggleSearchOption("caseSensitive", dom.optCase));
   dom.optWord.addEventListener("click", () => toggleSearchOption("wholeWord", dom.optWord));
   dom.optRegex.addEventListener("click", () => toggleSearchOption("useRegex", dom.optRegex));
 
   dom.searchInput.addEventListener("input", () => {
+    if (!dom.searchInput.value && state.searchOptions.scope === "folder") {
+      runSearch();
+      return;
+    }
     if (state.searchDebounceTimer) clearTimeout(state.searchDebounceTimer);
     state.searchDebounceTimer = setTimeout(() => {
       state.searchDebounceTimer = null;

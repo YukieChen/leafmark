@@ -56,6 +56,7 @@ import {
 } from "./modules/editor.js";
 import {
   initSearch,
+  updateFolderScope,
   setupSearchDialogDrag,
   openSearchPanel,
   closeSearchPanel,
@@ -1679,10 +1680,11 @@ function wireModuleHooks() {
   const beginWorkspaceMutation = () => ++workspaceMutationSeq;
   initFolder({
     beginWorkspaceMutation, applyWorkspace, flushPendingEdit, handleSelectTab,
-    applyDisplayPrefs, showModal, checkExternalChanges, runSearch,
+    applyDisplayPrefs, showModal, checkExternalChanges, runSearch, updateFolderScope,
   });
   initSearch({
     getEditorView,
+    getEditorText,
     focusEditor,
     handleSelectTab,
     flushPendingEdit,

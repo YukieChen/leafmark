@@ -61,7 +61,7 @@ fn strip_windows_verbatim_str(s: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(super) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
     match strip_windows_verbatim_str(&s) {
         Some(stripped) => PathBuf::from(stripped),
@@ -70,7 +70,7 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(super) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -120,7 +120,10 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 /// Produce a canonical comparison key for path deduplication.
 /// Case-insensitive on Windows, case-sensitive on Unix-like systems.
 pub fn canonical_path_key(path: &Path) -> String {
-    let normalized = normalize_path(path);
+    normalized_path_key(&normalize_path(path))
+}
+
+pub(super) fn normalized_path_key(normalized: &Path) -> String {
     let raw = normalized.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
@@ -153,15 +156,19 @@ pub fn read_disk_fingerprint(path: &Path) -> Option<DiskFingerprint> {
     if !meta.is_file() {
         return None;
     }
+    Some(fingerprint_from_metadata(&meta))
+}
+
+pub(super) fn fingerprint_from_metadata(meta: &std::fs::Metadata) -> DiskFingerprint {
     let modified_ms = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis());
-    Some(DiskFingerprint {
+    DiskFingerprint {
         modified_ms,
         len: meta.len(),
-    })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,9 +229,19 @@ impl DocumentTab {
     ) -> Self {
         let clean_path = normalize_path(&path);
         let normalized_content = content.replace("\r\n", "\n").replace('\r', "\n");
+        let disk_fingerprint = read_disk_fingerprint(&clean_path);
+        Self::from_normalized(id, clean_path, normalized_content, line_ending, disk_fingerprint)
+    }
+
+    fn from_normalized(
+        id: u64,
+        clean_path: PathBuf,
+        normalized_content: String,
+        line_ending: LineEnding,
+        disk_fingerprint: Option<DiskFingerprint>,
+    ) -> Self {
         let saved_content_hash = hash_content(&normalized_content);
         let title = extract_title(&clean_path);
-        let disk_fingerprint = read_disk_fingerprint(&clean_path);
         let file_size_bytes = disk_fingerprint
             .map(|fp| fp.len)
             .unwrap_or(normalized_content.len() as u64);
@@ -255,26 +272,12 @@ impl DocumentTab {
         chunk_index: u64,
         chunk_count: u64,
     ) -> Self {
-        let clean_path = normalize_path(&path);
-        let normalized_content = content.replace("\r\n", "\n").replace('\r', "\n");
-        let saved_content_hash = hash_content(&normalized_content);
-        let title = extract_title(&clean_path);
-        let disk_fingerprint = read_disk_fingerprint(&clean_path);
         Self {
-            id,
-            path: Some(clean_path),
-            title,
-            content: normalized_content,
-            saved_content_hash,
-            line_ending,
-            saved_line_ending: line_ending,
-            disk_fingerprint,
-            disk_deleted_dismissed: false,
             read_only: true,
             file_size_bytes,
             chunk_index,
             chunk_count: chunk_count.max(1),
-            revision: 0,
+            ..Self::from_loaded(id, path, content, line_ending)
         }
     }
 
@@ -492,6 +495,13 @@ impl WorkspaceState {
         })
     }
 
+    pub(super) fn find_tab_by_normalized_path(&self, path: &Path) -> Option<u64> {
+        let key = normalized_path_key(path);
+        self.tabs.iter().find_map(|tab| {
+            tab.path.as_ref().filter(|p| normalized_path_key(p) == key).map(|_| tab.id)
+        })
+    }
+
     pub fn check_path_conflict(&self, tab_id: u64, target_path: &Path) -> Option<u64> {
         let target_key = canonical_path_key(target_path);
         self.tabs.iter().find_map(|tab| {
@@ -521,15 +531,7 @@ impl WorkspaceState {
 
         let id = self.alloc_id();
         let loaded_tab = DocumentTab::from_loaded(id, path, content, line_ending);
-
-        if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
-            self.tabs[0] = loaded_tab;
-        } else {
-            self.tabs.push(loaded_tab);
-        }
-
-        self.active_tab_id = Some(id);
-        id
+        self.activate_loaded(loaded_tab)
     }
 
     pub fn open_loaded_document_chunk(
@@ -556,7 +558,30 @@ impl WorkspaceState {
             chunk_index,
             chunk_count,
         );
+        self.activate_loaded(loaded_tab)
+    }
 
+    /// The path and fingerprint belong to the opened handle, not a fresh path lookup.
+    pub(super) fn open_verified_document(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        line_ending: LineEnding,
+        fingerprint: DiskFingerprint,
+        read_only_chunks: Option<u64>,
+    ) -> u64 {
+        let mut tab = DocumentTab::from_normalized(
+            self.alloc_id(), path, content, line_ending, Some(fingerprint),
+        );
+        if let Some(count) = read_only_chunks {
+            tab.read_only = true;
+            tab.chunk_count = count;
+        }
+        self.activate_loaded(tab)
+    }
+
+    fn activate_loaded(&mut self, loaded_tab: DocumentTab) -> u64 {
+        let id = loaded_tab.id;
         if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
             self.tabs[0] = loaded_tab;
         } else {

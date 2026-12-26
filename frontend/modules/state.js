@@ -67,9 +67,10 @@ const state = {
     caseSensitive: false,
     wholeWord: false,
     useRegex: false,
-    scope: "currentTab", // "currentTab" | "allOpenTabs"
+    scope: "currentTab", // "currentTab" | "allOpenTabs" | "folder"
   },
   searchMatches: [],
+  searchTruncated: false,
   activeMatchIndex: -1,
   replaceInFlight: false,
   modalOpen: false,
@@ -177,6 +178,8 @@ const dom = {
   searchDialogHeader: document.getElementById("search-dialog-header"),
   scopeCurrent: document.getElementById("scope-current"),
   scopeAll: document.getElementById("scope-all"),
+  scopeFolder: document.getElementById("scope-folder"),
+  replaceRow: document.getElementById("replace-row"),
   searchInput: document.getElementById("search-input"),
   replaceInput: document.getElementById("replace-input"),
   optCase: document.getElementById("opt-case"),
@@ -189,6 +192,7 @@ const dom = {
   btnReplaceOne: document.getElementById("btn-replace-one"),
   btnReplaceAll: document.getElementById("btn-replace-all"),
   searchError: document.getElementById("search-error"),
+  searchTruncated: document.getElementById("search-truncated"),
   searchResults: document.getElementById("search-results"),
 
   outlinePane: document.getElementById("outline-pane"),
