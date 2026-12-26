@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { isBeautifulMermaidSupported, renderMermaidDiagram } from "../frontend/modules/preview-enhance.js";
 
 function element(className, textContent) {
   return {
@@ -20,7 +21,7 @@ function previewTest(name, run) {
         return elements.filter(el => selectors.includes(`.${el.className}`));
       },
     };
-    globalThis.window = {};
+    globalThis.window = Object.create(globalThis);
     globalThis.document = {
       createElement: tag => ({ tag }),
       head: {
@@ -70,6 +71,71 @@ previewTest("math loads only KaTeX and renders untrusted inline and display expr
     { source: "x^2", target: inline, trust: false, throwOnError: false, displayMode: false },
     { source: "\\sqrt{y}", target: display, trust: false, throwOnError: false, displayMode: true },
   ]);
+});
+
+test("routing skips comments, multiline init and frontmatter, but only checks the header", () => {
+  const prefix = "\r\n %% comment\r\n%%{init:\n {\"theme\":\"dark\"}\n}%%\n---\ntitle: Test\n---\n  ";
+  expect(isBeautifulMermaidSupported(prefix + "SEQUENCEDIAGRAM")).toBe(true);
+  for (const source of ["graphical", "xychart", "pie\nflowchart TD", "gitGraph", "---\ngraph TD"]) {
+    expect(isBeautifulMermaidSupported(prefix + source)).toBe(false);
+  }
+});
+
+previewTest("gantt, pie and mindmap load only strict Mermaid and get distinct IDs", async ({
+  elements, render, assets,
+}) => {
+  const path = require.resolve("../frontend/vendor/beautiful-mermaid/beautiful-mermaid.min.js");
+  const before = require.cache[path];
+  const sources = ["gantt\n title Schedule", "pie\n \"A\": 1", "mindmap\n root"];
+  const calls = [];
+  const settings = [];
+  window.mermaid = {
+    initialize(config) { settings.push(config.securityLevel); },
+    async render(id, source) {
+      calls.push({ id, source });
+      return { svg: "<svg>fallback</svg>" };
+    },
+  };
+  elements.push(...sources.map(source => element("md-mermaid", source)));
+  await render();
+  expect(calls.map(call => call.source)).toEqual(sources);
+  expect(new Set(calls.map(call => call.id)).size).toBe(3);
+  expect(settings).toEqual(["strict"]);
+  expect(assets).toEqual([["script", "./vendor/mermaid/mermaid.min.js"]]);
+  expect(require.cache[path]).toBe(before);
+});
+
+previewTest("supported families render real themed SVG without standard Mermaid", async ({
+  elements, render, assets,
+}) => {
+  for (const source of [
+    "flowchart TD\n A --> B", "graph LR\n A --> B",
+    "%% comment\n---\ntitle: Greeting\n---\nsequenceDiagram\nAlice->>Bob: Hi",
+    "stateDiagram\n[*] --> Ready", "stateDiagram-v2\n[*] --> Ready",
+    "classDiagram\nclass User", "erDiagram\nUSER ||--o{ POST : writes",
+    "xychart-beta\n x-axis [Jan, Feb]\n bar [1, 2]",
+  ]) elements.push(element("md-mermaid", source));
+
+  await render();
+  for (const diagram of elements) {
+    expect(diagram.innerHTML).toMatch(/^<svg\b/);
+    expect(diagram.innerHTML).toContain("--bg:#ffffff");
+  }
+  expect(elements[2].innerHTML).toContain("Alice");
+  elements[0].textContent = "already rendered";
+  await render(true);
+  expect(elements[0].innerHTML).toContain("--bg:#15191f");
+  expect(assets).toEqual([]);
+});
+
+test("explicit palette overrides preview defaults for standalone rendering", async () => {
+  const themeColors = {
+    bg: "#123456", fg: "#abcdef", accent: "#112233", surface: "#334455", border: "#778899",
+  };
+  const svg = await renderMermaidDiagram("graph LR\n A --> B", { themeColors });
+  for (const [name, color] of Object.entries(themeColors)) {
+    expect(svg).toContain(`--${name}:${color}`);
+  }
 });
 
 previewTest("Mermaid loads once and redraws the original source in strict light and dark themes", async ({
