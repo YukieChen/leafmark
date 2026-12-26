@@ -33,6 +33,7 @@ import {
 import {
   configureEditor,
   initEditor,
+  isMarkdownFilePath,
   getEditorView,
   getEditorText,
   getEditorHistoryState,
@@ -82,6 +83,7 @@ import {
   setWordWrap,
   setSpellcheck,
   setScrollSync,
+  applyOutlineVisibility,
   setOutlineOpen,
   setShowToolbar,
   setZoomPercent,
@@ -102,8 +104,17 @@ import {
   bindExportEvents,
 } from "./modules/export.js";
 
+function isActiveTabMarkdown() {
+  return isMarkdownFilePath(state.workspace.activeTab?.path);
+}
+
 async function refreshPreview(markdown) {
   const seq = ++state.renderSeq;
+  if (!isActiveTabMarkdown()) {
+    dom.preview.innerHTML = "";
+    renderOutline([]);
+    return;
+  }
   try {
     const result = await invoke("render_markdown", {
       markdown,
@@ -450,9 +461,11 @@ function updateToolbarForActiveTab(active) {
       el.title = isReadOnly ? roTitle : "";
     }
   }
+  const markdown = isMarkdownFilePath(active?.path);
+  applyOutlineVisibility(markdown);
   for (const btn of dom.modeButtons) {
+    btn.disabled = !markdown || (isReadOnly && btn.dataset.mode !== "edit");
     if (btn.dataset.mode === "split" || btn.dataset.mode === "preview") {
-      btn.disabled = isReadOnly;
       btn.title = isReadOnly
         ? roTitle
         : btn.dataset.mode === "split"
@@ -461,8 +474,8 @@ function updateToolbarForActiveTab(active) {
     }
   }
   for (const item of dom.miModeButtons) {
+    item.disabled = !markdown || (isReadOnly && item.dataset.mode !== "edit");
     if (item.dataset.mode === "split" || item.dataset.mode === "preview") {
-      item.disabled = isReadOnly;
       item.title = isReadOnly ? roTitle : "";
     }
   }
@@ -568,6 +581,7 @@ function renderLargeFileBanner(active) {
   refreshBtn.type = "button";
   refreshBtn.className = "action-btn";
   refreshBtn.textContent = t("largeFile.refreshPreview");
+  refreshBtn.disabled = !isMarkdownFilePath(active.path);
   refreshBtn.addEventListener("click", () => {
     if (state.viewMode === "edit") {
       setViewMode("split");
@@ -591,39 +605,48 @@ function rememberRevision(tabId, revision) {
   }
 }
 
-function applyWorkspace(
+export function applyWorkspace(
   snapshot,
   { seq = ++workspaceMutationSeq, preserveEditorFocus = false, resetScroll = false, resetHistory = false } = {}
 ) {
   if (seq < appliedWorkspaceSeq) return false;
   appliedWorkspaceSeq = Math.max(appliedWorkspaceSeq, seq);
   const prevActiveId = state.workspace.activeTabId;
-  const active = snapshot.activeTab;
-  const sameActiveTab = active && prevActiveId === active.id;
+  const prevActive = state.workspace.activeTab;
+  const nextActive = snapshot.activeTab;
+  const sameActiveTab = nextActive && prevActiveId === nextActive.id;
+  const pathChanged = sameActiveTab && prevActive.path !== nextActive.path;
   const pendingEdit = sameActiveTab && (
     state.editDebounceTimer !== null ||
     state.editFlushPromise !== null ||
     editSeq.localEditSeq > editSeq.syncedEditSeq
   );
-  const staleRevision = active && active.revision < (tabRevisions.get(active.id) ?? -1);
-  if (active) rememberRevision(active.id, active.revision);
+  const staleRevision = nextActive && nextActive.revision < (tabRevisions.get(nextActive.id) ?? -1);
+  if (nextActive) rememberRevision(nextActive.id, nextActive.revision);
   const keepActive = !resetHistory && (staleRevision || pendingEdit);
+  // Save As can change metadata while typing. Keep acknowledged text for the close check.
+  const keepLocalEdit = keepActive && sameActiveTab;
+  const active = keepLocalEdit
+    ? { ...nextActive, content: prevActive.content, dirty: prevActive.dirty, revision: prevActive.revision }
+    : nextActive;
   const previous = new Map(state.workspace.tabs.map(tab => [tab.id, tab]));
   const tabs = snapshot.tabs.map(tab => {
     rememberRevision(tab.id, tab.revision);
+    if (keepLocalEdit && tab.id === active.id) {
+      return { ...tab, dirty: active.dirty, revision: active.revision };
+    }
     const known = previous.get(tab.id);
     if (known && (known.revision > tab.revision || (keepActive && tab.id === prevActiveId))) return known;
     return tab;
   });
 
-  // Keep the last acknowledged content for the close check, not just the editor text.
-  if (keepActive) {
+  if (keepActive && !sameActiveTab) {
     state.workspace.tabs = tabs;
     renderTabs();
     return false;
   }
 
-  state.workspace = { ...snapshot, tabs };
+  state.workspace = { ...snapshot, activeTab: active, tabs };
   highlightFolderFile();
   if (dom.quickOpen.open) renderMatches();
   renderTabs();
@@ -655,8 +678,8 @@ function applyWorkspace(
   dom.emptyState.classList.add("hidden");
 
   const tabChanged = !sameActiveTab;
-  if (tabChanged) {
-    if (active.readOnly || active.isLargeFile) {
+  if (tabChanged || pathChanged) {
+    if (!isActiveTabMarkdown() || active.readOnly || active.isLargeFile) {
       if (state.viewMode !== "edit") {
         setViewMode("edit", { isUserAction: false });
       }
@@ -665,17 +688,20 @@ function applyWorkspace(
     }
   }
 
-  if (tabChanged || resetHistory || resetScroll || getEditorText() !== active.content) {
+  const updateEditor = !keepLocalEdit &&
+    (tabChanged || resetHistory || resetScroll || getEditorText() !== active.content);
+  if ((updateEditor || pathChanged) && state.previewDebounceTimer) {
+    clearTimeout(state.previewDebounceTimer);
+    state.previewDebounceTimer = null;
+  }
+  if (updateEditor) {
     editSeq = { localEditSeq: 0, syncedEditSeq: 0 };
     if (state.editDebounceTimer) {
       clearTimeout(state.editDebounceTimer);
       state.editDebounceTimer = null;
     }
-    if (state.previewDebounceTimer) {
-      clearTimeout(state.previewDebounceTimer);
-      state.previewDebounceTimer = null;
-    }
     switchEditorTab(active.id, active.content, {
+      path: active.path,
       readOnly: active.readOnly,
       isLargeFile: active.isLargeFile,
       resetState: resetHistory,
@@ -704,7 +730,7 @@ function applyWorkspace(
   }
 
   updateCursorAndCounts();
-  if (active.readOnly || active.isLargeFile) {
+  if (isActiveTabMarkdown() && (active.readOnly || active.isLargeFile)) {
     state.outlineHeadings = [];
     state.activeOutlineLine = -1;
     if (dom.outlineList) {
@@ -718,11 +744,12 @@ function applyWorkspace(
       dom.preview.textContent = "";
     }
   } else {
-    refreshPreview(active.content);
+    refreshPreview(keepLocalEdit ? getEditorText() : active.content);
   }
   renderLargeFileBanner(active);
   renderExternalChangeBanner();
 
+  if (keepLocalEdit) return false;
   if (preserveEditorFocus) {
     focusEditor();
   }
@@ -1250,7 +1277,7 @@ function handleEditorInput() {
     }
   }, isLarge ? 500 : 80);
 
-  if (!isLarge) {
+  if (!isLarge && isActiveTabMarkdown()) {
     if (state.previewDebounceTimer) clearTimeout(state.previewDebounceTimer);
     state.previewDebounceTimer = setTimeout(() => {
       state.previewDebounceTimer = null;
@@ -1725,4 +1752,4 @@ async function bootstrap() {
   }
 }
 
-bootstrap();
+if (typeof document !== "undefined") bootstrap();

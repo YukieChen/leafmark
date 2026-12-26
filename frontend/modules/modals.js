@@ -1,5 +1,6 @@
 // leafmark — Modals, Go To Line, Display Settings & i18n Refresh (ES Module)
 import { EditorView } from "../vendor/codemirror-bundle.js";
+import { isMarkdownFilePath } from "./editor.js";
 import {
   normalizeLanguage,
   setLanguage,
@@ -357,17 +358,10 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
   setMenuItemChecked(dom.miSpellcheck, prefs.spellcheck);
   dom.dsSpellcheck.checked = prefs.spellcheck;
   setMenuItemChecked(dom.miScrollSync, prefs.scrollSync);
-  setMenuItemChecked(dom.miOutline, prefs.outlineOpen);
+  applyOutlineVisibility();
   setMenuItemChecked(dom.miFolderSidebar, prefs.showFolderSidebar);
   dom.folderSidebar.classList.toggle("hidden", !prefs.showFolderSidebar);
   setMenuItemChecked(dom.miShowToolbar, prefs.showToolbar);
-  if (dom.btnOutline) {
-    dom.btnOutline.classList.toggle("active", prefs.outlineOpen);
-    dom.btnOutline.setAttribute("aria-pressed", String(prefs.outlineOpen));
-  }
-  if (dom.outlinePane) {
-    dom.outlinePane.classList.toggle("hidden", !prefs.outlineOpen);
-  }
   if (dom.statusZoom) {
     dom.statusZoom.textContent = `${prefs.zoomPercent}%`;
   }
@@ -409,6 +403,18 @@ export function setScrollSync(enabled) {
   applyDisplayPrefs({ persist: true, immediate: true });
   if (!prev && next && state.viewMode === "split") {
     hooks.syncPreviewToEditor();
+  }
+}
+
+export function applyOutlineVisibility(markdown = isMarkdownFilePath(state.workspace.activeTab?.path)) {
+  const visible = state.displayPrefs.outlineOpen && markdown;
+  dom.outlinePane?.classList.toggle("hidden", !visible);
+  setMenuItemChecked(dom.miOutline, visible);
+  if (dom.miOutline) dom.miOutline.disabled = !markdown;
+  if (dom.btnOutline) {
+    dom.btnOutline.disabled = !markdown;
+    dom.btnOutline.classList.toggle("active", visible);
+    dom.btnOutline.setAttribute("aria-pressed", String(visible));
   }
 }
 

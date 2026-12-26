@@ -9,6 +9,7 @@ const editor = await import("../frontend/modules/editor.js");
 const { dom, state } = await import("../frontend/modules/state.js");
 delete globalThis.document;
 delete globalThis.window;
+const { applyWorkspace } = await import("../frontend/app.js");
 
 test("mixed CJK and alphanumeric runs", () => {
   expect(editor.countWordsAndReadingMinutes("a12中文B 𠀀あア한 café! 🚀")).toEqual({
@@ -131,6 +132,129 @@ function withTab(run) {
     setLanguage("en");
   }
 }
+
+test("drafts and Markdown extensions use Markdown regardless of case", () => {
+  for (const path of [null, undefined, "", "a.MD", "a.MarkDown", "a.mdown", "a.mkd", "a.MDX"]) {
+    expect(editor.isMarkdownFilePath(path)).toBe(true);
+    expect(editor.detectEditorLanguageKey(path)).toBe("markdown");
+  }
+});
+
+for (const [key, extensions] of [
+  ["python", ["py"]], ["rust", ["rs"]], ["javascript", ["js", "mjs", "cjs"]],
+  ["json", ["json"]], ["html", ["html", "htm"]], ["css", ["css"]],
+]) {
+  test(`${key} paths activate the bundled language`, () => withTab(() => {
+    const { support } = cm.codeLanguages.find(lang => lang.name.toLowerCase() === key);
+    for (const ext of extensions) {
+      const path = `C:\\dir.md\\file.${ext.toUpperCase()}`;
+      expect(editor.isMarkdownFilePath(path)).toBe(false);
+      expect(editor.detectEditorLanguageKey(path)).toBe(key);
+      editor.switchEditorTab(1, "a", { path });
+      expect(support.language.isActiveAt(view.state, 0)).toBe(true);
+    }
+  }));
+}
+
+test("plain files do not parse Markdown", () => withTab(() => {
+  for (const path of ["README", "md", "a.md.txt", "a.cpp", "a.ts", "a.md/file"]) {
+    expect(editor.isMarkdownFilePath(path)).toBe(false);
+    expect(editor.detectEditorLanguageKey(path)).toBe("plain");
+    editor.switchEditorTab(0, "#include *ptr", { path });
+    expect(cm.markdownLanguage.isActiveAt(view.state, 0)).toBe(false);
+  }
+}));
+
+test("Save As and large-file transitions update the cached language", () => withTab(() => {
+  const rust = cm.codeLanguages.find(lang => lang.name === "Rust").support.language;
+  editor.applyEditorPerformanceMode({ path: "a.rs" });
+  expect(rust.isActiveAt(view.state, 0)).toBe(true);
+  editor.applyEditorPerformanceMode({ path: "a.rs", isLargeFile: true });
+  expect(rust.isActiveAt(view.state, 0)).toBe(false);
+  editor.switchEditorTab(1, "b");
+  editor.switchEditorTab(0, "a", { path: "a.rs" });
+  expect(rust.isActiveAt(view.state, 0)).toBe(true);
+  editor.applyEditorPerformanceMode({ path: "a.md" });
+  expect(cm.markdownLanguage.isActiveAt(view.state, 0)).toBe(true);
+}));
+
+function withWorkspace(run) {
+  const before = { ...state };
+  const previousDom = { ...dom };
+  const element = () => ({
+    dataset: {}, classList: { add() {}, remove() {}, toggle(name, on) { this[name] = on; } },
+    setAttribute() {}, addEventListener() {}, appendChild() {}, querySelectorAll: () => [],
+  });
+  globalThis.document = { createElement: element };
+  try {
+    for (const key of ["tabList", "folderTree", "quickOpen", "emptyState", "workspace",
+      "statusPath", "statusEol", "preview", "previewPane", "outlineList", "outlinePane",
+      "btnOutline", "miOutline"]) dom[key] = element();
+    state.displayPrefs = { ...state.displayPrefs, outlineOpen: true };
+    run();
+  } finally {
+    Object.assign(dom, previousDom);
+    Object.assign(state, before);
+    delete globalThis.document;
+  }
+}
+
+test("Save As switches Markdown to Python without losing pending edits or continuing lists", () => withTab(() =>
+  withWorkspace(() => {
+    const local = { id: 0, title: "a.md", path: "a.md", dirty: true, revision: 3 };
+    const saved = { id: 0, title: "a.py", path: "a.py", dirty: false, revision: 2 };
+    state.workspace = { activeTabId: 0, activeTab: { ...local, content: "1. a" }, tabs: [local] };
+    state.outlineHeadings = [{ text: "Old heading" }];
+    dom.preview.innerHTML = "<h1>Old heading</h1>";
+    editor.switchEditorTab(0, "1. a", { path: local.path });
+    expect(cm.markdownLanguage.isActiveAt(view.state, 0)).toBe(true);
+    view.dispatch({ changes: { from: 4, insert: "b" }, selection: { anchor: 5 } });
+    state.editFlushPromise = new Promise(() => {});
+
+    applyWorkspace({ activeTabId: 0, activeTab: { ...saved, content: "1. " }, tabs: [saved] });
+
+    const python = cm.codeLanguages.find(lang => lang.name === "Python").support.language;
+    expect(python.isActiveAt(view.state, 0)).toBe(true);
+    expect(editor.handleListEnterCommand(view)).toBe(false);
+    expect(editor.getEditorText()).toBe("1. ab");
+    const merged = { ...saved, dirty: true, revision: 3 };
+    expect(state.workspace.activeTab).toEqual({ ...merged, content: "1. a" });
+    expect(state.workspace.tabs).toEqual([merged]);
+    expect(state.viewMode).toBe("edit");
+    expect(dom.preview.innerHTML).toBe("");
+    expect(state.outlineHeadings).toEqual([]);
+    expect(dom.outlinePane.classList.hidden).toBe(true);
+  })
+));
+
+test("switching to Python hides the outline and returning to Markdown restores it", () => withTab(() =>
+  withWorkspace(() => {
+    state.preferredViewMode = "edit";
+    const md = { id: 1, path: "a.md", content: "# Heading" };
+    const py = { id: 0, path: "a.py", content: "pass" };
+    const select = activeTab => applyWorkspace({ activeTabId: activeTab.id, activeTab, tabs: [md, py] });
+    select(md);
+    select(py);
+    expect(dom.outlinePane.classList.hidden).toBe(true);
+    expect(dom.btnOutline.disabled).toBe(true);
+    expect(dom.miOutline.disabled).toBe(true);
+    expect(state.displayPrefs.outlineOpen).toBe(true);
+    select(md);
+    expect(dom.outlinePane.classList.hidden).toBe(false);
+    expect(dom.btnOutline.disabled).toBe(false);
+    expect(dom.miOutline.disabled).toBe(false);
+  })
+));
+
+test("non-Markdown Enter leaves lists and numbering to the default keymap", () => withTab(() => {
+  for (const path of ["a.py", "a.json", "a.txt"]) {
+    const doc = "1. a\n2. b";
+    editor.switchEditorTab(0, doc, { path });
+    view.dispatch({ selection: { anchor: 4 } });
+    expect(editor.handleListEnterCommand(view)).toBe(false);
+    expect(view.state.doc.toString()).toBe(doc);
+  }
+}));
 
 for (const [name, change, options] of [
   ["spellcheck", () => {
