@@ -46,6 +46,7 @@ async function withDocument(flushPendingEdit, invoke, run) {
     await run();
   } finally {
     initSearch({ flushPendingEdit: async () => true });
+    initExport({ flushPendingEdit: async () => true });
     tauriApi.core.invoke = originalInvoke;
     Object.assign(state, previous);
     Object.assign(dom, previousDom);
@@ -60,6 +61,7 @@ test("failed_flush_aborts_all_document_actions", async () => {
     calls.push(cmd);
     return null;
   }, async () => {
+    state.mermaidExportMode = "rendered";
     for (const action of [handleExportTabToHtml, handleExportTabToDocx, handleExportTabToPdf,
       handleReplaceAll, handleReplaceOne, handlePrintDocument, openExportModal, runSearch]) {
       const before = flushes;
@@ -69,6 +71,44 @@ test("failed_flush_aborts_all_document_actions", async () => {
     }
   });
 });
+
+for (const mode of ["source", "rendered"]) {
+  test(`${mode} exports and print request Rust blocks only in rendered mode`, async () => {
+    const calls = [];
+    await withDocument(async () => { calls.push("flush"); return true; }, async (cmd, args) => {
+      calls.push([cmd, args.tabId]);
+      if (cmd.startsWith("pick_export_")) return "output";
+      if (cmd === "extract_tab_mermaid_blocks") return [];
+      return cmd === "build_print_document" ? { css: "", html: "" } : "output";
+    }, async () => {
+      state.mermaidExportMode = mode;
+      dom.exportStatus = element();
+      dom.statusMessage = element();
+      dom.printSheet = element();
+      document.head = element();
+      globalThis.window = { print() {} };
+      try {
+        for (const [action, format, command] of [
+          [handleExportTabToHtml, "html", "export_markdown_html"],
+          [handleExportTabToDocx, "docx", "export_tab_to_docx"],
+          [handleExportTabToPdf, "pdf", "export_tab_to_pdf"],
+          [handlePrintDocument, null, "build_print_document"],
+        ]) {
+          calls.length = 0;
+          await action();
+          const expected = ["flush"];
+          if (format) expected.push([`pick_export_${format}_path`, undefined]);
+          if (mode === "rendered") expected.push(["extract_tab_mermaid_blocks", 1]);
+          expected.push([command, 1]);
+          expect(calls).toEqual(expected);
+        }
+      } finally {
+        clearTimeout(state.statusClearTimer);
+        delete globalThis.window;
+      }
+    });
+  });
+}
 
 async function checkContinuousRecovery(editInterval) {
   const timers = new Map();

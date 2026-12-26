@@ -5,14 +5,17 @@ use crate::core::assets::{
     rewrite_local_images_to_protocol, save_image_bytes_to_assets, PreviewAssetRegistry,
     MAX_IMAGE_BASE64_LEN, MAX_IMAGE_BYTES, PREVIEW_ASSET_SCHEME,
 };
-use crate::core::docx::export_markdown_to_docx;
+use crate::core::docx::export_markdown_to_docx_with_mermaid;
 use crate::core::folder;
 use crate::core::export::{
-    build_print_document_with_base_dir, ensure_export_extension_safe, export_markdown_to_html_with_base_dir,
-    export_markdown_to_pdf_with_base_dir, ExportStyle, ExportStyleStore, ExportStylesSnapshot,
+    build_print_document_with_base_dir, ensure_export_extension_safe,
+    export_markdown_to_html_with_mermaid, export_markdown_to_pdf_with_mermaid,
+    inject_rendered_mermaid_svgs, ExportStyle, ExportStyleStore, ExportStylesSnapshot,
     PrintDocument,
 };
-use crate::core::markdown::{extract_outline, render_markdown_preview_safe, OutlineHeading};
+use crate::core::markdown::{
+    extract_mermaid_blocks, extract_outline, render_markdown_preview_safe, OutlineHeading,
+};
 use crate::core::theme::{InstallThemeResult, LeafmarkTheme, ThemeStore};
 use crate::core::model::{
     read_disk_fingerprint, CloseTabOutcome, ExternalChange, LineEnding, WorkspaceSnapshot,
@@ -1283,9 +1286,22 @@ fn set_active_export_style(
 }
 
 #[tauri::command]
+fn extract_tab_mermaid_blocks(
+    tab_id: u64,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let ws = lock_workspace(&state)?;
+    let tab = ws
+        .tab(tab_id)
+        .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+    Ok(extract_mermaid_blocks(&tab.content))
+}
+
+#[tauri::command]
 fn build_print_document(
     tab_id: Option<u64>,
     style_id: Option<String>,
+    mermaid_svgs: Option<Vec<Option<String>>>,
     state: State<'_, AppState>,
 ) -> Result<PrintDocument, String> {
     let (title, markdown, doc_dir) = {
@@ -1313,7 +1329,12 @@ fn build_print_document(
             _ => store.print_style(),
         }
     };
-    build_print_document_with_base_dir(&title, &markdown, &style, doc_dir.as_deref())
+    let mut doc =
+        build_print_document_with_base_dir(&title, &markdown, &style, doc_dir.as_deref())?;
+    if let Some(svgs) = mermaid_svgs {
+        doc.html = inject_rendered_mermaid_svgs(&doc.html, &svgs);
+    }
+    Ok(doc)
 }
 
 #[tauri::command]
@@ -1416,6 +1437,7 @@ async fn export_markdown_html(
     tab_id: u64,
     style_id: String,
     output_path: String,
+    mermaid_svgs: Option<Vec<Option<String>>>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let (title, markdown, doc_dir) = {
@@ -1456,13 +1478,14 @@ async fn export_markdown_html(
     let used_style_id = style.id.clone();
     let result_path = target_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        export_markdown_to_html_with_base_dir(
+        export_markdown_to_html_with_mermaid(
             &title,
             &markdown,
             &style,
             doc_dir.as_deref(),
             &target_path,
             !inferred,
+            mermaid_svgs.as_deref(),
         )
     })
     .await
@@ -1480,6 +1503,7 @@ async fn export_tab_to_docx(
     tab_id: u64,
     style_id: String,
     output_path: String,
+    mermaid_pngs: Option<Vec<Option<String>>>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let (markdown, doc_dir) = {
@@ -1514,7 +1538,14 @@ async fn export_tab_to_docx(
     let used_style_id = style.id.clone();
     let result_path = target_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        export_markdown_to_docx(&markdown, &style, &target_path, doc_dir.as_deref(), !inferred)
+        export_markdown_to_docx_with_mermaid(
+            &markdown,
+            &style,
+            &target_path,
+            doc_dir.as_deref(),
+            !inferred,
+            mermaid_pngs,
+        )
     })
     .await
     .map_err(|e| format!("DOCX export task error: {e}"))??;
@@ -1531,6 +1562,7 @@ async fn export_tab_to_pdf(
     tab_id: u64,
     style_id: String,
     output_path: String,
+    mermaid_svgs: Option<Vec<Option<String>>>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let (title, markdown, doc_dir) = {
@@ -1559,12 +1591,13 @@ async fn export_tab_to_pdf(
     let target_path = PathBuf::from(output_path);
     let result_path = target_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        export_markdown_to_pdf_with_base_dir(
+        export_markdown_to_pdf_with_mermaid(
             &title,
             &markdown,
             &style,
             doc_dir.as_deref(),
             &target_path,
+            mermaid_svgs.as_deref(),
         )
     })
     .await
@@ -1747,6 +1780,7 @@ pub fn run() {
             save_export_style,
             delete_export_style,
             set_active_export_style,
+            extract_tab_mermaid_blocks,
             build_print_document,
             pick_export_pdf_path,
             pick_export_docx_path,

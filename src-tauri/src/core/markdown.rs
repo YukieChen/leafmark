@@ -408,14 +408,49 @@ pub fn render_markdown_preview_safe(markdown: &str) -> String {
     render_markdown_inner(markdown, RenderMode::Preview)
 }
 
-fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
-    let with_source_lines = mode == RenderMode::Preview;
+pub(super) fn markdown_options() -> Options {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_FOOTNOTES);
     options.insert(Options::ENABLE_MATH);
+    options
+}
+
+pub(super) fn is_mermaid_fence(info: &str) -> bool {
+    info.split_whitespace()
+        .next()
+        .is_some_and(|token| token.eq_ignore_ascii_case("mermaid"))
+}
+
+pub fn extract_mermaid_blocks(markdown: &str) -> Vec<String> {
+    let body_start = extract_yaml_frontmatter(markdown).map_or(0, |(_, end)| end);
+    let mut blocks = Vec::new();
+    let mut source = None;
+    for event in Parser::new_ext(&markdown[body_start..], markdown_options()) {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if is_mermaid_fence(&info) => {
+                source = Some(String::new());
+            }
+            Event::Text(text) => {
+                if let Some(buf) = &mut source {
+                    buf.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(buf) = source.take() {
+                    blocks.push(buf);
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
+    let with_source_lines = mode == RenderMode::Preview;
 
     let line_starts = if with_source_lines {
         Some(compute_line_starts(markdown))
@@ -428,7 +463,7 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
     let body = &markdown[fm_end..];
 
     let raw_events: Vec<(Event<'_>, std::ops::Range<usize>)> =
-        Parser::new_ext(body, options).into_offset_iter().collect();
+        Parser::new_ext(body, markdown_options()).into_offset_iter().collect();
     let mut events = Vec::with_capacity(raw_events.len() + 8);
     let mut in_code_block: Option<CodeBlockState> = None;
     let mut code_buf = String::new();
@@ -523,7 +558,7 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
                 };
                 let lang = block.lang.as_deref().and_then(|info| info.split_whitespace().next());
                 let html_block = match lang {
-                    Some(token) if token.eq_ignore_ascii_case("mermaid") => format!(
+                    Some(token) if is_mermaid_fence(token) => format!(
                         "<div class=\"md-mermaid\"{source}><pre><code>{}</code></pre></div>\n",
                         escape_html(&code_buf)
                     ),
@@ -719,6 +754,30 @@ mod tests {
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
         assert!(html.contains("&lt;img onerror=bad&gt;"));
         assert!(!html.contains("<script") && !html.contains("<img"));
+    }
+
+    #[test]
+    fn mermaid_extraction_preserves_quoted_then_top_level_order() {
+        let md = concat!(
+            "> ~~~mermaid\n> graph TD\n> A --> B\n> ~~~\n\n",
+            "~~~MeRmAiD title\nsequenceDiagram\n~~~\n",
+        );
+        assert_eq!(extract_mermaid_blocks(md), ["graph TD\nA --> B\n", "sequenceDiagram\n"]);
+    }
+
+    #[test]
+    fn mermaid_extraction_matches_export_in_containers_and_skips_examples() {
+        let md = concat!(
+            "---\ntitle: Example\n~~~mermaid\nyaml\n~~~\n---\n",
+            "- item\n\n  ```mermaid\n  graph LR\n    X --> Y\n  ```\n\n",
+            "````markdown\n```mermaid\nexample\n```\n````\n\n",
+            "~~~mermaid-extra\nignored\n~~~\n\n",
+            "Note[^1]\n\n[^1]: footnote\n\n    ~~~mermaid\n    graph TD\n    ~~~\n",
+        );
+        let blocks = extract_mermaid_blocks(md);
+        assert_eq!(blocks, ["graph LR\n  X --> Y\n", "graph TD\n"]);
+        let html = render_markdown_for_export(md);
+        assert_eq!(blocks.len(), html.matches("class=\"md-mermaid\"").count());
     }
 
     #[test]

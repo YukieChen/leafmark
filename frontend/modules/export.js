@@ -1,7 +1,9 @@
 // leafmark — PDF / DOCX / Print Export Style Manager (ES Module)
 import { t } from "../i18n.js";
+import { prepareMermaidExportAssets } from "./export-mermaid.js";
 import {
   state,
+  MERMAID_EXPORT_MODE_KEY,
   dom,
   invoke,
   DEFAULT_PRINT_FONT_FAMILY,
@@ -384,7 +386,18 @@ export async function handleDeleteExportStyle() {
   }
 }
 
+async function mermaidAssets(tabId, format, styleId) {
+  if (state.mermaidExportMode !== "rendered") return null;
+  const blocks = await invoke("extract_tab_mermaid_blocks", { tabId });
+  const style = state.exportStyles.find(s => s.id === styleId);
+  return prepareMermaidExportAssets(blocks, {
+    format,
+    grayscale: style?.grayscalePrint ?? (styleId === "print-bw"),
+  });
+}
+
 export async function handlePrintDocument(styleId = null) {
+  if (!(await hooks.flushPendingEdit())) return;
   if (state.workspace.activeTab?.readOnly) {
     const msg = t("largeFile.readOnlyNoPrint");
     if (state.exportModalOpen) {
@@ -394,7 +407,6 @@ export async function handlePrintDocument(styleId = null) {
     }
     return;
   }
-  if (!(await hooks.flushPendingEdit())) return;
   const activeId = state.workspace.activeTabId;
   if (activeId == null) {
     setStatusMessage(t("export.noPrintableTab"), true);
@@ -404,6 +416,7 @@ export async function handlePrintDocument(styleId = null) {
     const doc = await invoke("build_print_document", {
       tabId: activeId,
       styleId: styleId || null,
+      mermaidSvgs: await mermaidAssets(activeId, "pdf", styleId || state.printStyleId),
     });
     let styleEl = document.head.querySelector("style#print-style-sheet");
     if (!styleEl) {
@@ -440,6 +453,7 @@ export async function handleExportTabToHtml() {
     setExportStatus(t("export.generatingHtml"));
     if (dom.btnExportRunHtml) dom.btnExportRunHtml.disabled = true;
     const savedPath = await invoke("export_markdown_html", {
+      mermaidSvgs: await mermaidAssets(activeTab.id, "html", styleId),
       tabId: activeTab.id,
       styleId,
       outputPath,
@@ -466,6 +480,7 @@ export async function handleExportTabToDocx() {
     setExportStatus(t("export.generatingDocx"));
     if (dom.btnExportRunDocx) dom.btnExportRunDocx.disabled = true;
     const savedPath = await invoke("export_tab_to_docx", {
+      mermaidPngs: await mermaidAssets(activeTab.id, "docx", styleId),
       tabId: activeTab.id,
       styleId,
       outputPath,
@@ -492,6 +507,7 @@ export async function handleExportTabToPdf() {
     setExportStatus(t("export.generatingPdf"));
     dom.btnExportRunPdf.disabled = true;
     const savedPath = await invoke("export_tab_to_pdf", {
+      mermaidSvgs: await mermaidAssets(activeTab.id, "pdf", styleId),
       tabId: activeTab.id,
       styleId,
       outputPath,
@@ -511,7 +527,26 @@ export async function handleExportTabToPdf() {
 }
 
 
+function syncMermaidExportMode() {
+  const rendered = state.mermaidExportMode === "rendered";
+  dom.exportMermaidMode.value = state.mermaidExportMode;
+  dom.miExportMermaidRendered.classList.toggle("checked", rendered);
+  dom.miExportMermaidRendered.setAttribute("aria-checked", String(rendered));
+}
+
+export function setMermaidExportMode(mode) {
+  state.mermaidExportMode = mode === "source" ? "source" : "rendered";
+  syncMermaidExportMode();
+  try {
+    localStorage.setItem(MERMAID_EXPORT_MODE_KEY, state.mermaidExportMode);
+  } catch {
+    // Keep the session preference when storage is unavailable.
+  }
+}
+
 export function bindExportEvents() {
+  syncMermaidExportMode();
+  dom.exportMermaidMode.addEventListener("change", () => setMermaidExportMode(dom.exportMermaidMode.value));
   dom.btnCloseExportModal.addEventListener("click", closeExportModal);
   dom.btnExportCancel.addEventListener("click", closeExportModal);
   dom.btnExportOpenDir.addEventListener("click", handleOpenExportStylesDir);

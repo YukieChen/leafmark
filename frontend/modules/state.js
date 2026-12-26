@@ -12,6 +12,16 @@ const listen = tauriApi?.event?.listen
   : async () => () => {};
 
 const DISPLAY_PREFS_KEY = "leafmark.displayPrefs.v1";
+export const MERMAID_EXPORT_MODE_KEY = "leafmark.mermaidExportMode";
+
+function loadMermaidExportMode() {
+  try {
+    return localStorage.getItem(MERMAID_EXPORT_MODE_KEY) === "source" ? "source" : "rendered";
+  } catch {
+    return "rendered";
+  }
+}
+
 const DEFAULT_DISPLAY_PREFS = {
   language: DEFAULT_LANGUAGE,
   wordWrap: true,
@@ -52,6 +62,7 @@ const state = {
   displayPrefs: { ...DEFAULT_DISPLAY_PREFS },
   displayPrefsUserMutationSeq: 0,
   exportStyles: [],
+  mermaidExportMode: loadMermaidExportMode(),
   activeExportStyleId: "default",
   printStyleId: "print-bw",
   exportStylesDir: "",
@@ -133,6 +144,7 @@ const dom = {
   miExportPdf: document.getElementById("mi-export-pdf"),
   miExportDocx: document.getElementById("mi-export-docx"),
   miExportHtml: document.getElementById("mi-export-html"),
+  miExportMermaidRendered: document.getElementById("mi-export-mermaid-rendered"),
   miPrint: document.getElementById("mi-print"),
   miCloseTab: document.getElementById("mi-close-tab"),
   miUndo: document.getElementById("mi-undo"),
@@ -251,6 +263,7 @@ const dom = {
   btnExportReloadStyles: document.getElementById("btn-export-reload-styles"),
   exportWarnings: document.getElementById("export-warnings"),
   exportStyleSelect: document.getElementById("export-style-select"),
+  exportMermaidMode: document.getElementById("export-mermaid-mode"),
   btnExportNewStyle: document.getElementById("btn-export-new-style"),
   btnExportEditStyle: document.getElementById("btn-export-edit-style"),
   btnExportDeleteStyle: document.getElementById("btn-export-delete-style"),
