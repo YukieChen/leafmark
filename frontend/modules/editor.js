@@ -1,0 +1,697 @@
+// leafmark — CodeMirror 6 Editor Module (ES Module)
+import {
+  EditorState,
+  Compartment,
+  Prec,
+  EditorView,
+  keymap,
+  defaultKeymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  drawSelection,
+  rectangularSelection,
+  placeholder,
+  HighlightStyle,
+  syntaxHighlighting,
+  bracketMatching,
+  indentUnit,
+  markdown,
+  markdownLanguage,
+  tags,
+  styleTags,
+  Tag,
+  codeLanguages,
+} from "../vendor/codemirror-bundle.js";
+import { t } from "../i18n.js";
+import {
+  state,
+  dom,
+  invoke,
+  MAX_IMAGE_BYTES,
+  setStatusMessage,
+} from "./state.js";
+import { updateActiveOutlineItem } from "./outline.js";
+
+let hooks = {
+  applySplitRatio: () => {},
+  handleEditorInput: () => {},
+  handleUndo: async () => {},
+  handleRedo: async () => {},
+  syncEditorContentNow: async () => {},
+};
+
+export function configureEditor(deps = {}) {
+  hooks = { ...hooks, ...deps };
+}
+
+let editorView = null;
+let measureRafId = null;
+const lineWrapCompartment = new Compartment();
+const readOnlyCompartment = new Compartment();
+const syntaxHighlightCompartment = new Compartment();
+const placeholderCompartment = new Compartment();
+let suppressEditorChange = false;
+
+
+// ---------- CodeMirror 6 Editor Setup ----------
+
+const leafmarkEditorTheme = EditorView.theme({
+  "&": {
+    backgroundColor: "var(--bg-editor, var(--bg))",
+    color: "var(--fg, var(--text))",
+    fontFamily: "var(--editor-font-family)",
+    fontSize: "var(--editor-font-size)",
+    height: "100%",
+  },
+  ".cm-scroller": {
+    fontFamily: "var(--editor-font-family)",
+    fontSize: "var(--editor-font-size)",
+    lineHeight: "var(--editor-line-height)",
+    overflow: "auto",
+  },
+  ".cm-content": {
+    padding: "14px 0",
+    caretColor: "var(--fg, var(--text))",
+  },
+  ".cm-cursor, .cm-dropCursor": {
+    borderLeftColor: "var(--fg, var(--text))",
+  },
+  "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": {
+    backgroundColor: "var(--selection-bg)",
+  },
+  ".cm-activeLine": {
+    backgroundColor: "color-mix(in srgb, var(--accent) 7%, transparent)",
+  },
+  ".cm-gutters": {
+    backgroundColor: "var(--bg-gutter, var(--bg-elevated))",
+    color: "var(--fg-gutter, var(--text-subtle))",
+    borderRight: "1px solid var(--border-subtle)",
+  },
+  ".cm-activeLineGutter": {
+    backgroundColor: "color-mix(in srgb, var(--accent) 12%, transparent)",
+    color: "var(--fg, var(--text))",
+  },
+  ".cm-matchingBracket": {
+    backgroundColor: "color-mix(in srgb, var(--accent) 22%, transparent)",
+    outline: "1px solid var(--accent)",
+  },
+  ".cm-placeholder": {
+    color: "var(--fg-gutter, var(--text-subtle))",
+  },
+});
+
+const mdHeaderMarkTag = Tag.define();
+const mdListMarkTag = Tag.define();
+const mdQuoteMarkTag = Tag.define();
+// Intentionally unstyled in leafmarkHighlightStyle so EmphasisMark inherits Strong/Emphasis color.
+const mdEmphasisMarkTag = Tag.define();
+const mdCodeMarkTag = Tag.define();
+
+// Override @lezer/markdown's default grouping of HeaderMark/ListMark/QuoteMark/
+// EmphasisMark/CodeMark under tags.processingInstruction (which washes them out
+// to --tok-md-punct).
+const leafmarkMarkdownStyleExt = {
+  props: [
+    styleTags({
+      HeaderMark: mdHeaderMarkTag,
+      ListMark: mdListMarkTag,
+      QuoteMark: mdQuoteMarkTag,
+      EmphasisMark: mdEmphasisMarkTag,
+      CodeMark: mdCodeMarkTag,
+    }),
+  ],
+};
+
+const leafmarkHighlightStyle = HighlightStyle.define([
+  { tag: tags.quote, color: "var(--tok-md-quote)", fontStyle: "italic" },
+  { tag: tags.heading1, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: tags.heading2, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: tags.heading3, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: tags.heading4, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: tags.heading5, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: tags.heading6, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: tags.heading, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: mdHeaderMarkTag, color: "var(--tok-md-heading)", fontWeight: "var(--tok-md-bold-weight, 700)" },
+  { tag: mdListMarkTag, color: "var(--tok-md-list)" },
+  { tag: mdQuoteMarkTag, color: "var(--tok-md-quote)" },
+  { tag: mdCodeMarkTag, color: "var(--tok-md-inline-code)" },
+  { tag: tags.strong, color: "var(--tok-md-bold)", fontWeight: "700" },
+  { tag: tags.emphasis, color: "var(--tok-md-italic)", fontStyle: "italic" },
+  { tag: tags.strikethrough, color: "var(--tok-md-strike)", textDecoration: "line-through" },
+  { tag: tags.link, color: "var(--tok-md-link)", textDecoration: "underline" },
+  { tag: tags.url, color: "var(--tok-md-link-url)" },
+  { tag: tags.monospace, color: "var(--tok-md-inline-code)" },
+  { tag: tags.processingInstruction, color: "var(--tok-md-punct)" },
+  { tag: tags.contentSeparator, color: "var(--tok-md-punct)" },
+  { tag: tags.comment, color: "var(--tok-code-comment)", fontStyle: "italic" },
+  { tag: tags.keyword, color: "var(--tok-code-keyword)" },
+  { tag: tags.string, color: "var(--tok-code-string)" },
+  { tag: tags.number, color: "var(--tok-code-number)" },
+  { tag: tags.bool, color: "var(--tok-code-keyword)" },
+  { tag: tags.null, color: "var(--tok-code-keyword)" },
+  { tag: tags.variableName, color: "var(--tok-code-variable)" },
+  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], color: "var(--tok-code-function)" },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: "var(--tok-code-type)" },
+  { tag: tags.operator, color: "var(--tok-code-operator)" },
+  { tag: tags.punctuation, color: "var(--tok-md-punct)" },
+  { tag: tags.tagName, color: "var(--tok-code-tag)" },
+  { tag: tags.attributeName, color: "var(--tok-code-attr)" },
+  { tag: tags.propertyName, color: "var(--tok-code-prop)" },
+]);
+
+export function getEditorText() {
+  return editorView ? editorView.state.doc.toString() : "";
+}
+
+export function focusEditor() {
+  if (editorView) {
+    editorView.focus();
+  }
+}
+
+export function requestEditorMeasure() {
+  if (!editorView) return;
+  editorView.requestMeasure();
+  if (measureRafId !== null) {
+    cancelAnimationFrame(measureRafId);
+  }
+  measureRafId = requestAnimationFrame(() => {
+    measureRafId = null;
+    if (editorView) {
+      editorView.requestMeasure();
+    }
+  });
+}
+
+export function setEditorContent(text, { resetScroll = false } = {}) {
+  if (!editorView) return;
+  const docLen = editorView.state.doc.length;
+  const sel = editorView.state.selection.main;
+  const nextAnchor = resetScroll ? 0 : Math.min(sel.anchor, text.length);
+  const nextHead = resetScroll ? 0 : Math.min(sel.head, text.length);
+
+  suppressEditorChange = true;
+  try {
+    editorView.dispatch({
+      changes: { from: 0, to: docLen, insert: text },
+      selection: { anchor: nextAnchor, head: nextHead },
+    });
+  } finally {
+    suppressEditorChange = false;
+  }
+
+  if (resetScroll) {
+    editorView.scrollDOM.scrollTop = 0;
+    editorView.scrollDOM.scrollLeft = 0;
+  }
+  requestEditorMeasure();
+}
+
+function flushPreEnterEdit(currentText) {
+  const activeId = state.workspace.activeTabId;
+  if (state.editDebounceTimer && activeId != null) {
+    clearTimeout(state.editDebounceTimer);
+    state.editDebounceTimer = null;
+    hooks.syncEditorContentNow(activeId, currentText).catch(() => {});
+  }
+}
+
+function handleListEnterCommand(view) {
+  if (view.state.readOnly) return false;
+  if (view.composing) return false;
+  const { state: edState } = view;
+  if (edState.selection.ranges.length !== 1) return false;
+  const sel = edState.selection.main;
+  if (!sel.empty) return false;
+
+  const line = edState.doc.lineAt(sel.head);
+  const headOffset = sel.head - line.from;
+  const beforeCursor = line.text.slice(0, headOffset);
+  const afterCursor = line.text.slice(headOffset);
+
+  // Unordered / task list: ^([ \t]*)([-*+])(\s+\[[ xX]\])?([ \t]+)(.*)$
+  const unordered = /^([ \t]*)([-*+])(\s+\[[ xX]\])?([ \t]+)(.*)$/.exec(beforeCursor);
+  if (unordered) {
+    const [, indent, marker, taskBox, space, itemText] = unordered;
+    flushPreEnterEdit(edState.doc.toString());
+    if (itemText.trim() === "" && afterCursor.trim() === "") {
+      view.dispatch({
+        changes: { from: line.from, to: line.to, insert: "" },
+        selection: { anchor: line.from },
+        scrollIntoView: true,
+      });
+      return true;
+    }
+    const nextTask = taskBox ? " [ ]" : "";
+    const insertion = `\n${indent}${marker}${nextTask}${space}`;
+    view.dispatch({
+      changes: { from: sel.head, to: sel.head, insert: insertion },
+      selection: { anchor: sel.head + insertion.length },
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  // Ordered list: ^(\s*)(\d+)([.)])(\s+)(.*)$ — always continue with fixed `1. ` / `1) `
+  const ordered = /^(\s*)(\d+)([.)])(\s+)(.*)$/.exec(beforeCursor);
+  if (ordered) {
+    const [, indent, , sep, , itemText] = ordered;
+    flushPreEnterEdit(edState.doc.toString());
+    if (itemText.trim() === "" && afterCursor.trim() === "") {
+      view.dispatch({
+        changes: { from: line.from, to: line.to, insert: "" },
+        selection: { anchor: line.from },
+        scrollIntoView: true,
+      });
+      return true;
+    }
+    const insertion = `\n${indent}1${sep} `;
+    view.dispatch({
+      changes: { from: sel.head, to: sel.head, insert: insertion },
+      selection: { anchor: sel.head + insertion.length },
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  return false;
+}
+
+function handleTabIndent(view) {
+  if (view.state.readOnly) return false;
+  if (view.composing) return false;
+  const sel = view.state.selection.main;
+  const indent = "  ";
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert: indent },
+    selection: { anchor: sel.from + indent.length },
+    scrollIntoView: true,
+  });
+  return true;
+}
+
+function handleShiftTabOutdent(view) {
+  if (view.state.readOnly) return false;
+  if (view.composing) return false;
+  const { state: edState } = view;
+  const sel = edState.selection.main;
+  const line = edState.doc.lineAt(sel.from);
+  let removeLen = 0;
+  if (line.text.startsWith("  ")) {
+    removeLen = 2;
+  } else if (line.text.startsWith("\t") || line.text.startsWith(" ")) {
+    removeLen = 1;
+  }
+  if (removeLen === 0) return true;
+
+  const newFrom = Math.max(line.from, sel.from - removeLen);
+  const newTo = Math.max(line.from, sel.to - removeLen);
+  view.dispatch({
+    changes: { from: line.from, to: line.from + removeLen, insert: "" },
+    selection: { anchor: newFrom, head: newTo },
+    scrollIntoView: true,
+  });
+  return true;
+}
+
+function formatMarkdownImage(relPath) {
+  const path = /[\s()]/.test(relPath) ? `<${relPath}>` : relPath;
+  return `![](${path})`;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      if (commaIdx === -1) {
+        reject(new Error(t("image.base64Error")));
+        return;
+      }
+      resolve(result.slice(commaIdx + 1));
+    };
+    reader.onerror = () => {
+      reject(reader.error || new Error(t("image.readClipboardError")));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function insertTextAtCursor(view, text) {
+  if (!view || !text) return;
+  const { from, to } = view.state.selection.main;
+  view.dispatch({
+    changes: { from, to, insert: text },
+    selection: { anchor: from + text.length },
+    scrollIntoView: true,
+  });
+  view.focus();
+}
+
+async function handleImagePaste(file, view) {
+  if (state.workspace.activeTab?.readOnly) {
+    setStatusMessage(t("image.readOnlyPaste"), true);
+    return;
+  }
+  const tabId = state.workspace.activeTabId;
+  if (tabId == null) {
+    setStatusMessage(t("image.noTabPaste"), true);
+    return;
+  }
+  if (!state.workspace.activeTab?.path) {
+    setStatusMessage(t("image.saveFirstPaste"), true);
+    return;
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    setStatusMessage(t("image.tooLarge"), true);
+    return;
+  }
+  try {
+    const dataBase64 = await readFileAsBase64(file);
+    const relPath = await invoke("save_clipboard_image", {
+      tabId,
+      dataBase64,
+      originalName: file.name || null,
+    });
+    if (state.workspace.activeTabId !== tabId) {
+      setStatusMessage(t("image.savedTabSwitched", { path: relPath }));
+      return;
+    }
+    insertTextAtCursor(view, formatMarkdownImage(relPath));
+    setStatusMessage(t("image.saved", { path: relPath }));
+  } catch (err) {
+    const msg = String(err);
+    if (msg.includes("UNTITLED_TAB:")) {
+      setStatusMessage(t("image.saveFirstPaste"), true);
+    } else if (msg.includes("READ_ONLY_LARGE_FILE:")) {
+      setStatusMessage(t("image.readOnlyPaste"), true);
+    } else {
+      setStatusMessage(t("image.pasteFailed", { err: msg }), true);
+    }
+  }
+}
+
+export async function handleDroppedImages(imagePaths) {
+  if (!imagePaths || imagePaths.length === 0) return;
+  if (state.workspace.activeTab?.readOnly) {
+    setStatusMessage(t("image.readOnlyDrop"), true);
+    return;
+  }
+  const tabId = state.workspace.activeTabId;
+  if (tabId == null) {
+    setStatusMessage(t("image.noTabDrop"), true);
+    return;
+  }
+  if (!state.workspace.activeTab?.path) {
+    setStatusMessage(t("image.saveFirstDrop"), true);
+    return;
+  }
+  const inserted = [];
+  const errors = [];
+  for (const sourcePath of imagePaths) {
+    try {
+      const relPath = await invoke("import_dropped_image", {
+        tabId,
+        sourcePath,
+      });
+      inserted.push(formatMarkdownImage(relPath));
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("UNTITLED_TAB:")) {
+        setStatusMessage(t("image.saveFirstDrop"), true);
+        return;
+      }
+      if (msg.includes("READ_ONLY_LARGE_FILE:")) {
+        setStatusMessage(t("image.readOnlyDrop"), true);
+        return;
+      }
+      errors.push(msg);
+    }
+  }
+  const tabSwitched = state.workspace.activeTabId !== tabId;
+  if (inserted.length > 0 && !tabSwitched) {
+    insertTextAtCursor(editorView, inserted.join("\n"));
+  }
+  if (errors.length > 0) {
+    setStatusMessage(t("image.dropPartialError", { err: errors[0] }), true);
+  } else if (inserted.length > 0) {
+    if (tabSwitched) {
+      setStatusMessage(t("image.droppedTabSwitched"));
+    } else {
+      setStatusMessage(t("image.inserted", { count: inserted.length }));
+    }
+  }
+}
+
+export function initEditor() {
+  if (editorView || !dom.editorHost) return;
+
+  const leafmarkKeymap = Prec.high(
+    keymap.of([
+      {
+        key: "Enter",
+        run: handleListEnterCommand,
+      },
+      {
+        key: "Tab",
+        run: handleTabIndent,
+      },
+      {
+        key: "Shift-Tab",
+        run: handleShiftTabOutdent,
+      },
+      {
+        key: "Mod-z",
+        run: () => {
+          hooks.handleUndo();
+          return true;
+        },
+      },
+      {
+        key: "Mod-Shift-z",
+        run: () => {
+          hooks.handleRedo();
+          return true;
+        },
+      },
+      {
+        key: "Mod-y",
+        run: () => {
+          hooks.handleRedo();
+          return true;
+        },
+      },
+    ])
+  );
+
+  const extensions = [
+    leafmarkKeymap,
+    keymap.of(defaultKeymap),
+    lineNumbers(),
+    highlightActiveLine(),
+    highlightActiveLineGutter(),
+    drawSelection(),
+    rectangularSelection(),
+    bracketMatching(),
+    indentUnit.of("  "),
+    EditorState.tabSize.of(2),
+    placeholderCompartment.of(placeholder(t("editor.placeholder"))),
+    syntaxHighlightCompartment.of([
+      markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
+      syntaxHighlighting(leafmarkHighlightStyle),
+    ]),
+    readOnlyCompartment.of([]),
+    leafmarkEditorTheme,
+    lineWrapCompartment.of(state.displayPrefs.wordWrap ? EditorView.lineWrapping : []),
+    EditorView.updateListener.of((update) => {
+      if (update.docChanged && !suppressEditorChange) {
+        hooks.handleEditorInput();
+      } else if (update.selectionSet && !suppressEditorChange) {
+        updateCursorAndCounts();
+      }
+    }),
+    EditorView.domEventHandlers({
+      paste(event, view) {
+        const items = event.clipboardData?.items;
+        if (!items) return false;
+        for (const item of items) {
+          if (item.kind === "file" && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (!file) continue;
+            event.preventDefault();
+            handleImagePaste(file, view);
+            return true;
+          }
+        }
+        return false;
+      },
+    }),
+    EditorView.contentAttributes.of({
+      spellcheck: "false",
+      autocapitalize: "off",
+      autocomplete: "off",
+      autocorrect: "off",
+      "aria-label": t("editor.aria"),
+    }),
+  ];
+
+  editorView = new EditorView({
+    state: EditorState.create({
+      doc: "",
+      extensions,
+    }),
+    parent: dom.editorHost,
+  });
+}
+
+
+export function updateCursorAndCounts() {
+  if (!editorView) {
+    dom.statusCursor.textContent = "Ln 1, Col 1";
+    dom.statusCounts.textContent = t("status.counts", { lines: 1, chars: 0 });
+    updateActiveOutlineItem(-1);
+    return;
+  }
+  const doc = editorView.state.doc;
+  const pos = editorView.state.selection.main.head;
+  const line = doc.lineAt(pos);
+  const col = pos - line.from + 1;
+
+  dom.statusCursor.textContent = `Ln ${line.number}, Col ${col}`;
+  dom.statusCounts.textContent = t("status.counts", { lines: doc.lines, chars: doc.length });
+  updateActiveOutlineItem(line.number);
+}
+
+
+export function applyEditorPerformanceMode(active) {
+  if (!editorView) return;
+  const wantReadOnly = Boolean(active?.readOnly);
+  const wantDisableSyntax = Boolean(active?.readOnly || active?.isLargeFile);
+  const effects = [];
+
+  if (wantReadOnly !== state.editorReadOnly) {
+    state.editorReadOnly = wantReadOnly;
+    effects.push(
+      readOnlyCompartment.reconfigure(
+        wantReadOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : []
+      )
+    );
+  }
+
+  if (wantDisableSyntax !== state.editorSyntaxDisabled) {
+    state.editorSyntaxDisabled = wantDisableSyntax;
+    effects.push(
+      syntaxHighlightCompartment.reconfigure(
+        wantDisableSyntax
+          ? []
+          : [
+              markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
+              syntaxHighlighting(leafmarkHighlightStyle),
+            ]
+      )
+    );
+  }
+
+  if (effects.length > 0) {
+    editorView.dispatch({ effects });
+    requestEditorMeasure();
+  }
+}
+
+
+export function setupScrollSync() {
+  const scroller = editorView ? editorView.scrollDOM : null;
+  if (!scroller) return;
+
+  scroller.addEventListener("scroll", () => {
+    if (!state.displayPrefs.scrollSync) return;
+    if (state.viewMode !== "split" || state.syncingScroll) return;
+
+    const maxEditor = scroller.scrollHeight - scroller.clientHeight;
+    const maxPreview = dom.previewPane.scrollHeight - dom.previewPane.clientHeight;
+    if (maxEditor <= 0 || maxPreview <= 0) return;
+
+    state.syncingScroll = true;
+    const ratio = scroller.scrollTop / maxEditor;
+    dom.previewPane.scrollTop = ratio * maxPreview;
+    requestAnimationFrame(() => {
+      state.syncingScroll = false;
+    });
+  });
+
+  dom.previewPane.addEventListener("scroll", () => {
+    if (!state.displayPrefs.scrollSync) return;
+    if (state.viewMode !== "split" || state.syncingScroll) return;
+
+    const maxEditor = scroller.scrollHeight - scroller.clientHeight;
+    const maxPreview = dom.previewPane.scrollHeight - dom.previewPane.clientHeight;
+    if (maxEditor <= 0 || maxPreview <= 0) return;
+
+    state.syncingScroll = true;
+    const ratio = dom.previewPane.scrollTop / maxPreview;
+    scroller.scrollTop = ratio * maxEditor;
+    requestAnimationFrame(() => {
+      state.syncingScroll = false;
+    });
+  });
+}
+
+
+export function getEditorView() {
+  return editorView;
+}
+
+export function isEditorReadOnly() {
+  return state.editorReadOnly;
+}
+
+export function reconfigureWordWrap(enabled) {
+  if (!editorView) return;
+  editorView.dispatch({
+    effects: lineWrapCompartment.reconfigure(enabled ? EditorView.lineWrapping : []),
+  });
+}
+
+export function reconfigurePlaceholder(text) {
+  if (!editorView) return;
+  editorView.dispatch({
+    effects: placeholderCompartment.reconfigure(placeholder(text)),
+  });
+}
+
+export function setupSplitter() {
+  let dragging = false;
+
+  dom.splitter.addEventListener("pointerdown", (e) => {
+    if (state.viewMode !== "split") return;
+    dragging = true;
+    dom.splitter.classList.add("dragging");
+    dom.splitter.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+
+  dom.splitter.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const rect = dom.editorSplitWrap.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = (e.clientX - rect.left) / rect.width;
+    hooks.applySplitRatio(ratio);
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    dom.splitter.classList.remove("dragging");
+    try {
+      dom.splitter.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  dom.splitter.addEventListener("pointerup", endDrag);
+  dom.splitter.addEventListener("pointercancel", endDrag);
+}
+

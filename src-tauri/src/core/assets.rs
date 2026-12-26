@@ -3,19 +3,117 @@
 //! Pure Rust `std` implementation — zero extra crate dependencies.
 
 use crate::core::storage::atomic_write_bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 pub const MAX_IMAGE_BASE64_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 pub const MAX_TOTAL_INLINE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_GLOBAL_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STEM_CHARS: usize = 48;
 const ASSETS_DIR_NAME: &str = "assets";
 
 static FALLBACK_IMAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_IMAGE_CACHE: OnceLock<Mutex<ImageDataUriCache>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ImageCacheKey {
+    pub(crate) path: PathBuf,
+    pub(crate) modified_ns: Option<u128>,
+    pub(crate) len: u64,
+}
+
+impl ImageCacheKey {
+    fn from_metadata(path: PathBuf, meta: &fs::Metadata) -> Self {
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        Self {
+            path,
+            modified_ns,
+            len: meta.len(),
+        }
+    }
+}
+
+/// Bounded FIFO cross-call cache for base64-encoded local image `data:` URIs.
+pub(crate) struct ImageDataUriCache {
+    entries: HashMap<ImageCacheKey, String>,
+    order: VecDeque<ImageCacheKey>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl ImageDataUriCache {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &ImageCacheKey) -> Option<&str> {
+        self.entries.get(key).map(String::as_str)
+    }
+
+    pub(crate) fn insert(&mut self, key: ImageCacheKey, data_uri: String) {
+        let entry_len = data_uri.len();
+        if entry_len > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.order.retain(|existing| existing != &key);
+        }
+        while self.total_bytes.saturating_add(entry_len) > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_len);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, data_uri);
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn global_image_cache() -> &'static Mutex<ImageDataUriCache> {
+    GLOBAL_IMAGE_CACHE.get_or_init(|| Mutex::new(ImageDataUriCache::new(MAX_GLOBAL_IMAGE_CACHE_BYTES)))
+}
+
+fn cache_lookup(key: &ImageCacheKey) -> Option<String> {
+    let cache = global_image_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(key).map(str::to_owned)
+}
+
+fn cache_store(key: ImageCacheKey, data_uri: String) {
+    let mut cache = global_image_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(key, data_uri);
+}
 
 /// Detect image format strictly from magic bytes (never trusts extension or MIME).
 /// Explicitly rejects SVG and all unknown formats to prevent SVG XSS.
@@ -506,12 +604,21 @@ fn rewrite_img_tag(
                 cached.as_ref()?
             } else {
                 let encoded = (|| {
+                    let meta = fs::metadata(&img_path).ok()?;
+                    let key = ImageCacheKey::from_metadata(img_path.clone(), &meta);
+                    if let Some(hit) = cache_lookup(&key) {
+                        return Some(hit);
+                    }
                     let img_bytes = fs::read(&img_path).ok()?;
                     if img_bytes.is_empty() || img_bytes.len() > MAX_IMAGE_BYTES {
                         return None;
                     }
                     let (_ext, mime) = detect_image_format(&img_bytes)?;
-                    Some(format!("data:{mime};base64,{}", base64_encode(&img_bytes)))
+                    let uri = format!("data:{mime};base64,{}", base64_encode(&img_bytes));
+                    if img_bytes.len() as u64 == key.len {
+                        cache_store(key, uri.clone());
+                    }
+                    Some(uri)
                 })();
                 cache.insert(img_path.clone(), encoded);
                 cache.get(&img_path)?.as_ref()?
@@ -910,5 +1017,132 @@ mod tests {
         assert!(base64_decode("a=b=").is_err());
         assert!(base64_decode("AA==AAAA").is_err());
         assert!(base64_decode(&"A".repeat(MAX_IMAGE_BASE64_LEN + 4)).is_err());
+    }
+
+    #[test]
+    fn image_cache_hits_and_invalidates_on_content_size_or_mtime_change() {
+        let dir = TempDir::new("cache-invalidate");
+        let assets = dir.path.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let img_path = assets.join("pic.png");
+
+        fs::write(&img_path, MIN_PNG).unwrap();
+        let html = r#"<img src="assets/pic.png">"#;
+
+        let expected_v1 = format!("data:image/png;base64,{}", base64_encode(MIN_PNG));
+        let res_v1 = inline_local_images_in_html(html, &dir.path);
+        assert!(res_v1.contains(&expected_v1));
+
+        // Second call hits GLOBAL_IMAGE_CACHE with identical key (path + mtime + len)
+        let canon = fs::canonicalize(&img_path).unwrap();
+        let meta_v1 = fs::metadata(&canon).unwrap();
+        let key_v1 = ImageCacheKey::from_metadata(canon.clone(), &meta_v1);
+        assert_eq!(cache_lookup(&key_v1).as_deref(), Some(expected_v1.as_str()));
+
+        // Overwrite with different content and length -> cache must invalidate
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut png_v2 = MIN_PNG.to_vec();
+        png_v2.extend_from_slice(b"EXTRA_BYTES_V2");
+        fs::write(&img_path, &png_v2).unwrap();
+        let meta_v2 = fs::metadata(&canon).unwrap();
+        let key_v2 = ImageCacheKey::from_metadata(canon.clone(), &meta_v2);
+
+        let expected_v2 = format!("data:image/png;base64,{}", base64_encode(&png_v2));
+        let res_v2 = inline_local_images_in_html(html, &dir.path);
+        assert!(res_v2.contains(&expected_v2));
+        assert!(!res_v2.contains(&expected_v1));
+
+        // Same length, different mtime -> cache key differs and misses until re-inserted
+        let mut png_v3 = png_v2.clone();
+        let last_idx = png_v3.len() - 1;
+        png_v3[last_idx] = b'3';
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&img_path, &png_v3).unwrap();
+        let meta_v3 = fs::metadata(&canon).unwrap();
+        let key_v3 = ImageCacheKey::from_metadata(canon, &meta_v3);
+        assert_eq!(key_v3.len, key_v2.len);
+        assert_ne!(key_v1.modified_ns, key_v3.modified_ns);
+
+        // Directly verify ImageDataUriCache distinguishes same-length entries by modified_ns
+        // without relying on coarse filesystem mtime resolution.
+        let mut unit_cache = ImageDataUriCache::new(1024);
+        let unit_k1 = ImageCacheKey {
+            path: PathBuf::from("/tmp/same-len.png"),
+            modified_ns: Some(1_000_000_001),
+            len: 32,
+        };
+        let unit_k2 = ImageCacheKey {
+            path: PathBuf::from("/tmp/same-len.png"),
+            modified_ns: Some(1_000_000_002),
+            len: 32,
+        };
+        assert_ne!(unit_k1, unit_k2);
+        unit_cache.insert(unit_k1.clone(), "data:image/png;base64,AAAA".to_string());
+        assert_eq!(unit_cache.get(&unit_k1), Some("data:image/png;base64,AAAA"));
+        assert_eq!(unit_cache.get(&unit_k2), None);
+        unit_cache.insert(unit_k2.clone(), "data:image/png;base64,BBBB".to_string());
+        assert_eq!(unit_cache.get(&unit_k2), Some("data:image/png;base64,BBBB"));
+
+        let expected_v3 = format!("data:image/png;base64,{}", base64_encode(&png_v3));
+        let res_v3 = inline_local_images_in_html(html, &dir.path);
+        assert!(res_v3.contains(&expected_v3));
+
+        // Global cache also respects per-render max_total_bytes even on cache hit
+        let blocked = inline_local_images_in_html_with_limit(html, &dir.path, expected_v3.len() - 1);
+        assert_eq!(blocked, html);
+    }
+
+    #[test]
+    fn image_data_uri_cache_evicts_oldest_and_skips_oversized_entries() {
+        let k1 = ImageCacheKey {
+            path: PathBuf::from("/tmp/1.png"),
+            modified_ns: Some(1),
+            len: 10,
+        };
+        let k2 = ImageCacheKey {
+            path: PathBuf::from("/tmp/2.png"),
+            modified_ns: Some(2),
+            len: 10,
+        };
+        let k3 = ImageCacheKey {
+            path: PathBuf::from("/tmp/3.png"),
+            modified_ns: Some(3),
+            len: 10,
+        };
+
+        let mut cache = ImageDataUriCache::new(10);
+        cache.insert(k1.clone(), "aaaa".to_string()); // 4 bytes
+        cache.insert(k2.clone(), "bbbb".to_string()); // 4 bytes (total 8)
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 8);
+        assert_eq!(cache.get(&k1), Some("aaaa"));
+        assert_eq!(cache.get(&k2), Some("bbbb"));
+
+        // Inserting 4 bytes exceeds 10 -> evicts k1 first (total becomes 8)
+        cache.insert(k3.clone(), "cccc".to_string());
+        assert_eq!(cache.get(&k1), None);
+        assert_eq!(cache.get(&k2), Some("bbbb"));
+        assert_eq!(cache.get(&k3), Some("cccc"));
+        assert!(cache.total_bytes() <= 10);
+        assert_eq!(cache.total_bytes(), 8);
+
+        // Replacing an existing key updates total_bytes accurately
+        cache.insert(k2.clone(), "bb".to_string()); // 2 bytes (total 6)
+        assert_eq!(cache.get(&k2), Some("bb"));
+        assert_eq!(cache.total_bytes(), 6);
+
+        // Oversized single entry (> max_bytes) is skipped without evicting existing entries
+        cache.insert(
+            ImageCacheKey {
+                path: PathBuf::from("/tmp/huge.png"),
+                modified_ns: Some(4),
+                len: 99,
+            },
+            "x".repeat(11),
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 6);
+        assert_eq!(cache.get(&k2), Some("bb"));
+        assert_eq!(cache.get(&k3), Some("cccc"));
     }
 }
