@@ -29,9 +29,9 @@ The preview supports tables, task lists, strikethrough, highlighted code blocks,
 | Write | Offline preview |
 | --- | --- |
 | `$...$` or `$$...$$` | KaTeX renders inline or display math with `trust: false`. |
-| A fenced block starting with ```` ```mermaid ```` | Mermaid renders the diagram with `securityLevel: "strict"`. |
+| A fenced block starting with ```` ```mermaid ```` | **`beautiful-mermaid`** renders Flowchart, Sequence, State, Class, ER and XY Chart diagrams using your Light, Dark, Bear or imported theme. |
 
-Both renderers ship with the app. Each loads only when needed. Ordinary Markdown loads neither library at startup.
+For other diagram types such as Gantt, Pie, Mindmap and GitGraph, Leafmark automatically falls back to standard **Mermaid** (`securityLevel: "strict"`). All renderers work offline and load on demand, so ordinary Markdown incurs no extra startup cost.
 
 **Images:** Save the document first, then paste or drop a PNG, JPEG, GIF or WebP image (up to 15 MiB). leafmark saves it in `assets/` beside the document and inserts a relative link. The preview loads local images through `leafmark-asset`. After **Save As** to another directory, check the status bar for a warning about relative images. The images stay in the original directory.
 
@@ -84,7 +84,12 @@ The folder scan includes `.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`, `.txt`, `
 | **File → Export PDF…** | Custom print styles and separate body and code fonts. Direct export needs a local browser such as Edge or Chrome on Windows, or Chromium or Chrome on Linux. Alternatively, press `Ctrl+P` and choose **Save as PDF** if available. |
 | **File → Export DOCX…** | Rust generates `.docx` with embedded images, syntax-highlighted code, YAML frontmatter, GFM alerts and superscript footnote references with notes at the end. Ordered lists preserve starting numbers other than 1, including nested lists. |
 
-KaTeX and Mermaid run in the preview only. Exports retain math and diagram source as text. DOCX keeps inline math in the paragraph and centers standalone display math rather than creating Word equations.
+Choose a **Mermaid export mode** in the **File** menu or the **Export Styles** dialog. Leafmark remembers your choice.
+
+- **Rendered diagrams** (default): An ink-saving grayscale Light Theme, with inline SVG for HTML and PDF and 2× PNG for DOCX.
+- **Raw Mermaid source code**: Keep the diagram code as text in all three formats.
+
+**Math:** Exports retain math source as text. DOCX keeps inline math in the paragraph and centers standalone display math rather than creating Word equations.
 
 ## Files and recovery
 
