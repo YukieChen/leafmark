@@ -6,6 +6,9 @@ let hooks = {
   openFilePaths: async () => {},
   handleNewTab: async () => {},
   handleOpenFiles: async () => {},
+  pickFolder: async () => {},
+  setFolderVisible: () => {},
+  openQuickOpen: () => {},
   handleSaveActive: async () => {},
   handleSaveAsActive: async () => {},
   handleSaveAll: async () => {},
@@ -262,6 +265,7 @@ export function bindMenubar() {
   // File menu
   dom.miNew.addEventListener("click", () => runMenuAction(hooks.handleNewTab));
   dom.miOpen.addEventListener("click", () => runMenuAction(hooks.handleOpenFiles));
+  dom.miOpenFolder.addEventListener("click", () => runMenuAction(hooks.pickFolder));
   dom.miSave.addEventListener("click", () => runMenuAction(hooks.handleSaveActive));
   dom.miSaveAs.addEventListener("click", () => runMenuAction(hooks.handleSaveAsActive));
   dom.miSaveAll.addEventListener("click", () => runMenuAction(hooks.handleSaveAll));
@@ -296,6 +300,10 @@ export function bindMenubar() {
   dom.miFmtLink?.addEventListener("click", () => runMenuAction(() => hooks.applyMarkdownFormat("link")));
 
   // View menu
+  dom.miFolderSidebar.addEventListener("click", () =>
+    runMenuAction(() => hooks.setFolderVisible(!state.displayPrefs.showFolderSidebar))
+  );
+  dom.miQuickOpen.addEventListener("click", () => runMenuAction(hooks.openQuickOpen));
   for (const item of dom.miModeButtons) {
     item.addEventListener("click", () =>
       runMenuAction(() => hooks.setViewMode(item.dataset.mode, { isUserAction: true }))

@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod docx;
 pub mod export;
+pub mod folder;
 pub mod markdown;
 pub mod model;
 pub mod paths;

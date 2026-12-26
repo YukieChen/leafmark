@@ -3,6 +3,10 @@
 
 import { t, setLanguage, normalizeLanguage } from "./i18n.js";
 import {
+  initFolder, restoreFolder, renderFolder, highlightFolderFile, pickFolder, setFolderVisible,
+} from "./modules/folder.js";
+import { handleQuickKey, openQuickOpen, renderMatches } from "./modules/quick-panel.js";
+import {
   tauriApi,
   state,
   dom,
@@ -618,6 +622,8 @@ function applyWorkspace(
   }
 
   state.workspace = { ...snapshot, tabs };
+  highlightFolderFile();
+  if (dom.quickOpen.open) renderMatches();
   renderTabs();
   updateWindowTitle();
 
@@ -1267,6 +1273,11 @@ function handleEditorInput() {
 
 function setupShortcuts() {
   document.addEventListener("keydown", (e) => {
+    if (dom.quickOpen.open) {
+      handleQuickKey(e);
+      return;
+    }
+    if (dom.folderActions.open) return;
     if (e.key === "Escape" && state.contextTabId !== null) {
       closeTabMenu();
       e.preventDefault();
@@ -1280,6 +1291,16 @@ function setupShortcuts() {
       state.exportModalOpen ||
       state.themeModalOpen ||
       state.displayModalOpen;
+
+    if (mod && !e.altKey && !e.shiftKey && key === "e") {
+      e.preventDefault();
+      if (!anyModalOpen) {
+        closeTabMenu();
+        closeMenubar();
+        openQuickOpen();
+      }
+      return;
+    }
 
     if (
       anyModalOpen &&
@@ -1590,6 +1611,10 @@ function wireModuleHooks() {
     focusEditor,
   });
   const beginWorkspaceMutation = () => ++workspaceMutationSeq;
+  initFolder({
+    beginWorkspaceMutation, applyWorkspace, flushPendingEdit, handleSelectTab,
+    applyDisplayPrefs, showModal, checkExternalChanges, runSearch,
+  });
   initSearch({
     getEditorView,
     focusEditor,
@@ -1601,6 +1626,7 @@ function wireModuleHooks() {
     scheduleRecoverySnapshot,
   });
   initModals({
+    renderFolder,
     getEditorView,
     focusEditor,
     getEditorText,
@@ -1627,6 +1653,9 @@ function wireModuleHooks() {
     scheduleRecoverySnapshot,
   });
   initMenubar({
+    pickFolder,
+    setFolderVisible,
+    openQuickOpen,
     openFilePaths,
     handleNewTab,
     handleOpenFiles,
@@ -1676,6 +1705,7 @@ async function bootstrap() {
   setupShortcuts();
   await initTheme();
   await syncDisplayPrefsFromBackend();
+  restoreFolder();
   await setupTauriEvents();
 
   try {

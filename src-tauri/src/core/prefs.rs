@@ -27,6 +27,8 @@ const DISPLAY_PREF_KEYS: &[&str] = &[
     "wordWrap",
     "scrollSync",
     "outlineOpen",
+    "lastFolderPath",
+    "showFolderSidebar",
     "showToolbar",
     "restoreSession",
     "zoom",
@@ -106,6 +108,8 @@ pub struct DisplayPrefs {
     pub scroll_sync: bool,
     #[serde(default = "default_outline_open")]
     pub outline_open: bool,
+    pub last_folder_path: Option<String>,
+    pub show_folder_sidebar: bool,
     #[serde(default = "default_show_toolbar")]
     pub show_toolbar: bool,
     #[serde(default = "default_restore_session")]
@@ -124,6 +128,8 @@ impl Default for DisplayPrefs {
             word_wrap: default_word_wrap(),
             scroll_sync: default_scroll_sync(),
             outline_open: default_outline_open(),
+            last_folder_path: None,
+            show_folder_sidebar: false,
             show_toolbar: default_show_toolbar(),
             restore_session: default_restore_session(),
             zoom: default_zoom(),
@@ -582,6 +588,7 @@ mod tests {
                     r#""Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif"#
                         .to_string(),
                 preview_font_size_px: 20,
+                ..DisplayPrefs::default()
             })
             .unwrap();
         assert_eq!(saved.language, "ja");
@@ -621,6 +628,7 @@ mod tests {
                 editor_font_size_px: 4,
                 preview_font: "url(https://evil.example/a.woff2)".to_string(),
                 preview_font_size_px: 8,
+                ..DisplayPrefs::default()
             })
             .unwrap();
         assert_eq!(saved_low.language, DEFAULT_LANGUAGE);
@@ -643,6 +651,7 @@ mod tests {
                 editor_font_size_px: 99,
                 preview_font: "a".repeat(257),
                 preview_font_size_px: 50,
+                ..DisplayPrefs::default()
             })
             .unwrap();
         assert_eq!(saved_high.language, "zh-CN");
@@ -751,6 +760,7 @@ mod tests {
             editor_font_size_px: 15,
             preview_font: "system".to_string(),
             preview_font_size_px: 16,
+            ..DisplayPrefs::default()
         };
         store.save(prefs.clone()).unwrap();
         let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
@@ -829,6 +839,7 @@ mod tests {
             editor_font_size_px: 16,
             preview_font: "system".to_string(),
             preview_font_size_px: 17,
+            ..DisplayPrefs::default()
         };
         store.save(prefs.clone()).unwrap();
 
@@ -1139,6 +1150,23 @@ mod tests {
         let reloaded_only_lang = DisplayPrefsStore::load_in_dir(dir.path.clone());
         assert!(reloaded_only_lang.get().exists);
         assert_eq!(reloaded_only_lang.get().prefs.language, "ja");
+    }
+
+    #[test]
+    fn folder_preferences_default_hidden_and_roundtrip() {
+        let dir = TestDir::new("folder");
+        let path = dir.path.join(PREFERENCES_FILE);
+        fs::write(&path, br#"{"zoom":120}"#).unwrap();
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        let mut prefs = store.get().prefs;
+        assert!(!prefs.show_folder_sidebar);
+        assert_eq!(prefs.last_folder_path, None);
+        prefs.show_folder_sidebar = true;
+        prefs.last_folder_path = Some("C:\\筆記".into());
+        store.save(prefs.clone()).unwrap();
+        assert_eq!(DisplayPrefsStore::load_in_dir(dir.path.clone()).get().prefs, prefs);
+        fs::write(&path, br#"{"showFolderSidebar":true}"#).unwrap();
+        assert!(DisplayPrefsStore::load_in_dir(dir.path.clone()).get().prefs.show_folder_sidebar);
     }
 
     #[test]
