@@ -1630,6 +1630,31 @@ struct TempExportGuard {
     profile_dir: PathBuf,
 }
 
+impl TempExportGuard {
+    fn new(html: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        let tmp_root = std::env::temp_dir();
+        // Never reuse a profile left by a previous process with the same PID.
+        let profile_dir = loop {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = tmp_root.join(format!("leafmark-pdf-profile-{pid}-{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed to create temp browser profile dir: {e}")),
+            }
+        };
+        let guard = Self {
+            html_path: profile_dir.join("input.html"),
+            pdf_path: profile_dir.join("output.pdf"),
+            profile_dir,
+        };
+        fs::write(&guard.html_path, html.as_bytes())
+            .map_err(|e| format!("Failed to write temp export HTML: {e}"))?;
+        Ok(guard)
+    }
+}
+
 impl Drop for TempExportGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.html_path);
@@ -1645,47 +1670,57 @@ impl Drop for TempExportGuard {
     }
 }
 
-fn find_in_path(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+fn find_in_path(names: &[&str]) -> Vec<PathBuf> {
+    let Some(path) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let dirs: Vec<_> = std::env::split_paths(&path).collect();
+    names
+        .iter()
+        .flat_map(|name| dirs.iter().map(move |dir| dir.join(name)))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 /// Discovers an installed Chromium/Edge executable for headless PDF generation.
 pub fn discover_browser_binary() -> Option<PathBuf> {
+    discover_browser_binaries().into_iter().next()
+}
+
+fn discover_browser_binaries() -> Vec<PathBuf> {
     #[cfg(windows)]
-    {
-        let fixed_candidates = [
+    let mut candidates = {
+        let fixed = [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         ];
-        for path in fixed_candidates {
-            let p = PathBuf::from(path);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        return find_in_path(&["msedge.exe", "msedge", "chrome.exe", "chrome"]);
-    }
+        fixed
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .chain(find_in_path(&["msedge.exe", "chrome.exe"]))
+            .collect::<Vec<_>>()
+    };
 
     #[cfg(not(windows))]
-    {
-        find_in_path(&[
-            "chromium",
-            "chromium-browser",
-            "google-chrome",
-            "microsoft-edge",
-        ])
-    }
+    let mut candidates = find_in_path(&[
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "microsoft-edge",
+    ]);
+
+    // Resolve aliases for comparison only; launch the original path.
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|path| {
+        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        #[cfg(windows)]
+        let key = key.to_string_lossy().to_lowercase();
+        seen.insert(key)
+    });
+    candidates
 }
 
 fn path_to_file_url(path: &Path) -> String {
@@ -1732,6 +1767,47 @@ fn join_stderr(handle: Option<std::thread::JoinHandle<String>>) -> String {
     handle.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
+fn wait_for_valid_pdf(pdf_path: &Path, timeout: Duration) -> Result<Vec<u8>, String> {
+    let start = Instant::now();
+    let mut previous_len = None;
+    loop {
+        let mut interval = PDF_POLL_INTERVAL;
+        let err = match fs::read(pdf_path) {
+            Ok(bytes) if bytes.starts_with(b"%PDF-") => {
+                let tail = &bytes[bytes.len().saturating_sub(1024)..];
+                if !tail.windows(5).any(|w| w == b"%%EOF") {
+                    previous_len = None;
+                    std::io::Error::new(ErrorKind::WouldBlock, "PDF missing %%EOF marker")
+                } else {
+                    if previous_len == Some(bytes.len()) {
+                        return Ok(bytes);
+                    }
+                    // A delayed file may still be growing after the browser exits.
+                    previous_len = Some(bytes.len());
+                    interval = Duration::from_millis(100);
+                    std::io::Error::new(ErrorKind::WouldBlock, "PDF size not stable")
+                }
+            }
+            Ok(_) => {
+                previous_len = None;
+                std::io::Error::new(ErrorKind::InvalidData, "empty PDF or invalid PDF header")
+            }
+            Err(err) => {
+                previous_len = None;
+                err
+            }
+        };
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() || (previous_len.is_some() && remaining < interval) {
+            return Err(format!(
+                "Failed to read PDF '{}': {err}",
+                pdf_path.display()
+            ));
+        }
+        std::thread::sleep(interval.min(remaining));
+    }
+}
+
 /// Renders Markdown to a PDF file using an installed headless Chromium/Edge binary.
 /// All temporary HTML/PDF/profile artifacts are guaranteed to be deleted via RAII guard.
 pub fn export_markdown_to_pdf(
@@ -1763,32 +1839,42 @@ pub(crate) fn export_markdown_to_pdf_with_mermaid(
     output_path: &Path,
     mermaid_svgs: Option<&[Option<String>]>,
 ) -> Result<(), String> {
-    let browser = discover_browser_binary().ok_or_else(|| {
-        "BROWSER_NOT_FOUND: Microsoft Edge or Chrome/Chromium was not found. Use Print (Ctrl+P) and choose Save as PDF instead (white-background export style is applied).".to_string()
-    })?;
-
+    let browsers = discover_browser_binaries();
+    if browsers.is_empty() {
+        return Err("BROWSER_NOT_FOUND: Microsoft Edge or Chrome/Chromium was not found. Use Print (Ctrl+P) and choose Save as PDF instead (white-background export style is applied).".to_string());
+    }
     let html = build_export_html_with_mermaid(title, markdown, style, base_dir, mermaid_svgs)?;
+    let mut attempt_errors = Vec::new();
+    for browser in browsers {
+        for flag in ["--headless=new", "--headless"] {
+            let guard = TempExportGuard::new(&html)?;
+            let file_url = path_to_file_url(&guard.html_path);
+            match run_headless_pdf_export(&browser, flag, &guard, &file_url) {
+                Ok(bytes) => return atomic_write_bytes(output_path, &bytes),
+                Err(err) => attempt_errors.push(format!("{} {flag}: {err}", browser.display())),
+            }
+        }
+    }
+    Err(attempt_errors.join("; "))
+}
 
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_root = std::env::temp_dir();
-    let guard = TempExportGuard {
-        html_path: tmp_root.join(format!("leafmark-pdf-{pid}-{seq}.html")),
-        pdf_path: tmp_root.join(format!("leafmark-pdf-{pid}-{seq}.pdf")),
-        profile_dir: tmp_root.join(format!("leafmark-pdf-profile-{pid}-{seq}")),
-    };
-
-    fs::create_dir_all(&guard.profile_dir)
-        .map_err(|e| format!("Failed to create temp browser profile dir: {e}"))?;
-    fs::write(&guard.html_path, html.as_bytes())
-        .map_err(|e| format!("Failed to write temp export HTML: {e}"))?;
-
-    let file_url = path_to_file_url(&guard.html_path);
-
-    let mut cmd = Command::new(&browser);
-    cmd.arg("--headless=new")
+fn run_headless_pdf_export(
+    browser: &Path,
+    headless_flag: &str,
+    guard: &TempExportGuard,
+    file_url: &str,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new(browser);
+    cmd.arg(headless_flag)
         .arg("--disable-gpu")
         .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-networking")
+        .arg("--disable-sync")
+        .arg("--disable-default-apps")
+        .arg("--disable-component-update")
+        .arg("--metrics-recording-only")
+        .arg("--mute-audio")
         .arg("--disable-extensions")
         .arg("--disable-crash-reporter")
         .arg("--no-pdf-header-footer")
@@ -1807,52 +1893,43 @@ pub(crate) fn export_markdown_to_pdf_with_mermaid(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to launch headless browser ({}): {e}", browser.display()))?;
+        .map_err(|e| format!("Failed to launch headless browser: {e}"))?;
 
     let stderr_handle = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || drain_stderr_capped(stderr, MAX_STDERR_CAPTURE_BYTES))
     });
 
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let stderr_msg = join_stderr(stderr_handle);
-                if !status.success() {
-                    if stderr_msg.is_empty() {
-                        return Err(format!("PDF export failed (browser exit status: {status})"));
-                    }
-                    return Err(format!(
-                        "PDF export failed (browser exit status: {status}): {stderr_msg}"
-                    ));
-                }
-                break;
-            }
-            Ok(None) => {
-                if start.elapsed() >= PDF_EXPORT_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = join_stderr(stderr_handle);
-                    return Err("PDF export timed out (exceeded 30 seconds); child process terminated".to_string());
-                }
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if start.elapsed() < PDF_EXPORT_TIMEOUT => {
                 std::thread::sleep(PDF_POLL_INTERVAL);
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = join_stderr(stderr_handle);
-                return Err(format!("Error waiting for headless browser: {e}"));
-            }
+            Ok(None) => break Err("PDF export timed out (exceeded 30 seconds)".to_string()),
+            Err(e) => break Err(format!("Error waiting for headless browser: {e}")),
         }
+    };
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
-    let pdf_bytes = fs::read(&guard.pdf_path)
-        .map_err(|e| format!("Failed to read generated temporary PDF: {e}"))?;
-    if pdf_bytes.is_empty() || !pdf_bytes.starts_with(b"%PDF-") {
-        return Err("Generated PDF file is invalid or empty".to_string());
-    }
-
-    atomic_write_bytes(output_path, &pdf_bytes)
+    let stderr_msg = join_stderr(stderr_handle);
+    status
+        .and_then(|status| {
+            if !status.success() {
+                return Err(format!("PDF export failed (browser exit status: {status})"));
+            }
+            wait_for_valid_pdf(&guard.pdf_path, Duration::from_secs(5))
+        })
+        .map_err(|err| {
+            if stderr_msg.is_empty() {
+                err
+            } else {
+                format!("{err}: {stderr_msg}")
+            }
+        })
 }
 
 #[cfg(test)]
@@ -1866,6 +1943,45 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("leafmark_export_test_{tag}_{nanos}"))
+    }
+
+    #[test]
+    fn wait_for_valid_pdf_waits_for_body_after_preexisting_header() {
+        let dir = temp_dir("partial_pdf");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("output.pdf");
+        fs::write(&path, b"%PDF-1.4\n").unwrap();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let mut file = fs::OpenOptions::new().append(true).open(writer_path).unwrap();
+            file.write_all(b"sample\n%%EOF\n").unwrap();
+        });
+        let result = wait_for_valid_pdf(&path, Duration::from_secs(5));
+        writer.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.unwrap(), b"%PDF-1.4\nsample\n%%EOF\n");
+    }
+
+    #[test]
+    fn wait_for_valid_pdf_reads_delayed_pdf_and_rejects_invalid_header() {
+        const PDF: &[u8] = b"%PDF-1.4\nsample\n%%EOF\n";
+        let dir = temp_dir("delayed_pdf");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("output.pdf");
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            fs::write(writer_path, PDF).unwrap();
+        });
+        let result = wait_for_valid_pdf(&path, Duration::from_secs(5));
+        writer.join().unwrap();
+        assert_eq!(result.unwrap(), PDF);
+
+        fs::write(&path, b"not a PDF").unwrap();
+        let err = wait_for_valid_pdf(&path, Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("invalid PDF header"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
