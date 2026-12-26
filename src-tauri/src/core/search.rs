@@ -1,6 +1,50 @@
-use crate::core::model::{DocumentTab, WorkspaceState, READ_ONLY_ERROR_MSG};
+use crate::core::folder;
+use crate::core::model::{
+    canonical_path_key, normalized_path_key, strip_windows_verbatim_prefix, DocumentTab,
+    WorkspaceState, READ_ONLY_ERROR_MSG,
+};
+use crate::core::storage::normalize_line_endings;
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+pub struct SearchQuery {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub use_regex: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderSearchMatch {
+    pub file_path: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub tab_id: Option<u64>,
+    pub line: usize,
+    pub col: usize,
+    pub doc_hash: u32,
+    pub doc_utf16_len: usize,
+    pub utf16_start: usize,
+    pub utf16_end: usize,
+    pub line_utf16_start: usize,
+    pub line_utf16_end: usize,
+    pub line_text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderSearchResult {
+    pub matches: Vec<FolderSearchMatch>,
+    pub total_matches: usize,
+    pub matched_files: usize,
+    pub scanned_files: usize,
+    pub truncated: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +89,15 @@ pub struct ReplaceAllSummary {
 }
 
 fn build_regex(options: &SearchOptions) -> Result<Option<Regex>, String> {
+    compile_query(&SearchQuery {
+        query: options.query.clone(),
+        case_sensitive: options.case_sensitive,
+        whole_word: options.whole_word,
+        use_regex: options.use_regex,
+    })
+}
+
+fn compile_query(options: &SearchQuery) -> Result<Option<Regex>, String> {
     if options.query.is_empty() {
         return Ok(None);
     }
@@ -70,6 +123,8 @@ fn build_regex(options: &SearchOptions) -> Result<Option<Regex>, String> {
 }
 
 const MAX_MATCHES_PER_TAB: usize = 5_000;
+const MAX_FOLDER_MATCHES: usize = 1_000;
+const MAX_FOLDER_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SNIPPET_CHARS: usize = 240;
 
 struct SearchCursor {
@@ -128,9 +183,19 @@ fn match_snippet(text: &str, start: usize, end: usize) -> (String, usize, usize)
     (text[from..to].to_owned(), offset, offset + length)
 }
 
-fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
-    let content = &tab.content;
-    let mut matches = Vec::new();
+struct TextMatch {
+    line: usize,
+    column: usize,
+    byte_start: usize,
+    byte_end: usize,
+    utf16_start: usize,
+    utf16_end: usize,
+    line_utf16_start: usize,
+    line_utf16_end: usize,
+    line_text: String,
+}
+
+fn text_matches<'a>(content: &'a str, re: &'a Regex) -> impl Iterator<Item = TextMatch> + 'a {
     let mut cursor_byte = 0usize;
     let mut cursor = SearchCursor {
         line: 1,
@@ -138,7 +203,7 @@ fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
         utf16: 0,
     };
 
-    for m in re.find_iter(content).take(MAX_MATCHES_PER_TAB) {
+    re.find_iter(content).map(move |m| {
         let byte_start = m.start();
         let byte_end = m.end();
         cursor.advance(&content[cursor_byte..byte_start]);
@@ -148,10 +213,7 @@ fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
         let (line_text, line_utf16_start, line_utf16_end) =
             match_snippet(content, byte_start, byte_end);
 
-        matches.push(SearchMatch {
-            tab_id: tab.id,
-            tab_revision: tab.revision,
-            tab_title: tab.title.clone(),
+        TextMatch {
             line,
             column,
             byte_start,
@@ -161,10 +223,188 @@ fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
             line_utf16_start,
             line_utf16_end,
             line_text,
-        });
-    }
+        }
+    })
+}
 
-    matches
+fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
+    text_matches(&tab.content, re)
+        .take(MAX_MATCHES_PER_TAB)
+        .map(|m| SearchMatch {
+            tab_id: tab.id,
+            tab_revision: tab.revision,
+            tab_title: tab.title.clone(),
+            line: m.line,
+            column: m.column,
+            byte_start: m.byte_start,
+            byte_end: m.byte_end,
+            utf16_start: m.utf16_start,
+            utf16_end: m.utf16_end,
+            line_utf16_start: m.line_utf16_start,
+            line_utf16_end: m.line_utf16_end,
+            line_text: m.line_text,
+        })
+        .collect()
+}
+
+fn read_folder_text(root: &Path, target: &Path) -> Option<String> {
+    let (_, file, meta) = folder::open_regular_file_inside_root(root, target).ok()?;
+    if meta.len() > MAX_FOLDER_SEARCH_FILE_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    // Bound reads even if the file grew since the metadata check.
+    let bytes = file
+        .take(MAX_FOLDER_SEARCH_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if u64::try_from(bytes).ok()? > MAX_FOLDER_SEARCH_FILE_BYTES || raw.contains('\0') {
+        return None;
+    }
+    Some(normalize_line_endings(&raw).0)
+}
+
+// FNV-1a over UTF-16 units, matching hashUtf16 in search.js.
+fn document_fingerprint(content: &str) -> (u32, usize) {
+    content.encode_utf16().fold((0x811c_9dc5, 0), |(hash, len), unit| {
+        ((hash ^ u32::from(unit)).wrapping_mul(0x0100_0193), len + 1)
+    })
+}
+
+fn searchable_text(text: &str) -> bool {
+    text.len() as u64 <= MAX_FOLDER_SEARCH_FILE_BYTES && !text.contains('\0')
+}
+
+pub fn folder_tab_snapshot(root: &Path, tabs: &[DocumentTab]) -> Vec<(u64, PathBuf, Option<String>)> {
+    // Tab paths are already normalized. Avoid filesystem I/O under the workspace lock.
+    let root = strip_windows_verbatim_prefix(root.to_owned());
+    #[cfg(windows)]
+    let root = PathBuf::from(normalized_path_key(&root));
+    tabs.iter()
+        .filter_map(|tab| {
+            let path = tab.path.as_ref()?;
+            #[cfg(windows)]
+            let inside = Path::new(&normalized_path_key(path)).starts_with(&root);
+            #[cfg(not(windows))]
+            let inside = path.starts_with(&root);
+            if !inside {
+                return None;
+            }
+            // An excluded open buffer still shadows its on-disk version.
+            let text = searchable_text(&tab.content).then(|| tab.content.clone());
+            Some((tab.id, path.clone(), text))
+        })
+        .collect()
+}
+
+pub fn search_in_folder(
+    root: &Path,
+    open_tabs: &[(u64, PathBuf, Option<String>)],
+    query: &SearchQuery,
+) -> Result<FolderSearchResult, String> {
+    search_in_folder_cancellable(root, open_tabs, query, || false)
+}
+
+pub fn search_in_folder_cancellable(
+    root: &Path,
+    open_tabs: &[(u64, PathBuf, Option<String>)],
+    query: &SearchQuery,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<FolderSearchResult, String> {
+    if is_cancelled() {
+        return Ok(FolderSearchResult::default());
+    }
+    search_canonical_folder(&folder::folder_root(root)?, open_tabs, query, is_cancelled)
+}
+
+/// Use the root validated by AppState::folder_root or search_in_folder.
+/// Re-resolving it here could silently authorize a different directory.
+pub(crate) fn search_canonical_folder(
+    canonical_root: &Path,
+    open_tabs: &[(u64, PathBuf, Option<String>)],
+    query: &SearchQuery,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<FolderSearchResult, String> {
+    let mut result = FolderSearchResult::default();
+    if is_cancelled() {
+        return Ok(result);
+    }
+    let Some(re) = compile_query(query)? else {
+        return Ok(result);
+    };
+    let tree = match folder::scan_canonical_folder(canonical_root, &is_cancelled) {
+        Err(_) if is_cancelled() => return Ok(result),
+        tree => tree?,
+    };
+    result.truncated = tree.truncated;
+    let mut tabs = HashMap::with_capacity(open_tabs.len());
+    for (id, path, text) in open_tabs {
+        if is_cancelled() {
+            return Ok(FolderSearchResult::default());
+        }
+        tabs.insert(canonical_path_key(path), (*id, text.as_deref()));
+    }
+    let mut pending: Vec<_> = tree.entries.iter().rev().collect();
+    while let Some(entry) = pending.pop() {
+        if entry.is_dir {
+            pending.extend(entry.children.iter().rev());
+            continue;
+        }
+        if is_cancelled() {
+            return Ok(FolderSearchResult::default());
+        }
+        let target = Path::new(&entry.rel_path);
+        let (tab_id, content) = match tabs.get(&normalized_path_key(Path::new(&entry.path))) {
+            Some(&(_, None)) => continue,
+            Some(&(id, Some(text))) => {
+                let Ok((path, meta)) = folder::regular_file(canonical_root, target) else {
+                    continue;
+                };
+                if meta.len() > MAX_FOLDER_SEARCH_FILE_BYTES
+                    || !path.canonicalize().is_ok_and(|p| p.starts_with(canonical_root))
+                    || !searchable_text(text)
+                {
+                    continue;
+                }
+                (Some(id), Cow::Borrowed(text))
+            }
+            None => {
+                let Some(text) = read_folder_text(canonical_root, target) else {
+                    continue;
+                };
+                (None, Cow::Owned(text))
+            }
+        };
+        result.scanned_files += 1;
+        let mut fingerprint = None;
+        for m in text_matches(&content, &re) {
+            if result.total_matches == MAX_FOLDER_MATCHES {
+                result.truncated = true;
+                return Ok(result);
+            }
+            let (doc_hash, doc_utf16_len) = *fingerprint.get_or_insert_with(|| {
+                result.matched_files += 1;
+                document_fingerprint(&content)
+            });
+            result.total_matches += 1;
+            result.matches.push(FolderSearchMatch {
+                file_path: entry.path.clone(),
+                rel_path: entry.rel_path.clone(),
+                file_name: entry.name.clone(),
+                tab_id,
+                line: m.line,
+                col: m.column,
+                doc_hash,
+                doc_utf16_len,
+                utf16_start: m.utf16_start,
+                utf16_end: m.utf16_end,
+                line_utf16_start: m.line_utf16_start,
+                line_utf16_end: m.line_utf16_end,
+                line_text: m.line_text,
+            });
+        }
+    }
+    Ok(result)
 }
 
 /// Search either the active tab or all open tabs in the workspace.
@@ -331,10 +571,159 @@ pub fn replace_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::folder::tests::Temp;
     use crate::core::model::LineEnding;
     use crate::core::storage::open_file_into_workspace;
     use std::fs;
     use std::path::PathBuf;
+
+    fn folder_query() -> SearchQuery {
+        SearchQuery {
+            query: "leaf".into(),
+            case_sensitive: false,
+            whole_word: true,
+            use_regex: false,
+        }
+    }
+
+    #[test]
+    fn folder_disk_offsets_match_normalized_editor_text() {
+        let root = Temp::new();
+        fs::create_dir(root.0.join("docs")).unwrap();
+        fs::write(root.0.join("docs/a.md"), "\u{feff}leaflet\r\n😀 Leaf").unwrap();
+        fs::write(root.0.join("other.txt"), "nothing").unwrap();
+        let result = search_in_folder(&root.0, &[], &folder_query()).unwrap();
+        assert_eq!((result.scanned_files, result.matched_files), (2, 1));
+        assert_eq!(result.total_matches, 1);
+        let hit = &result.matches[0];
+        assert_eq!(hit.tab_id, None);
+        assert_eq!(hit.rel_path, "docs/a.md");
+        assert_eq!((hit.line, hit.col), (2, 3));
+        assert_eq!((hit.utf16_start, hit.utf16_end), (11, 15));
+        // JS charCodeAt vector for "leaflet\n😀 Leaf" (no BOM or CR).
+        assert_eq!((hit.doc_hash, hit.doc_utf16_len), (883_200_475, 15));
+        assert_eq!((hit.line_utf16_start, hit.line_utf16_end), (3, 7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_search_distinguishes_literal_backslash_from_separator() {
+        let temp = Temp::new();
+        let root = temp.0.canonicalize().unwrap();
+        fs::create_dir(root.join("docs")).unwrap();
+        let files = [("docs/B.md", "nested leaf"), (r"docs\B.md", "literal leaf")];
+        for (rel, text) in files {
+            fs::write(root.join(rel), text).unwrap();
+        }
+
+        let result = search_in_folder(&root, &[], &folder_query()).unwrap();
+        assert_eq!(result.matches.len(), 2);
+        for (rel, text) in files {
+            let hit = result.matches.iter().find(|m| m.rel_path == rel).unwrap();
+            assert_eq!(Path::new(&hit.file_path), root.join(rel));
+            assert_eq!(hit.line_text, text);
+        }
+    }
+
+    #[test]
+    fn folder_ranges_cover_multiline_long_and_zero_width_matches() {
+        let root = Temp::new();
+        let path = root.0.join("note.md");
+        for (text, pattern, range, snippet, hash) in [
+            ("😀a\r\nb".into(), "a\\nb", (2, 5), "😀a".into(), 521_496_819),
+            (format!("😀{}", "a".repeat(241)), "a+", (2, 243), "a".repeat(240), 2_639_444_619),
+            ("😀a\nb".into(), "\\z", (5, 5), "b".into(), 521_496_819),
+        ] {
+            fs::write(&path, text).unwrap();
+            let query = SearchQuery {
+                query: pattern.into(),
+                whole_word: false,
+                use_regex: true,
+                ..folder_query()
+            };
+            let result = search_in_folder(&root.0, &[], &query).unwrap();
+            assert_eq!(result.total_matches, 1);
+            let hit = &result.matches[0];
+            assert_eq!((hit.utf16_start, hit.utf16_end), range);
+            assert_eq!(hit.line_text, snippet);
+            assert_eq!((hit.doc_hash, hit.doc_utf16_len), (hash, range.1));
+        }
+    }
+
+    #[test]
+    fn folder_prefers_unsaved_tab_at_canonical_path() {
+        let root = Temp::new();
+        fs::create_dir(root.0.join("sub")).unwrap();
+        let path = root.0.join("note.md");
+        fs::write(&path, "original").unwrap();
+        let tabs = [(42, root.0.join("sub/../note.md"), Some("new leaf".into()))];
+        let result = search_in_folder(&root.0, &tabs, &folder_query()).unwrap();
+        assert_eq!(result.matches[0].tab_id, Some(42));
+        assert_eq!(result.matches[0].line_text, "new leaf");
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    }
+
+    #[test]
+    fn excluded_open_buffers_suppress_stale_disk_matches() {
+        let root = Temp::new();
+        let path = root.0.join("note.md");
+        fs::write(&path, "leaf").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        for content in ["binary\0".into(), "x".repeat(MAX_FOLDER_SEARCH_FILE_BYTES as usize + 1)] {
+            ws.tabs[0].content = content;
+            let tabs = folder_tab_snapshot(&root.0.canonicalize().unwrap(), &ws.tabs);
+            assert!(matches!(tabs.as_slice(), [(tab_id, _, None)] if *tab_id == id));
+            let result = search_in_folder(&root.0, &tabs, &folder_query()).unwrap();
+            assert_eq!(result.scanned_files, 0);
+            assert!(result.matches.is_empty());
+        }
+    }
+
+    #[test]
+    fn cancelled_search_skips_invalid_regex() {
+        let query = SearchQuery {
+            query: "(".into(),
+            use_regex: true,
+            ..folder_query()
+        };
+        let root = Temp::new();
+        assert!(search_in_folder(&root.0, &[], &query).is_err());
+        let result = search_in_folder_cancellable(&root.0, &[], &query, || true).unwrap();
+        assert_eq!(result.scanned_files, 0);
+    }
+
+    #[test]
+    fn folder_skips_excluded_binary_invalid_and_oversized_files() {
+        let root = Temp::new();
+        fs::create_dir(root.0.join(".git")).unwrap();
+        fs::write(root.0.join(".git/note.md"), "leaf").unwrap();
+        fs::write(root.0.join("binary.txt"), b"leaf\0").unwrap();
+        fs::write(root.0.join("invalid.md"), b"leaf\xff").unwrap();
+        let large = format!("leaf{}", " ".repeat(2 * 1024 * 1024 - 3));
+        fs::write(root.0.join("large.md"), large).unwrap();
+        fs::write(root.0.join("ok.txt"), "leaf").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.0.join("ok.txt"), root.0.join("link.md")).unwrap();
+        let result = search_in_folder(&root.0, &[], &folder_query()).unwrap();
+        assert_eq!(result.scanned_files, 1);
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].file_name, "ok.txt");
+    }
+
+    #[test]
+    fn folder_only_truncates_after_one_thousand_across_files() {
+        let root = Temp::new();
+        fs::write(root.0.join("a.md"), "leaf ".repeat(600)).unwrap();
+        for count in [400, 401] {
+            fs::write(root.0.join("b.md"), "leaf ".repeat(count)).unwrap();
+            let result = search_in_folder(&root.0, &[], &folder_query()).unwrap();
+            assert_eq!(result.truncated, count == 401);
+            assert_eq!(result.matches.len(), 1000);
+            assert_eq!(result.matched_files, 2);
+            assert_eq!(result.matches[999].line_text.len(), 240);
+        }
+    }
 
     fn opts(
         query: &str,

@@ -24,7 +24,7 @@ pub struct FolderTreeResult {
     pub truncated: bool,
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -49,10 +49,24 @@ pub(crate) fn folder_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn scan_folder_tree(root: &Path) -> Result<FolderTreeResult, String> {
-    let root = super::model::normalize_path(&folder_root(root)?);
-    let root_path = root.to_str().ok_or("Invalid folder encoding")?.to_owned();
+    scan_folder_tree_cancellable(root, &|| false)
+}
+
+pub fn scan_folder_tree_cancellable<F: Fn() -> bool>(
+    root: &Path,
+    is_cancelled: &F,
+) -> Result<FolderTreeResult, String> {
+    scan_canonical_folder(&folder_root(root)?, is_cancelled)
+}
+
+pub(super) fn scan_canonical_folder(
+    root: &Path,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<FolderTreeResult, String> {
+    let display_root = super::model::strip_windows_verbatim_prefix(root.to_owned());
+    let root_path = display_root.to_str().ok_or("Invalid folder encoding")?.to_owned();
     let mut scan = Scan::default();
-    let entries = scan.visit(&root, "", 1).map_err(|e| e.to_string())?;
+    let entries = scan.visit(root, "", 1, is_cancelled).map_err(|e| e.to_string())?;
     Ok(FolderTreeResult {
         root_name: root
             .file_name()
@@ -77,9 +91,16 @@ impl Scan {
         dir: &Path,
         prefix: &str,
         depth: usize,
+        is_cancelled: &impl Fn() -> bool,
     ) -> std::io::Result<Vec<FolderEntry>> {
+        if is_cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let mut entries = Vec::new();
         for item in fs::read_dir(dir)? {
+            if is_cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             let item = item?;
             let Ok(name) = item.file_name().into_string() else {
                 continue;
@@ -128,13 +149,15 @@ impl Scan {
             self.count += 1;
             let rel_path = format!("{prefix}{name}");
             let children = if is_dir {
-                self.visit(&path, &format!("{rel_path}/"), depth + 1)?
+                self.visit(&path, &format!("{rel_path}/"), depth + 1, is_cancelled)?
             } else {
                 Vec::new()
             };
             entries.push(FolderEntry {
                 name,
-                path: path.to_string_lossy().into_owned(),
+                path: super::model::strip_windows_verbatim_prefix(path)
+                    .to_string_lossy()
+                    .into_owned(),
                 rel_path,
                 is_dir,
                 children,
@@ -156,35 +179,179 @@ fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-// Mutations accept only slash-separated relative paths.
+fn validate_existing_component(name: &str) -> Result<(), String> {
+    if matches!(name, "" | "." | "..") || name.contains(['\0', '/']) {
+        return Err("Invalid filename".into());
+    }
+    #[cfg(windows)]
+    validate_name(name)?;
+    Ok(())
+}
+
 fn resolve_inside_folder(root: &Path, target: &Path) -> Result<PathBuf, String> {
     let raw = target.to_str().ok_or("Invalid path encoding")?;
     if raw.is_empty() {
         return folder_root(root);
     }
-    resolve_components(root, raw.split('/'))
+    resolve_components(&folder_root(root)?, raw)
 }
 
-fn resolve_components<'a>(
-    root: &Path,
-    names: impl Iterator<Item = &'a str>,
-) -> Result<PathBuf, String> {
-    let root = folder_root(root)?;
-    let mut current = root.clone();
-    let mut names = names.peekable();
+fn walk_components(root: &Path, raw: &str) -> Result<(PathBuf, fs::Metadata), String> {
+    let mut current = root.to_owned();
+    let mut names = raw.split(['/', std::path::MAIN_SEPARATOR]).peekable();
     while let Some(name) = names.next() {
-        validate_name(name)?;
+        validate_existing_component(name)?;
         current.push(name);
         let meta = current.symlink_metadata().map_err(|e| e.to_string())?;
         if is_link(&meta) {
             return Err("Links are not allowed".into());
         }
-        if names.peek().is_some() && !meta.is_dir() {
+        if names.peek().is_none() {
+            return Ok((current, meta));
+        }
+        if !meta.is_dir() {
             return Err("Expected a directory".into());
         }
     }
+    Err("Expected a relative path".into())
+}
+
+pub(super) fn regular_file(
+    canonical_root: &Path,
+    target: &Path,
+) -> Result<(PathBuf, fs::Metadata), String> {
+    let relative = if target.is_absolute() {
+        target
+            .strip_prefix(canonical_root)
+            .or_else(|_| {
+                target.strip_prefix(super::model::strip_windows_verbatim_prefix(
+                    canonical_root.to_owned(),
+                ))
+            })
+            .map_err(|_| "Path outside folder")?
+    } else {
+        target
+    };
+    let raw = relative.to_str().ok_or("Invalid path encoding")?;
+    let (path, meta) = walk_components(canonical_root, raw)?;
+    if !meta.is_file() {
+        return Err("Expected a regular file".into());
+    }
+    Ok((path, meta))
+}
+
+#[cfg(target_os = "linux")]
+fn opened_path(file: &fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(windows)]
+fn opened_path(file: &fs::File) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut std::ffi::c_void,
+            path: *mut u16,
+            capacity: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    let mut wide = vec![0u16; 32_768];
+    // SAFETY: the borrowed file keeps the handle live and the buffer is writable
+    // for exactly the supplied number of UTF-16 units. Zero requests a normalized DOS path.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), wide.as_mut_ptr(), wide.len() as u32, 0)
+    } as usize;
+    if len == 0 || len >= wide.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&wide[..len])))
+}
+
+/// Keep the authorized root fixed and return the very handle checked for containment.
+pub(crate) fn open_regular_file_inside_root(
+    canonical_root: &Path,
+    target: &Path,
+) -> Result<(PathBuf, fs::File, fs::Metadata), String> {
+    let (path, before) = regular_file(canonical_root, target)?;
+    open_checked(canonical_root, &path, &before)
+}
+
+fn open_checked(
+    root: &Path,
+    path: &Path,
+    _before: &fs::Metadata,
+) -> Result<(PathBuf, fs::File, fs::Metadata), String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = if cfg!(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )) {
+            0x0100
+        } else if cfg!(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )) {
+            0x8000
+        } else {
+            0x20000
+        };
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err("Expected a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (_before.dev(), _before.ino()) {
+            return Err("File changed while opening".into());
+        }
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    let resolved = opened_path(&file).ok_or("Cannot verify opened file path")?;
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let resolved = path.canonicalize().map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = resolved.symlink_metadata().map_err(|e| e.to_string())?;
+        if (meta.dev(), meta.ino()) != (current.dev(), current.ino()) {
+            return Err("File changed while opening".into());
+        }
+    }
+    if !resolved.starts_with(root) {
+        return Err("Path outside folder".into());
+    }
+    Ok((resolved, file, meta))
+}
+
+fn resolve_components(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let (current, _) = walk_components(root, raw)?;
     let resolved = current.canonicalize().map_err(|e| e.to_string())?;
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(root) {
         return Err("Path outside folder".into());
     }
     Ok(resolved)
@@ -194,12 +361,14 @@ pub fn resolve_regular_file_inside_root(root: &Path, target: &Path) -> Result<Pa
     // Strip the scan's display prefix before canonicalizing: following a link
     // first would hide it, even when it points back into the same folder.
     let file = if target.is_absolute() {
+        let canonical = folder_root(root)?;
         let relative = target
             .strip_prefix(root)
-            .or_else(|_| target.strip_prefix(super::model::normalize_path(root)))
+            .or_else(|_| target.strip_prefix(&canonical))
+            .or_else(|_| target.strip_prefix(super::model::strip_windows_verbatim_prefix(canonical.clone())))
             .map_err(|_| "Path outside folder")?;
         let raw = relative.to_str().ok_or("Invalid path encoding")?;
-        resolve_components(root, raw.split(std::path::MAIN_SEPARATOR))?
+        resolve_components(&canonical, raw)?
     } else {
         resolve_inside_folder(root, target)?
     };
@@ -318,14 +487,14 @@ pub fn delete_file_in_folder(root: &Path, target_path: &Path) -> Result<(), Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Temp(PathBuf);
+    pub(crate) struct Temp(pub(crate) PathBuf);
 
     impl Temp {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "leafmark-tree-{}-{}",
@@ -341,6 +510,53 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn opened_path_tracks_file_moved_outside_root() {
+        let temp = Temp::new();
+        let root = temp.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("note.md");
+        fs::write(&path, "leaf").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        assert!(opened_path(&file).unwrap().starts_with(&root));
+        fs::rename(&path, temp.0.join("outside.md")).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert!(!opened_path(&file).unwrap().starts_with(&root));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn folder_rejects_file_replaced_between_walk_and_open() {
+        let temp = Temp::new();
+        let root = temp.0.canonicalize().unwrap();
+        fs::write(root.join("note.md"), "original").unwrap();
+        let (path, before) = regular_file(&root, Path::new("note.md")).unwrap();
+        let moved = root.join("moved.md");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert!(open_checked(&root, &path, &before).is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(moved, &path).unwrap();
+        assert!(open_checked(&root, &path, &before).is_err());
+    }
+
+    #[test]
+    fn scan_cancellation_stops_mid_directory() {
+        let root = Temp::new();
+        for name in ["a.md", "b.md", "c.md"] {
+            fs::write(root.0.join(name), "").unwrap();
+        }
+        let checks = std::cell::Cell::new(0);
+        let result = scan_folder_tree_cancellable(&root.0, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        });
+        assert!(result.is_err());
+        assert_eq!(checks.get(), 3);
     }
 
     #[test]
@@ -517,6 +733,7 @@ mod tests {
         let note = create_file_in_folder(&root, "sub", "note").unwrap();
         let tree = scan_folder_tree(&root).unwrap();
         let cached = &tree.entries[0].children[0].path;
+        assert_eq!(resolve_regular_file_inside_root(&root, &note).unwrap(), note);
         assert_eq!(
             resolve_regular_file_inside_root(&root, Path::new(cached)).unwrap(),
             note

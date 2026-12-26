@@ -250,6 +250,7 @@
       <div class="scope-switch" role="group" aria-label="Search scope" data-i18n-aria-label="search.scopeAria">
         <button id="scope-current" class="scope-btn active" type="button" data-scope="currentTab" data-i18n="search.scopeCurrent">Current Tab</button>
         <button id="scope-all" class="scope-btn" type="button" data-scope="allOpenTabs" data-i18n="search.scopeAll">All Tabs</button>
+        <button id="scope-folder" class="scope-btn" type="button" data-scope="folder" value="folder" data-i18n="search.scopeFolder" disabled>Opened Folder</button>
       </div>
       <button id="btn-close-search" class="mini-btn close-x search-dialog-close" type="button" title="Close Search (Esc)" data-i18n-title="search.closeTitle" aria-label="Close Search" data-i18n-aria-label="search.closeAria">×</button>
     </div>
@@ -263,7 +264,7 @@
         <span id="search-summary" class="search-summary">0 / 0</span>
       </div>
 
-      <div class="search-row">
+      <div class="search-row" id="replace-row">
         <label class="search-row-label" for="replace-input" data-i18n="search.replaceLabel">Replace</label>
         <input id="replace-input" class="search-field" type="text" placeholder="Replacement text..." data-i18n-placeholder="search.replacePlaceholder" autocomplete="off" spellcheck="false" />
         <button id="btn-replace-one" class="action-btn" type="button" title="Replace selected match" data-i18n-title="search.replaceOneTitle" data-i18n="search.replaceOne">Replace</button>
@@ -280,6 +281,7 @@
       </div>
 
       <div id="search-error" class="search-error hidden" role="alert"></div>
+      <div id="search-truncated" class="search-hint hidden" role="status" data-i18n="search.truncated">Folder search limit reached. Results are incomplete.</div>
     </div>
 
     <div id="search-results" class="search-results hidden" aria-label="Match results" data-i18n-aria-label="search.resultsAria"></div>

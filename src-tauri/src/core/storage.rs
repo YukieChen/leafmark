@@ -1,6 +1,7 @@
 pub use crate::core::model::{read_disk_fingerprint, DiskFingerprint};
 use crate::core::model::{
-    normalize_path, LineEnding, WorkspaceState, READONLY_CHUNK_BYTES,
+    fingerprint_from_metadata, normalize_path, strip_windows_verbatim_prefix, LineEnding,
+    WorkspaceState, READONLY_CHUNK_BYTES,
     READONLY_FILE_THRESHOLD_BYTES, READ_ONLY_ERROR_MSG,
 };
 use serde::{Deserialize, Serialize};
@@ -93,7 +94,14 @@ pub fn apply_line_ending(content: &str, line_ending: LineEnding) -> String {
 /// Read a UTF-8 text file, stripping optional BOM and normalizing line endings to `\n`.
 pub fn read_utf8_file(path: &Path) -> Result<LoadedFile, String> {
     let clean_path = normalize_path(path);
-    let bytes = fs::read(&clean_path)
+    let file = fs::File::open(&clean_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
+    read_opened_utf8(clean_path, file)
+}
+
+fn read_opened_utf8(clean_path: PathBuf, mut file: fs::File) -> Result<LoadedFile, String> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
     let raw = String::from_utf8(bytes)
         .map_err(|e| format!("File '{}' is not valid UTF-8: {e}", clean_path.display()))?;
@@ -284,12 +292,21 @@ pub fn read_file_chunk(
     chunk_bytes: u64,
 ) -> Result<FileChunk, String> {
     let clean_path = normalize_path(path);
-    let mut file = fs::File::open(&clean_path)
+    let file = fs::File::open(&clean_path)
         .map_err(|e| format!("Failed to open '{}': {e}", clean_path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Failed to stat '{}': {e}", clean_path.display()))?;
-    let file_size_bytes = meta.len();
+    read_opened_chunk(file, &clean_path, meta.len(), chunk_index, chunk_bytes)
+}
+
+fn read_opened_chunk(
+    mut file: fs::File,
+    clean_path: &Path,
+    file_size_bytes: u64,
+    chunk_index: u64,
+    chunk_bytes: u64,
+) -> Result<FileChunk, String> {
     let effective_chunk_bytes = chunk_bytes.max(1);
     let chunk_count = file_size_bytes.max(1).div_ceil(effective_chunk_bytes);
     let clamped_index = chunk_index.min(chunk_count - 1);
@@ -387,22 +404,40 @@ pub fn open_file_into_workspace(ws: &mut WorkspaceState, path: &Path) -> Result<
     }
 
     let clean_path = normalize_path(path);
-    let meta = fs::metadata(&clean_path)
+    let file = fs::File::open(&clean_path)
         .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
-    if meta.len() > READONLY_FILE_THRESHOLD_BYTES {
-        let chunk = read_file_chunk(&clean_path, 0, READONLY_CHUNK_BYTES)?;
-        return Ok(ws.open_loaded_document_chunk(
-            clean_path,
-            chunk.content,
-            chunk.line_ending,
-            chunk.file_size_bytes,
-            chunk.chunk_index,
-            chunk.chunk_count,
-        ));
-    }
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    load_opened_file(ws, clean_path, file, meta)
+}
 
-    let loaded = read_utf8_file(&clean_path)?;
-    Ok(ws.open_loaded_document(loaded.path, loaded.content, loaded.line_ending))
+pub(crate) fn open_opened_file_into_workspace(
+    workspace: &mut WorkspaceState,
+    canonical_path: PathBuf,
+    file: fs::File,
+    meta: fs::Metadata,
+) -> Result<u64, String> {
+    let path = strip_windows_verbatim_prefix(canonical_path);
+    if let Some(id) = workspace.find_tab_by_normalized_path(&path) {
+        workspace.active_tab_id = Some(id);
+        return Ok(id);
+    }
+    load_opened_file(workspace, path, file, meta)
+}
+
+fn load_opened_file(
+    ws: &mut WorkspaceState,
+    path: PathBuf,
+    file: fs::File,
+    meta: fs::Metadata,
+) -> Result<u64, String> {
+    let (path, content, ending, chunks) = if meta.len() > READONLY_FILE_THRESHOLD_BYTES {
+        let chunk = read_opened_chunk(file, &path, meta.len(), 0, READONLY_CHUNK_BYTES)?;
+        (path, chunk.content, chunk.line_ending, Some(chunk.chunk_count))
+    } else {
+        let loaded = read_opened_utf8(path, file)?;
+        (loaded.path, loaded.content, loaded.line_ending, None)
+    };
+    Ok(ws.open_verified_document(path, content, ending, fingerprint_from_metadata(&meta), chunks))
 }
 
 /// Save an existing tab that already has a file path.

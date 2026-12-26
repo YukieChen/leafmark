@@ -80,6 +80,7 @@ function appendRows(entries, container, depth) {
 }
 
 export function renderFolder() {
+  hooks.updateFolderScope(tree?.rootPath);
   dom.folderTitle.textContent = tree?.rootName || t("menu.view.folderSidebar");
   dom.folderTitle.title = tree?.rootPath || dom.folderTitle.textContent;
   dom.folderNew.disabled = !tree;
