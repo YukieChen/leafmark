@@ -522,16 +522,18 @@ export function showModal({ title, body, listItems = [], buttons = [] }) {
       settled = true;
       state.modalOpen = false;
       dom.modalBackdrop.classList.add("hidden");
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
       resolve(val);
     };
     const onKey = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopImmediatePropagation();
         cleanup("cancel");
       }
     };
-    document.addEventListener("keydown", onKey);
+    // Consume Escape before the document's Quick Open shortcut handler.
+    document.addEventListener("keydown", onKey, true);
 
     for (const btnSpec of buttons) {
       const btn = document.createElement("button");

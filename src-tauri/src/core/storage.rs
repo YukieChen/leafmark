@@ -167,6 +167,22 @@ pub fn atomic_write_utf8(
     content: &str,
     line_ending: LineEnding,
 ) -> Result<(), String> {
+    write_utf8(path, content, line_ending, SaveMode::Overwrite)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SaveMode {
+    Checked,
+    Overwrite,
+    RecreateDeleted,
+}
+
+fn write_utf8(
+    path: &Path,
+    content: &str,
+    line_ending: LineEnding,
+    mode: SaveMode,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -191,6 +207,21 @@ pub fn atomic_write_utf8(
             "Failed to write temporary file for '{}': {e}",
             path.display()
         ));
+    }
+
+    if mode == SaveMode::RecreateDeleted {
+        // Publish complete bytes only if the name is still vacant at commit time.
+        let published = fs::hard_link(&tmp_path, path);
+        if let Err(error) = fs::remove_file(&tmp_path) {
+            eprintln!("Failed to remove '{}': {error}", tmp_path.display());
+        }
+        return published.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists || path.symlink_metadata().is_ok() {
+                "EXTERNAL_CONFLICT: File already exists".to_string()
+            } else {
+                format!("Failed to recreate '{}': {e}", path.display())
+            }
+        });
     }
 
     if let Err(e) = rename_atomic(&tmp_path, path) {
@@ -376,29 +407,39 @@ pub fn open_file_into_workspace(ws: &mut WorkspaceState, path: &Path) -> Result<
 
 /// Save an existing tab that already has a file path.
 pub fn save_tab(ws: &mut WorkspaceState, tab_id: u64) -> Result<PathBuf, String> {
-    let (path, content, line_ending) = {
-        let tab = ws
-            .tab(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
-        let path = tab.path.clone().ok_or_else(|| {
-            format!(
-                "Tab '{}' has no file path yet; use Save As",
-                tab.title
-            )
-        })?;
-        (path, tab.content.clone(), tab.line_ending)
-    };
+    save_tab_with_mode(ws, tab_id, SaveMode::Checked)
+}
 
-    atomic_write_utf8(&path, &content, line_ending)?;
-
-    if let Some(tab) = ws.tab_mut(tab_id) {
-        tab.mark_saved(None);
+pub fn save_tab_with_mode(
+    ws: &mut WorkspaceState,
+    tab_id: u64,
+    mode: SaveMode,
+) -> Result<PathBuf, String> {
+    let tab = ws
+        .tab_mut(tab_id)
+        .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+    if tab.read_only {
+        return Err(READ_ONLY_ERROR_MSG.to_string());
     }
-
+    let path = tab
+        .path
+        .clone()
+        .ok_or_else(|| format!("Tab '{}' has no file path yet; use Save As", tab.title))?;
+    save_document(tab, &path, mode)?;
     Ok(path)
+}
+
+fn save_document(
+    tab: &mut crate::core::model::DocumentTab,
+    path: &Path,
+    mode: SaveMode,
+) -> Result<(), String> {
+    if mode == SaveMode::Checked && tab.has_external_conflict() {
+        return Err("EXTERNAL_CONFLICT: File was modified or deleted externally".into());
+    }
+    write_utf8(path, &tab.content, tab.line_ending, mode)?;
+    tab.mark_saved(None);
+    Ok(())
 }
 
 /// Save a tab to a specified path (`Save As`).
@@ -442,42 +483,21 @@ pub fn save_tab_as(
 pub fn save_all_tabs(ws: &mut WorkspaceState) -> SaveAllSummary {
     let mut summary = SaveAllSummary::default();
 
-    let candidates: Vec<(u64, String, Option<PathBuf>, String, LineEnding, bool)> = ws
+    for tab in ws
         .tabs
-        .iter()
+        .iter_mut()
         .filter(|tab| tab.is_dirty() && !tab.read_only)
-        .map(|tab| {
-            (
-                tab.id,
-                tab.title.clone(),
-                tab.path.clone(),
-                tab.content.clone(),
-                tab.line_ending,
-                tab.has_external_conflict(),
-            )
-        })
-        .collect();
-
-    for (tab_id, title, path_opt, content, line_ending, has_conflict) in candidates {
-        match path_opt {
+    {
+        let tab_id = tab.id;
+        let title = tab.title.clone();
+        match tab.path.clone() {
             None => {
                 summary
                     .needs_save_as
                     .push(UntitledTabEntry { tab_id, title });
             }
-            Some(path) if has_conflict => {
-                summary.failed.push(FailedSaveEntry {
-                    tab_id,
-                    title,
-                    path: path.to_string_lossy().into_owned(),
-                    error: "EXTERNAL_CONFLICT: File was modified externally".to_string(),
-                });
-            }
-            Some(path) => match atomic_write_utf8(&path, &content, line_ending) {
+            Some(path) => match save_document(tab, &path, SaveMode::Checked) {
                 Ok(()) => {
-                    if let Some(tab) = ws.tab_mut(tab_id) {
-                        tab.mark_saved(None);
-                    }
                     summary.saved.push(SavedTabEntry {
                         tab_id,
                         title,
@@ -653,6 +673,52 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].tab_id, fail_id);
         assert!(ws.tab(fail_id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn recreate_deleted_only_publishes_to_a_vacant_name() {
+        let dir = TestDir::new("recreate");
+        let path = dir.path.join("note.md");
+        fs::write(&path, "old\r\n").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        ws.update_tab_content(id, "draft\n".into()).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "other").unwrap();
+
+        let err = save_tab_with_mode(&mut ws, id, SaveMode::RecreateDeleted).unwrap_err();
+        assert!(err.starts_with("EXTERNAL_CONFLICT:"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+        assert!(ws.tab(id).unwrap().is_dirty());
+
+        fs::remove_file(&path).unwrap();
+        save_tab_with_mode(&mut ws, id, SaveMode::RecreateDeleted).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "draft\r\n");
+        assert!(!ws.tab(id).unwrap().is_dirty());
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_all_never_recreates_deleted_dirty_files() {
+        let dir = TestDir::new("deleted");
+        let path = dir.path.join("deleted.md");
+        fs::write(&path, "original").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        ws.update_tab_content(id, "draft".into()).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        for dismissed in [false, true] {
+            if dismissed {
+                ws.dismiss_external_change(id, None);
+            }
+            let report = save_all_tabs(&mut ws);
+            assert!(report.saved.is_empty());
+            assert_eq!(report.failed[0].tab_id, id);
+            assert!(report.failed[0].error.starts_with("EXTERNAL_CONFLICT:"));
+            assert!(!path.exists());
+            assert!(ws.tab(id).unwrap().is_dirty());
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub const MAX_IMAGE_BASE64_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 pub const MAX_TOTAL_INLINE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_GLOBAL_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const PREVIEW_ASSET_SCHEME: &str = "leafmark-asset";
-pub const MAX_PREVIEW_ASSET_ENTRIES: usize = 512;
+pub const MAX_PREVIEW_ASSET_ENTRIES: usize = 2048;
 const MAX_STEM_CHARS: usize = 48;
 const ASSETS_DIR_NAME: &str = "assets";
 
@@ -1416,6 +1416,29 @@ mod tests {
         assert!(reg.read_asset_bytes(t1).is_some());
         assert!(reg.read_asset_bytes(t3).is_some());
         assert!(reg.read_asset_bytes(t2).is_none(), "LRU entry should be evicted");
+    }
+
+    #[test]
+    fn one_render_keeps_all_520_local_images_readable() {
+        let dir = TempDir::new("large-preview");
+        let mut html = String::new();
+        for i in 0..520 {
+            fs::write(dir.path.join(format!("{i}.png")), MIN_PNG).unwrap();
+            html.push_str(&format!(r#"<img src="{i}.png">"#));
+        }
+
+        let mut reg = PreviewAssetRegistry::default();
+        let out = rewrite_local_images_to_protocol(&html, &dir.path, &mut reg);
+        let urls: Vec<_> = out.split('"').skip(1).step_by(2).collect();
+        assert_eq!(urls.len(), 520);
+        assert_eq!(reg.len(), 520);
+        for (i, url) in urls.iter().enumerate() {
+            let path = url.split('?').next().unwrap();
+            let token = parse_preview_asset_token(path.rsplit('/').next().unwrap()).unwrap();
+            let (_, bytes) = reg.read_asset_bytes(token).unwrap();
+            assert_eq!(bytes, MIN_PNG);
+            assert!(reg.entries[&token].path.ends_with(format!("{i}.png")));
+        }
     }
 
     #[test]
