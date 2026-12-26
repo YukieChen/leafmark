@@ -267,6 +267,7 @@ export function bindMenubar() {
   dom.miSaveAll.addEventListener("click", () => runMenuAction(hooks.handleSaveAll));
   dom.miExportPdf.addEventListener("click", () => runMenuAction(() => hooks.openExportModal("pdf")));
   dom.miExportDocx?.addEventListener("click", () => runMenuAction(() => hooks.openExportModal("docx")));
+  dom.miExportHtml?.addEventListener("click", () => runMenuAction(() => hooks.openExportModal("html")));
   dom.miPrint.addEventListener("click", () => runMenuAction(() => hooks.handlePrintDocument()));
   dom.miCloseTab.addEventListener("click", () =>
     runMenuAction(() => {
