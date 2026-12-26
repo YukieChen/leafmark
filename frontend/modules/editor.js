@@ -262,6 +262,10 @@ function createEditorExtensions(config) {
   const leafmarkKeymap = Prec.high(
     keymap.of([
       {
+        key: "Backspace",
+        run: handleAutoCloseBracketBackspace,
+      },
+      {
         key: "Enter",
         run: handleListEnterCommand,
       },
@@ -669,6 +673,31 @@ export function handleAutoCloseBracketInput(view, from, to, text) {
   });
   if (!handled) return false;
   view.dispatch({ ...change, userEvent: "input.type", scrollIntoView: true });
+  return true;
+}
+
+export function handleAutoCloseBracketBackspace(view) {
+  const { state } = view;
+  if (state.readOnly) return false;
+
+  const inPair = ({ empty, from }) => empty && from > 0 &&
+    bracketPairs[state.sliceDoc(from - 1, from)] === state.sliceDoc(from, from + 1);
+  if (!state.selection.ranges.some(inPair)) return false;
+
+  const EditorSelection = state.selection.constructor;
+  const change = state.changeByRange(range => {
+    const { from, to } = range;
+    if (!range.empty) return { changes: { from, to }, range: EditorSelection.cursor(from) };
+    if (from === 0) return { range };
+    const paired = inPair(range);
+    const before = state.sliceDoc(Math.max(0, from - 2), from);
+    const start = from - (before.codePointAt(0) > 0xffff ? 2 : 1);
+    return {
+      changes: { from: start, to: paired ? from + 1 : from },
+      range: EditorSelection.cursor(start),
+    };
+  });
+  view.dispatch({ ...change, userEvent: "delete.backward", scrollIntoView: true });
   return true;
 }
 

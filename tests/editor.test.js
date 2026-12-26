@@ -149,6 +149,100 @@ async function withTab(run) {
   }
 }
 
+function bracketTab(doc, ranges, options = {}) {
+  editor.switchEditorTab(0, doc, { resetState: true, ...options });
+  const EditorSelection = view.state.selection.constructor;
+  const selection = EditorSelection.create(ranges.map(([anchor, head = anchor]) =>
+    EditorSelection.range(anchor, head)));
+  view.dispatch({ selection });
+  return selection;
+}
+
+function typeBracket(text) {
+  const { from, to } = view.state.selection.main;
+  return view.state.facet(cm.EditorView.inputHandler).some(run => run(view, from, to, text));
+}
+
+function expectBracketEdit(doc, ranges) {
+  expect(editor.getEditorText()).toBe(doc);
+  expect(view.state.selection.ranges.map(r => [r.anchor, r.head])).toEqual(ranges);
+}
+
+for (const [open, close] of ["()", "[]", "{}"]) {
+  test(`${open} completes at EOF and ${close} skips the existing closer`, () => withTab(() => {
+    bracketTab("", [[0]]);
+    expect(typeBracket(open)).toBe(true);
+    expectBracketEdit(open + close, [[1, 1]]);
+    expect(typeBracket(close)).toBe(true);
+    expectBracketEdit(open + close, [[2, 2]]);
+  }));
+
+  test(`Backspace removes both halves of ${open}${close}`, () => withTab(() => {
+    bracketTab(open + close, [[1]]);
+    const binding = view.state.facet(cm.keymap).flat().find(b => b.key === "Backspace");
+    expect(binding.run(view)).toBe(true);
+    expectBracketEdit("", [[0, 0]]);
+  }));
+}
+
+test("opening bracket wraps a selection and keeps its contents selected", () => withTab(() => {
+  bracketTab("中文", [[0, 2]]);
+  expect(typeBracket("{")).toBe(true);
+  expectBracketEdit("{中文}", [[1, 3]]);
+}));
+
+test("mixed opening inserts, wraps backwards and pairs in one undo step", () => withTab(() => {
+  const original = "a bc ";
+  const selection = bracketTab(original, [[0], [4, 2], [5]]);
+  expect(typeBracket("(")).toBe(true);
+  expectBracketEdit("(a (bc) ()", [[1, 1], [6, 4], [9, 9]]);
+  expect(editor.undoEditor()).toBe(true);
+  expect(editor.getEditorText()).toBe(original);
+  expect(view.state.selection.eq(selection)).toBe(true);
+}));
+
+test("only matching empty cursors skip a closer; others insert or replace", () => withTab(() => {
+  bracketTab("a ] xy", [[0], [2], [4, 6]]);
+  expect(typeBracket("]")).toBe(true);
+  expectBracketEdit("]a ] ]", [[1, 1], [4, 4], [6, 6]]);
+}));
+
+test("mixed Backspace handles start, pair, emoji, selection and ordinary character together", () => withTab(() => {
+  const original = "a() 🚀 xy z";
+  const selection = bracketTab(original, [[0], [2], [6], [7, 9], [11]]);
+  expect(editor.handleAutoCloseBracketBackspace(view)).toBe(true);
+  expectBracketEdit("a   ", [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]]);
+  expect(editor.undoEditor()).toBe(true);
+  expect(editor.getEditorText()).toBe(original);
+  expect(view.state.selection.eq(selection)).toBe(true);
+}));
+
+test("alphanumeric suffixes, unmatched closers and ordinary Backspace fall through", () => withTab(() => {
+  bracketTab("aZ9", [[0], [1], [2]]);
+  const before = view.state;
+  expect(typeBracket("[")).toBe(false);
+  expect(typeBracket(")")).toBe(false);
+  expect(editor.handleAutoCloseBracketBackspace(view)).toBe(false);
+  expect(view.state).toBe(before);
+}));
+
+test("read-only tabs reject bracket input and paired deletion", () => withTab(() => {
+  bracketTab("()", [[1]], { readOnly: true });
+  const before = view.state;
+  expect(typeBracket("(")).toBe(false);
+  expect(typeBracket(")")).toBe(false);
+  expect(editor.handleAutoCloseBracketBackspace(view)).toBe(false);
+  expect(view.state).toBe(before);
+}));
+
+test("composition and multi-character input bypass bracket completion", () => withTab(() => {
+  bracketTab("()", [[1]]);
+  const before = view.state;
+  expect(editor.handleAutoCloseBracketInput({ ...view, composing: true }, 1, 1, "[")).toBe(false);
+  expect(typeBracket("[]")).toBe(false);
+  expect(view.state).toBe(before);
+}));
+
 test("Replace All undoes to the live edit, not the cached tab", () => withTab(() => {
   editor.switchEditorTab(0, "A", { resetState: true });
   view.dispatch({ changes: { from: 0, to: 1, insert: "B" }, userEvent: "input.type" });
