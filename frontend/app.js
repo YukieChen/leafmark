@@ -142,6 +142,7 @@ const dom = {
   miSaveAs: document.getElementById("mi-save-as"),
   miSaveAll: document.getElementById("mi-save-all"),
   miExportPdf: document.getElementById("mi-export-pdf"),
+  miExportDocx: document.getElementById("mi-export-docx"),
   miPrint: document.getElementById("mi-print"),
   miCloseTab: document.getElementById("mi-close-tab"),
   miUndo: document.getElementById("mi-undo"),
@@ -302,6 +303,7 @@ const dom = {
   exportStatus: document.getElementById("export-status"),
   btnExportPrintWithStyle: document.getElementById("btn-export-print-with-style"),
   btnExportCancel: document.getElementById("btn-export-cancel"),
+  btnExportRunDocx: document.getElementById("btn-export-docx-run"),
   btnExportRunPdf: document.getElementById("btn-export-run-pdf"),
   printSheet: document.getElementById("print-sheet"),
 
@@ -2097,6 +2099,10 @@ function updateToolbarForActiveTab(active) {
     dom.miExportPdf.disabled = isReadOnly;
     dom.miExportPdf.title = isReadOnly ? roTitle : "";
   }
+  if (dom.miExportDocx) {
+    dom.miExportDocx.disabled = isReadOnly;
+    dom.miExportDocx.title = isReadOnly ? roTitle : "";
+  }
   if (dom.miPrint) {
     dom.miPrint.disabled = isReadOnly;
     dom.miPrint.title = isReadOnly ? roTitle : "";
@@ -3858,7 +3864,7 @@ function closeExportEditorPanel() {
   applyExportPreview(getSelectedExportStyle());
 }
 
-async function openExportModal() {
+async function openExportModal(preferredFormat = "pdf") {
   if (state.themeModalOpen) {
     closeThemeModal();
   }
@@ -3879,7 +3885,11 @@ async function openExportModal() {
   }
   state.exportModalOpen = true;
   dom.exportModalBackdrop.classList.remove("hidden");
-  dom.exportStyleSelect?.focus();
+  if (preferredFormat === "docx") {
+    dom.btnExportRunDocx?.focus();
+  } else {
+    dom.exportStyleSelect?.focus();
+  }
 }
 
 function closeExportModal() {
@@ -3995,6 +4005,32 @@ async function handlePrintDocument(styleId = null) {
     } else {
       setStatusMessage(msg, true);
     }
+  }
+}
+
+async function handleExportTabToDocx() {
+  await flushPendingEdit();
+  const activeTab = state.workspace.activeTab;
+  if (!activeTab) return;
+  const styleId = state.activeExportStyleId || "default";
+  try {
+    const outputPath = await invoke("pick_export_docx_path", {
+      defaultName: activeTab.title || "document",
+    });
+    if (!outputPath) return;
+    setExportStatus(t("export.generatingDocx"));
+    if (dom.btnExportRunDocx) dom.btnExportRunDocx.disabled = true;
+    const savedPath = await invoke("export_tab_to_docx", {
+      tabId: activeTab.id,
+      styleId,
+      outputPath,
+    });
+    setExportStatus(t("export.docxSaved", { path: savedPath }));
+    setStatusMessage(t("export.docxSavedStatus", { path: savedPath }));
+  } catch (err) {
+    setExportStatus(t("export.docxFailed", { err: String(err) }), true);
+  } finally {
+    if (dom.btnExportRunDocx) dom.btnExportRunDocx.disabled = false;
   }
 }
 
@@ -4369,7 +4405,8 @@ function bindMenubar() {
   dom.miSave.addEventListener("click", () => runMenuAction(handleSaveActive));
   dom.miSaveAs.addEventListener("click", () => runMenuAction(handleSaveAsActive));
   dom.miSaveAll.addEventListener("click", () => runMenuAction(handleSaveAll));
-  dom.miExportPdf.addEventListener("click", () => runMenuAction(openExportModal));
+  dom.miExportPdf.addEventListener("click", () => runMenuAction(() => openExportModal("pdf")));
+  dom.miExportDocx?.addEventListener("click", () => runMenuAction(() => openExportModal("docx")));
   dom.miPrint.addEventListener("click", () => runMenuAction(() => handlePrintDocument()));
   dom.miCloseTab.addEventListener("click", () =>
     runMenuAction(() => {
@@ -4595,6 +4632,7 @@ function bindUI() {
   dom.btnExportPrintWithStyle.addEventListener("click", () =>
     handlePrintDocument(state.activeExportStyleId)
   );
+  dom.btnExportRunDocx?.addEventListener("click", handleExportTabToDocx);
   dom.btnExportRunPdf.addEventListener("click", handleExportTabToPdf);
   for (const el of [
     dom.esH1Size,

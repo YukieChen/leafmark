@@ -23,6 +23,7 @@ const en = {
   "menu.file.saveAs": "Save As…",
   "menu.file.saveAll": "Save All",
   "menu.file.exportPdf": "Export PDF…",
+  "menu.file.exportDocx": "Export DOCX…",
   "menu.file.print": "Print",
   "menu.file.closeTab": "Close Tab",
   "menu.edit": "Edit",
@@ -268,8 +269,8 @@ const en = {
   "theme.importedOk": "Imported {count} theme(s) and applied \"{label}\"",
   "theme.importFailed": "Import failed: {err}",
 
-  // Export PDF & style modal
-  "export.title": "Export PDF / Style Settings",
+  // Export PDF / DOCX & style modal
+  "export.title": "Export Document / Style Settings",
   "export.closeTitle": "Close (Esc)",
   "export.closeAria": "Close Export Dialog",
   "export.dirLabel": "Styles folder:",
@@ -322,6 +323,7 @@ const en = {
   "export.saveOverwrite": "Save & Overwrite",
   "export.printWithStyle": "Print with Style",
   "export.close": "Close",
+  "export.runDocx": "Export DOCX",
   "export.runPdf": "Export PDF...",
   "export.warningsPrefix": "⚠ Some style files failed to load (skipped):",
   "export.rescanned": "Rescanned {count} style profile(s)",
@@ -346,6 +348,10 @@ const en = {
   "export.pdfSavedStatus": "Exported PDF: {path}",
   "export.browserNotFound": "Edge/Chrome executable not found. Click \"Print with Style\" and choose \"Save as PDF\".",
   "export.pdfFailed": "PDF export failed: {err}",
+  "export.generatingDocx": "Generating DOCX...",
+  "export.docxSaved": "DOCX exported to: {path}",
+  "export.docxSavedStatus": "Exported DOCX: {path}",
+  "export.docxFailed": "DOCX export failed: {err}",
 
   // Display settings modal
   "display.title": "Display Settings (Fonts & Preferences)",
@@ -400,6 +406,7 @@ const zhTW = {
   "menu.file.saveAs": "另存新檔…",
   "menu.file.saveAll": "全部存檔",
   "menu.file.exportPdf": "匯出 PDF…",
+  "menu.file.exportDocx": "匯出 DOCX…",
   "menu.file.print": "列印",
   "menu.file.closeTab": "關閉頁籤",
   "menu.edit": "編輯",
@@ -645,8 +652,8 @@ const zhTW = {
   "theme.importedOk": "已匯入 {count} 套主題，並套用「{label}」",
   "theme.importFailed": "匯入失敗：{err}",
 
-  // Export PDF & style modal
-  "export.title": "匯出 PDF / 匯出樣式設定",
+  // Export PDF / DOCX & style modal
+  "export.title": "匯出文件 / 匯出樣式設定",
   "export.closeTitle": "關閉 (Esc)",
   "export.closeAria": "關閉匯出視窗",
   "export.dirLabel": "設定檔資料夾：",
@@ -699,6 +706,7 @@ const zhTW = {
   "export.saveOverwrite": "儲存覆寫此設定檔",
   "export.printWithStyle": "以此樣式列印",
   "export.close": "關閉",
+  "export.runDocx": "匯出 DOCX",
   "export.runPdf": "匯出 PDF...",
   "export.warningsPrefix": "⚠ 部分樣式檔載入失敗（已略過）：",
   "export.rescanned": "已重新掃描 {count} 個樣式設定檔",
@@ -723,6 +731,10 @@ const zhTW = {
   "export.pdfSavedStatus": "已匯出 PDF：{path}",
   "export.browserNotFound": "找不到 Edge/Chrome 執行檔，請點選「以此樣式列印」並選擇「另存為 PDF」。",
   "export.pdfFailed": "匯出 PDF 失敗：{err}",
+  "export.generatingDocx": "正在產生 DOCX...",
+  "export.docxSaved": "DOCX 已匯出至：{path}",
+  "export.docxSavedStatus": "已匯出 DOCX：{path}",
+  "export.docxFailed": "匯出 DOCX 失敗：{err}",
 
   // Display settings modal
   "display.title": "顯示設定（螢幕字體與編輯偏好）",
@@ -777,6 +789,7 @@ const zhCN = {
   "menu.file.saveAs": "另存为…",
   "menu.file.saveAll": "全部保存",
   "menu.file.exportPdf": "导出 PDF…",
+  "menu.file.exportDocx": "导出 DOCX…",
   "menu.file.print": "打印",
   "menu.file.closeTab": "关闭标签页",
   "menu.edit": "编辑",
@@ -1022,8 +1035,8 @@ const zhCN = {
   "theme.importedOk": "已导入 {count} 套主题，并应用“{label}”",
   "theme.importFailed": "导入失败：{err}",
 
-  // Export PDF & style modal
-  "export.title": "导出 PDF / 导出样式设置",
+  // Export PDF / DOCX & style modal
+  "export.title": "导出文档 / 导出样式设置",
   "export.closeTitle": "关闭 (Esc)",
   "export.closeAria": "关闭导出窗口",
   "export.dirLabel": "配置文件文件夹：",
@@ -1076,6 +1089,7 @@ const zhCN = {
   "export.saveOverwrite": "保存覆盖此配置",
   "export.printWithStyle": "使用此样式打印",
   "export.close": "关闭",
+  "export.runDocx": "导出 DOCX",
   "export.runPdf": "导出 PDF...",
   "export.warningsPrefix": "⚠ 部分样式文件加载失败（已跳过）：",
   "export.rescanned": "已重新扫描 {count} 个样式配置",
@@ -1100,6 +1114,10 @@ const zhCN = {
   "export.pdfSavedStatus": "已导出 PDF：{path}",
   "export.browserNotFound": "未找到 Edge/Chrome 可执行文件，请点击“使用此样式打印”并选择“另存为 PDF”。",
   "export.pdfFailed": "导出 PDF 失败：{err}",
+  "export.generatingDocx": "正在生成 DOCX...",
+  "export.docxSaved": "DOCX 已导出至：{path}",
+  "export.docxSavedStatus": "已导出 DOCX：{path}",
+  "export.docxFailed": "导出 DOCX 失败：{err}",
 
   // Display settings modal
   "display.title": "显示设置（字体与偏好）",
@@ -1154,6 +1172,7 @@ const ja = {
   "menu.file.saveAs": "名前を付けて保存…",
   "menu.file.saveAll": "すべて保存",
   "menu.file.exportPdf": "PDF にエクスポート…",
+  "menu.file.exportDocx": "DOCX にエクスポート…",
   "menu.file.print": "印刷",
   "menu.file.closeTab": "タブを閉じる",
   "menu.edit": "編集",
@@ -1399,8 +1418,8 @@ const ja = {
   "theme.importedOk": "{count} 件のテーマをインポートし、「{label}」を適用しました",
   "theme.importFailed": "インポートに失敗しました: {err}",
 
-  // Export PDF & style modal
-  "export.title": "PDF エクスポート / スタイル設定",
+  // Export PDF / DOCX & style modal
+  "export.title": "ドキュメント出力 / スタイル設定",
   "export.closeTitle": "閉じる (Esc)",
   "export.closeAria": "エクスポート画面を閉じる",
   "export.dirLabel": "設定フォルダ:",
@@ -1453,6 +1472,7 @@ const ja = {
   "export.saveOverwrite": "上書き保存",
   "export.printWithStyle": "このスタイルで印刷",
   "export.close": "閉じる",
+  "export.runDocx": "DOCX にエクスポート",
   "export.runPdf": "PDF にエクスポート...",
   "export.warningsPrefix": "⚠ 一部のスタイルを読み込めませんでした（スキップ）:",
   "export.rescanned": "{count} 件のスタイルを再スキャンしました",
@@ -1477,6 +1497,10 @@ const ja = {
   "export.pdfSavedStatus": "PDF 出力完了: {path}",
   "export.browserNotFound": "Edge/Chrome が見つかりません。「このスタイルで印刷」から「PDF として保存」を選択してください。",
   "export.pdfFailed": "PDF エクスポートに失敗しました: {err}",
+  "export.generatingDocx": "DOCX を生成中...",
+  "export.docxSaved": "DOCX を出力しました: {path}",
+  "export.docxSavedStatus": "DOCX 出力完了: {path}",
+  "export.docxFailed": "DOCX エクスポートに失敗しました: {err}",
 
   // Display settings modal
   "display.title": "表示設定（フォントとエディタ設定）",

@@ -15,7 +15,7 @@
 - **圖片截圖貼上（`Ctrl+V`）與拖放插入**：自動以 magic bytes 驗證格式（PNG / JPEG / GIF / WebP，拒絕 SVG 與未知格式，單張上限 15 MB），存至 `./assets/` 並插入相對路徑 `![](assets/...)`（未存檔頁籤須先存檔）；預覽、列印與 PDF 匯出皆可安全渲染。
 - **離線 CodeMirror 6 編輯器**：單檔離線打包，支援自動折行第 2 行懸掛縮排 4 空白、固定 `1.` 有序清單延續。
 - **主題與語法高亮**：支援匯入 VS Code Marketplace `.vsix` / JSON 主題（例如 Bear Theme）並套用對應語法高亮配色。
-- **PDF 匯出與列印隔離**：內建多組可自訂 JSON PDF 匯出樣式，列印時與編輯器／視窗主題隔離，確保輸出一致。
+- **PDF / Word（`.docx`）匯出與列印隔離**：內建多組可自訂 JSON 匯出樣式；支援原生純 Rust 生成 Microsoft Word `.docx`（免安裝 Word／Pandoc，共用樣式、語法高亮與圖片內嵌）以及 PDF 匯出，列印時與編輯器／視窗主題隔離，確保輸出一致。
 - **桌面整合與檔案安全**：支援命令列開檔與單實例（Single Instance）、外部檔案修改／刪除偵測與存檔衝突保護（涵蓋單檔與全部存檔）、近期開啟檔案（15 筆）與可選啟動還原上次頁籤（Session Restore）。
 - **原子存檔**：UTF-8、保留原檔 LF / CRLF 換行符，寫入同目錄暫存檔並 `sync_all()` 後原子替換。
 - **綠色可攜模式**：所有設定與主題預設存放於執行檔同目錄的 `leafmark-data/`，可隨身帶著走。
@@ -51,7 +51,7 @@ leafmark-data/
 ├── themes/
 │   └── themes.json         # 已安裝主題與目前啟用主題
 ├── export-styles/
-│   └── *.json              # 自訂 PDF 匯出樣式定義
+│   └── *.json              # 自訂 PDF / DOCX 匯出樣式定義
 └── export-state.json       # 匯出樣式選擇與狀態
 ```
 
@@ -77,7 +77,7 @@ leafmark-data/
 | 點擊狀態列 `LF` / `CRLF` | 切換目前頁籤換行符 |
 | `Ctrl+V`（剪貼簿含圖片） | 存至 `./assets/` 並插入 Markdown 圖片語法 |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | 復原 / 重做 |
-| `Ctrl+P` | 列印（PDF 匯出與樣式設定則由頂部選單列「檔案 → 匯出 PDF」開啟） |
+| `Ctrl+P` | 列印（PDF / DOCX 匯出與樣式設定則由頂部選單列「檔案 → 匯出 PDF… / 匯出 DOCX…」開啟） |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+滾輪` | 放大 / 縮小 / 重設縮放 |
 | `Enter` | 延續清單（空白項目再按一次取消） |
 | `Tab` / `Shift+Tab` | 縮排 / 反縮排 |
