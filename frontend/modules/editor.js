@@ -295,11 +295,13 @@ function createEditorExtensions(config) {
   return [
     history({ minDepth: 100 }),
     leafmarkKeymap,
+    EditorView.inputHandler.of(handleAutoCloseBracketInput),
     keymap.of([...historyKeymap, ...defaultKeymap]),
     lineNumbers(),
     highlightActiveLine(),
     highlightActiveLineGutter(),
     drawSelection(),
+    EditorState.allowMultipleSelections.of(true),
     rectangularSelection(),
     bracketMatching(),
     indentUnit.of("  "),
@@ -628,6 +630,46 @@ export function handleListEnterCommand(view) {
   }
 
   return false;
+}
+
+const bracketPairs = { "(": ")", "[": "]", "{": "}" };
+const closingBrackets = Object.values(bracketPairs);
+
+export function handleAutoCloseBracketInput(view, from, to, text) {
+  const { state } = view;
+  if (state.readOnly || view.composing || text.length !== 1) return false;
+  const close = bracketPairs[text];
+  if (!close && !closingBrackets.includes(text)) return false;
+
+  // The bundled CodeMirror doesn't export EditorSelection. Use the live selection's class.
+  const EditorSelection = state.selection.constructor;
+  let handled = false;
+  const change = state.changeByRange(({ from, to, anchor, head, empty }) => {
+    if (!close) {
+      const range = EditorSelection.cursor(from + 1);
+      if (empty && state.sliceDoc(from, from + 1) === text) {
+        handled = true;
+        return { range };
+      }
+      return { changes: { from, to, insert: text }, range };
+    }
+    if (!empty) {
+      handled = true;
+      return {
+        changes: [{ from, insert: text }, { from: to, insert: close }],
+        range: EditorSelection.range(anchor + 1, head + 1),
+      };
+    }
+    const pair = !/[a-zA-Z0-9]/.test(state.sliceDoc(from, from + 1));
+    handled ||= pair;
+    return {
+      changes: { from, insert: pair ? text + close : text },
+      range: EditorSelection.cursor(from + 1),
+    };
+  });
+  if (!handled) return false;
+  view.dispatch({ ...change, userEvent: "input.type", scrollIntoView: true });
+  return true;
 }
 
 function handleTabIndent(view) {
