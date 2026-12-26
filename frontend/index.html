@@ -28,6 +28,7 @@
           <button id="mi-export-pdf" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.exportPdf">Export PDF…</span><span class="menu-shortcut"></span></button>
           <button id="mi-export-docx" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.exportDocx">Export DOCX…</span><span class="menu-shortcut"></span></button>
           <button id="mi-export-html" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.exportHtml">Export HTML…</span><span class="menu-shortcut"></span></button>
+          <button id="mi-export-mermaid-rendered" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.exportMermaidRendered">Render Mermaid on Export</span><span class="menu-shortcut"></span></button>
           <button id="mi-print" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.print">Print</span><span class="menu-shortcut">Ctrl+P</span></button>
           <div class="menu-sep" role="separator"></div>
           <button id="mi-close-tab" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.closeTab">Close Tab</span><span class="menu-shortcut">Ctrl+W</span></button>
@@ -375,6 +376,16 @@
           <button id="btn-export-new-style" class="action-btn" type="button" data-i18n="export.newStyle">New Profile</button>
           <button id="btn-export-edit-style" class="action-btn" type="button" data-i18n="export.editStyle">Edit Style</button>
           <button id="btn-export-delete-style" class="action-btn danger" type="button" data-i18n="export.deleteStyle">Delete</button>
+        </div>
+      </div>
+
+      <div class="export-section">
+        <label class="export-label" for="export-mermaid-mode" data-i18n="export.mermaidMode">Mermaid export</label>
+        <div class="export-select-row">
+          <select id="export-mermaid-mode" class="export-select">
+            <option value="rendered" data-i18n="export.mermaidRendered">Rendered diagram</option>
+            <option value="source" data-i18n="export.mermaidSource">Source code</option>
+          </select>
         </div>
       </div>
 

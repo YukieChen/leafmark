@@ -13,6 +13,7 @@ let hooks = {
   handleSaveAsActive: async () => {},
   handleSaveAll: async () => {},
   openExportModal: async () => {},
+  setMermaidExportMode: () => {},
   handlePrintDocument: async () => {},
   handleCloseTab: async () => {},
   handleUndo: async () => {},
@@ -274,6 +275,9 @@ export function bindMenubar() {
   dom.miExportPdf.addEventListener("click", () => runMenuAction(() => hooks.openExportModal("pdf")));
   dom.miExportDocx?.addEventListener("click", () => runMenuAction(() => hooks.openExportModal("docx")));
   dom.miExportHtml?.addEventListener("click", () => runMenuAction(() => hooks.openExportModal("html")));
+  dom.miExportMermaidRendered.addEventListener("click", () =>
+    runMenuAction(() => hooks.setMermaidExportMode(state.mermaidExportMode === "rendered" ? "source" : "rendered"))
+  );
   dom.miPrint.addEventListener("click", () => runMenuAction(() => hooks.handlePrintDocument()));
   dom.miCloseTab.addEventListener("click", () =>
     runMenuAction(() => {

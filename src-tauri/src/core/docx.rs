@@ -2,11 +2,15 @@
 //! Reuses `pulldown-cmark`, `zip`, `syntax`, `assets`, and `export`.
 //! Targets strict Microsoft Word / LibreOffice / Google Docs OOXML compliance.
 
-use crate::core::assets::{detect_image_format, resolve_safe_local_image, MAX_IMAGE_BYTES};
+use crate::core::assets::{
+    base64_decode, detect_image_format, resolve_safe_local_image, MAX_IMAGE_BYTES,
+};
 use crate::core::export::{atomic_write_bytes_with_replace, validate_export_style, ExportStyle};
-use crate::core::markdown::{extract_yaml_frontmatter, match_alert_blockquote, AlertKind};
+use crate::core::markdown::{
+    extract_yaml_frontmatter, is_mermaid_fence, markdown_options, match_alert_blockquote, AlertKind,
+};
 use crate::core::syntax::{tokenize_code, HighlightToken, TokenKind};
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Write};
@@ -33,11 +37,21 @@ pub fn build_docx_bytes(
     style: &ExportStyle,
     base_dir: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
+    build_docx_bytes_with_mermaid(markdown, style, base_dir, &[])
+}
+
+fn build_docx_bytes_with_mermaid(
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+    mermaid_pngs: &[Option<String>],
+) -> Result<Vec<u8>, String> {
     let validated = validate_export_style(style)?;
     let body_font = extract_primary_font(&validated.font_family, DEFAULT_BODY_FONT);
     let code_font = extract_primary_font(&validated.code_font_family, DEFAULT_CODE_FONT);
 
     let mut builder = DocxBuilder::new(&validated, &code_font, base_dir);
+    builder.mermaid_pngs = mermaid_pngs;
     builder.render_markdown(markdown);
 
     let content_types_xml = build_content_types_xml();
@@ -84,7 +98,30 @@ pub fn export_markdown_to_docx(
     base_dir: Option<&Path>,
     allow_replace: bool,
 ) -> Result<(), String> {
-    let bytes = build_docx_bytes(markdown, style, base_dir)?;
+    export_markdown_to_docx_with_mermaid(
+        markdown,
+        style,
+        output_path,
+        base_dir,
+        allow_replace,
+        None,
+    )
+}
+
+pub(crate) fn export_markdown_to_docx_with_mermaid(
+    markdown: &str,
+    style: &ExportStyle,
+    output_path: &Path,
+    base_dir: Option<&Path>,
+    allow_replace: bool,
+    mermaid_pngs: Option<Vec<Option<String>>>,
+) -> Result<(), String> {
+    let bytes = build_docx_bytes_with_mermaid(
+        markdown,
+        style,
+        base_dir,
+        mermaid_pngs.as_deref().unwrap_or_default(),
+    )?;
     atomic_write_bytes_with_replace(output_path, &bytes, allow_replace)
 }
 
@@ -371,6 +408,8 @@ struct DocxBuilder<'a> {
     in_code_block: bool,
     code_lang: String,
     code_buf: String,
+    mermaid_pngs: &'a [Option<String>],
+    mermaid_block_index: usize,
 
     // Table state
     in_table: bool,
@@ -435,6 +474,8 @@ impl<'a> DocxBuilder<'a> {
             in_code_block: false,
             code_lang: String::new(),
             code_buf: String::new(),
+            mermaid_pngs: &[],
+            mermaid_block_index: 0,
             in_table: false,
             table_alignments: Vec::new(),
             in_table_head: false,
@@ -482,6 +523,13 @@ impl<'a> DocxBuilder<'a> {
         }
 
         let bytes = fs::read(&img_path).ok()?;
+        let idx = self.media_items.len();
+        let image = self.register_image(bytes, false)?;
+        self.media_cache.insert(img_path, idx);
+        Some(image)
+    }
+
+    fn register_image(&mut self, bytes: Vec<u8>, mermaid: bool) -> Option<(String, u32, u32)> {
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return None;
         }
@@ -489,8 +537,14 @@ impl<'a> DocxBuilder<'a> {
             return None;
         }
         let (ext, _mime) = detect_image_format(&bytes)?;
-        let (width_px, height_px) =
-            parse_image_dimensions(&bytes).unwrap_or((FALLBACK_IMG_W_PX, FALLBACK_IMG_H_PX));
+        let (width_px, height_px) = if mermaid {
+            if ext != "png" {
+                return None;
+            }
+            parse_image_dimensions(&bytes)?
+        } else {
+            parse_image_dimensions(&bytes).unwrap_or((FALLBACK_IMG_W_PX, FALLBACK_IMG_H_PX))
+        };
 
         self.total_media_bytes = self.total_media_bytes.saturating_add(bytes.len());
         let idx = self.media_items.len();
@@ -509,18 +563,10 @@ impl<'a> DocxBuilder<'a> {
             width_px,
             height_px,
         });
-        self.media_cache.insert(img_path, idx);
         Some((rel_id, width_px, height_px))
     }
 
     fn render_markdown(&mut self, markdown: &str) {
-        let mut opts = Options::empty();
-        opts.insert(Options::ENABLE_TABLES);
-        opts.insert(Options::ENABLE_STRIKETHROUGH);
-        opts.insert(Options::ENABLE_TASKLISTS);
-        opts.insert(Options::ENABLE_FOOTNOTES);
-        opts.insert(Options::ENABLE_MATH);
-
         let body_md = if let Some((yaml, fm_end)) = extract_yaml_frontmatter(markdown) {
             self.emit_frontmatter_box(yaml);
             &markdown[fm_end..]
@@ -528,7 +574,7 @@ impl<'a> DocxBuilder<'a> {
             markdown
         };
 
-        let events: Vec<Event<'_>> = Parser::new_ext(body_md, opts).collect();
+        let events: Vec<Event<'_>> = Parser::new_ext(body_md, markdown_options()).collect();
         // Reserve referenced slots before rendering any definitions, even those
         // preceding their first reference. Unreferenced notes follow in source order.
         for event in &events {
@@ -1210,6 +1256,22 @@ impl<'a> DocxBuilder<'a> {
         self.in_code_block = false;
         let lang = std::mem::take(&mut self.code_lang);
         let raw_code = std::mem::take(&mut self.code_buf);
+        if is_mermaid_fence(&lang) {
+            let index = self.mermaid_block_index;
+            self.mermaid_block_index += 1;
+            let image = self
+                .mermaid_pngs
+                .get(index)
+                .and_then(Option::as_deref)
+                .and_then(|encoded| base64_decode(encoded).ok())
+                .and_then(|bytes| self.register_image(bytes, true));
+            if let Some(image) = image {
+                self.begin_paragraph(None, self.para_list, Some(Alignment::Center));
+                self.emit_drawing(image, "Mermaid");
+                self.flush_paragraph();
+                return;
+            }
+        }
         let trimmed = raw_code.strip_suffix('\n').unwrap_or(&raw_code);
         let gray = self.style.grayscale_print;
         let bg = if gray { "F5F5F5" } else { "F8FAFC" };
@@ -1338,15 +1400,8 @@ impl<'a> DocxBuilder<'a> {
     }
 
     fn emit_image(&mut self, raw_src: &str, alt: &str) {
-        if let Some((rel_id, width_px, height_px)) = self.register_or_get_image(raw_src) {
-            let (cx, cy) = compute_image_emu(width_px, height_px, self.content_width_emu);
-            let doc_id = self.next_drawing_id;
-            self.next_drawing_id += 1;
-            let name = escape_xml(if alt.trim().is_empty() { "image" } else { alt.trim() });
-            let drawing = format!(
-                r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{doc_id}" name="{name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc_id}" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
-            );
-            self.push_inline_xml(&drawing);
+        if let Some(image) = self.register_or_get_image(raw_src) {
+            self.emit_drawing(image, alt);
         } else {
             let label = if alt.trim().is_empty() {
                 "[Image]".to_string()
@@ -1355,6 +1410,21 @@ impl<'a> DocxBuilder<'a> {
             };
             self.emit_run(&label, &self.run_style.clone());
         }
+    }
+
+    fn emit_drawing(&mut self, (rel_id, width_px, height_px): (String, u32, u32), alt: &str) {
+        let (cx, cy) = compute_image_emu(width_px, height_px, self.content_width_emu);
+        let doc_id = self.next_drawing_id;
+        self.next_drawing_id += 1;
+        let name = escape_xml(if alt.trim().is_empty() {
+            "image"
+        } else {
+            alt.trim()
+        });
+        let drawing = format!(
+            r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{doc_id}" name="{name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{doc_id}" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        );
+        self.push_inline_xml(&drawing);
     }
 
     fn build_document_rels_xml(&self) -> String {
@@ -1894,6 +1964,48 @@ mod tests {
         assert!(doc_xml.contains("badandend"));
     }
 
+    const PNG_1X1_BASE64: &str = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe",
+        "AAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+    );
+
+    #[test]
+    fn docx_embeds_rendered_mermaid_png_and_falls_back_on_none_or_invalid() {
+        let markdown = concat!(
+            "```mermaid\nmissing\n```\n\n",
+            "```mermaid\nbadbase64\n```\n\n",
+            "```mermaid\nnotpng\n```\n\n",
+            "```mermaidish\nordinary\n```\n\n",
+            "```MeRmAiD extra\nflowchart TD\n```\n\n",
+            "```mermaid\nunpaired\n```\n",
+        );
+        let pngs = [
+            None,
+            Some("!!!!".into()),
+            Some("R0lGODlhAQABAA==".into()), // GIF header with valid dimensions
+            Some(PNG_1X1_BASE64.into()),
+        ];
+        let style = default_screen_color_style();
+        let bytes = build_docx_bytes_with_mermaid(markdown, &style, None, &pngs).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let doc = read_zip_text(&mut archive, "word/document.xml");
+        assert_eq!(doc.matches("<w:drawing>").count(), 1);
+        assert!(doc.contains(r#"<w:jc w:val="center"/>"#));
+        assert!(!doc.contains("flowchart"));
+        for source in ["missing", "badbase64", "notpng", "ordinary", "unpaired"] {
+            assert!(doc.contains(source), "{source}");
+        }
+        let rels = read_zip_text(&mut archive, "word/_rels/document.xml.rels");
+        assert!(rels.contains(r#"Target="media/image1.png""#));
+        let mut media = Vec::new();
+        archive
+            .by_name("word/media/image1.png")
+            .unwrap()
+            .read_to_end(&mut media)
+            .unwrap();
+        assert_eq!(media, base64_decode(PNG_1X1_BASE64).unwrap());
+    }
+
     #[test]
     fn enforces_total_media_bytes_limit() {
         let style = default_screen_color_style();
@@ -1903,6 +2015,11 @@ mod tests {
         fs::write(dir.path.join("a.png"), VALID_PNG_1X1).unwrap();
         builder.base_dir = Some(&dir.path);
         assert!(builder.register_or_get_image("a.png").is_none());
+        let pngs = [Some(PNG_1X1_BASE64.into())];
+        builder.mermaid_pngs = &pngs;
+        builder.render_markdown("```mermaid\nfallback\n```");
+        assert!(builder.body.contains("fallback"));
+        assert!(builder.media_items.is_empty());
     }
 
     #[test]

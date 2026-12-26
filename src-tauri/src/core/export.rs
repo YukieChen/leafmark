@@ -8,12 +8,14 @@ use crate::core::paths::resolve_app_data_dir;
 use crate::core::storage;
 use crate::core::syntax::escape_html;
 use crate::core::theme::{strip_jsonc, validate_css_hex};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -1283,6 +1285,17 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
   max-width: 100%;
   height: auto;
 }}
+{mermaid} {{
+  margin: 1em auto;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}}
+{mermaid} svg {{
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}}
 {fm} {{
   margin: 0 0 1em;
   border: 1px solid {code_border};
@@ -1364,6 +1377,7 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
         td = sel("td"),
         hr = sel("hr"),
         img = sel("img"),
+        mermaid = sel(".md-mermaid-rendered"),
         fm = sel(".md-frontmatter"),
         fm_summary = sel(".md-frontmatter > summary"),
         fm_body = sel(".md-frontmatter-body"),
@@ -1437,6 +1451,60 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
     Ok(css)
 }
 
+const MAX_EXPORT_SVG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXPORT_TOTAL_SVG_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn sanitize_export_svg(raw: &str) -> Option<String> {
+    static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)</?script|javascript:|vbscript:|data:text/html|<iframe|<object|<embed|",
+            r"\bon[a-z]+\s*=|</svg\b|<animate|<set\b|<meta\b|<base\b|<link\b|",
+            r#"\b(?:href|src)\s*=\s*["']?\s*[^#\s"']"#,
+        ))
+        .expect("constant SVG rejection pattern")
+    });
+    let svg = raw.trim();
+    let bytes = svg.as_bytes();
+    if !(11..=MAX_EXPORT_SVG_BYTES).contains(&bytes.len())
+        || !bytes[..4].eq_ignore_ascii_case(b"<svg")
+        || !(bytes[4] == b'>' || bytes[4].is_ascii_whitespace())
+        || !bytes[bytes.len() - 6..].eq_ignore_ascii_case(b"</svg>")
+        || UNSAFE.is_match(&svg[..bytes.len() - 6])
+    {
+        return None;
+    }
+    Some(svg.to_owned())
+}
+
+pub(crate) fn inject_rendered_mermaid_svgs(html: &str, svgs: &[Option<String>]) -> String {
+    // The renderer escapes all code text, so a literal '<' must start the closing tags.
+    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"<div class="md-mermaid"(?: data-source-line="[0-9]+")?><pre><code>[^<]*</code></pre></div>"#,
+        )
+        .expect("constant Mermaid block pattern")
+    });
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0;
+    let mut remaining = MAX_EXPORT_TOTAL_SVG_BYTES;
+    for (block, raw) in BLOCK.find_iter(html).zip(svgs) {
+        let Some(svg) = raw.as_deref().and_then(sanitize_export_svg) else {
+            continue;
+        };
+        if svg.len() > remaining {
+            continue;
+        }
+        remaining -= svg.len();
+        out.push_str(&html[cursor..block.start()]);
+        out.push_str(r#"<div class="md-mermaid md-mermaid-rendered">"#);
+        out.push_str(&svg);
+        out.push_str("</div>");
+        cursor = block.end();
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
 /// Builds a standalone, XSS-safe, print-ready HTML document for headless PDF rendering.
 pub fn build_export_html(
     title: &str,
@@ -1454,9 +1522,23 @@ pub fn build_export_html_with_base_dir(
     style: &ExportStyle,
     base_dir: Option<&Path>,
 ) -> Result<String, String> {
+    build_export_html_with_mermaid(title, markdown, style, base_dir, None)
+}
+
+fn build_export_html_with_mermaid(
+    title: &str,
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+    mermaid_svgs: Option<&[Option<String>]>,
+) -> Result<String, String> {
     let css = build_export_css(style, None)?;
     let safe_title = escape_html(title);
     let safe_body = render_markdown_with_base_dir(markdown, base_dir);
+    let safe_body = match mermaid_svgs {
+        Some(svgs) => inject_rendered_mermaid_svgs(&safe_body, svgs),
+        None => safe_body,
+    };
 
     Ok(format!(
         r#"<!DOCTYPE html>
@@ -1488,7 +1570,27 @@ pub fn export_markdown_to_html_with_base_dir(
     output_path: &Path,
     allow_replace: bool,
 ) -> Result<(), String> {
-    let html = build_export_html_with_base_dir(title, markdown, style, base_dir)?;
+    export_markdown_to_html_with_mermaid(
+        title,
+        markdown,
+        style,
+        base_dir,
+        output_path,
+        allow_replace,
+        None,
+    )
+}
+
+pub(crate) fn export_markdown_to_html_with_mermaid(
+    title: &str,
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+    output_path: &Path,
+    allow_replace: bool,
+    mermaid_svgs: Option<&[Option<String>]>,
+) -> Result<(), String> {
+    let html = build_export_html_with_mermaid(title, markdown, style, base_dir, mermaid_svgs)?;
     atomic_write_bytes_with_replace(output_path, html.as_bytes(), allow_replace)
 }
 
@@ -1650,11 +1752,22 @@ pub fn export_markdown_to_pdf_with_base_dir(
     base_dir: Option<&Path>,
     output_path: &Path,
 ) -> Result<(), String> {
+    export_markdown_to_pdf_with_mermaid(title, markdown, style, base_dir, output_path, None)
+}
+
+pub(crate) fn export_markdown_to_pdf_with_mermaid(
+    title: &str,
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+    output_path: &Path,
+    mermaid_svgs: Option<&[Option<String>]>,
+) -> Result<(), String> {
     let browser = discover_browser_binary().ok_or_else(|| {
         "BROWSER_NOT_FOUND: Microsoft Edge or Chrome/Chromium was not found. Use Print (Ctrl+P) and choose Save as PDF instead (white-background export style is applied).".to_string()
     })?;
 
-    let html = build_export_html_with_base_dir(title, markdown, style, base_dir)?;
+    let html = build_export_html_with_mermaid(title, markdown, style, base_dir, mermaid_svgs)?;
 
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2066,6 +2179,53 @@ mod tests {
         assert_eq!(after_missing.active_style().id, DEFAULT_STYLE_ID);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inject_rendered_mermaid_svgs_replaces_valid_and_rejects_xss_svg() {
+        let html = render_markdown_for_export(
+            "```mermaid\nfirst\n```\n\n```mermaid\nA --> B\n```\n\n```mermaid\nthird\n```",
+        );
+        let last =
+            r#"<div class="md-mermaid" data-source-line="15"><pre><code>last</code></pre></div>"#;
+        let svgs = [
+            Some(r#"<svg onload="alert(1)"></svg>"#.into()),
+            Some("<svg><ScRiPt>alert(1)</ScRiPt></svg>".into()),
+            None,
+            Some("  <svg><path/></svg>\n".into()),
+        ];
+        let result = inject_rendered_mermaid_svgs(&format!("{html}{last}"), &svgs);
+        assert!(html.contains("<pre><code>A --&gt; B\n</code></pre>"));
+        assert_eq!(
+            result,
+            format!(
+                r#"{html}<div class="md-mermaid md-mermaid-rendered"><svg><path/></svg></div>"#
+            )
+        );
+    }
+
+    #[test]
+    fn export_svg_rejects_unsafe_content_and_limits_injected_bytes() {
+        for unsafe_content in [
+            "ONCLICK \n= 'bad'",
+            "javascript:",
+            "VbScript:",
+            "data:text/html",
+            "<iframe",
+            "<object",
+            "<embed",
+            "<script",
+            "</script",
+        ] {
+            assert!(sanitize_export_svg(&format!("<svg>{unsafe_content}</svg>")).is_none());
+        }
+        let full = format!("<svg>{}</svg>", "x".repeat(MAX_EXPORT_SVG_BYTES - 11));
+        assert!(sanitize_export_svg(&full.replacen('x', "xx", 1)).is_none());
+        let block = r#"<div class="md-mermaid"><pre><code>source</code></pre></div>"#;
+        let svgs = vec![Some(full); 9];
+        let result = inject_rendered_mermaid_svgs(&block.repeat(9), &svgs);
+        assert_eq!(result.matches("md-mermaid-rendered").count(), 8);
+        assert!(result.ends_with(block));
     }
 
     #[test]

@@ -100,6 +100,7 @@ import {
 } from "./modules/modals.js";
 import {
   initExport,
+  setMermaidExportMode,
   populateExportStyleSelect,
   openExportModal,
   closeExportModal,
@@ -1814,6 +1815,7 @@ function wireModuleHooks() {
     handleSaveAsActive,
     handleSaveAll,
     openExportModal,
+    setMermaidExportMode,
     handlePrintDocument,
     handleCloseTab,
     handleUndo,
