@@ -331,7 +331,11 @@ mod tests {
         let loaded = store.load().expect("should load snapshot");
         assert_eq!(loaded.version, RECOVERY_FORMAT_VERSION);
         assert_eq!(loaded.entries.len(), 2);
-        assert_eq!(loaded.entries[0].path.as_deref(), Some(dirty_path.to_string_lossy().as_ref()));
+        let loaded_path = loaded.entries[0].path.as_deref().expect("saved tab path");
+        assert_eq!(
+            fs::canonicalize(loaded_path).expect("canonicalize recovered path"),
+            fs::canonicalize(&dirty_path).expect("canonicalize fixture path")
+        );
     }
 
     #[test]
