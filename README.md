@@ -2,131 +2,119 @@
 
 # leafmark
 
-**Lightweight cross-platform multi-tab Markdown editor.**
+A multi-tab Markdown editor for Windows 11 and Linux. Write with a live preview, search a folder without opening every file, and export to HTML, PDF or Word.
 
-Built with Rust, Tauri v2, and offline CodeMirror 6 for Windows 11 and Linux. The single Windows binary is roughly 5.5 MB with zero `node_modules` in the frontend.
+## Download
 
-## Key Features
+Choose an x64 build from [GitHub Releases](https://github.com/YukieChen/leafmark/releases). Compare its SHA-256 hash with `SHA256SUMS.txt`.
 
-- **Desktop Menu Bar & Toggleable Compact Toolbar**: Classic desktop menu bar (`File` / `Edit` / `View` / `Settings`) paired with a single-row toolbar that can be hidden via `View → Show Toolbar` or Display Settings for distraction-free writing.
-- **4-Locale Live i18n**: Defaults to **English (`en`)** with built-in **English**, **繁體中文 (`zh-TW`)**, **简体中文 (`zh-CN`)**, and **日本語 (`ja`)**. Switch live from `Settings → Language` or Display Settings; persisted in `preferences.json`.
-- **Multi-Tab Workspace**: Open multiple files, drag and drop to open, deduplicate by canonical path, dirty indicator (`●`) with close confirmation, and middle-click tab closing.
-- **Collapsible Outline (TOC)**: Toggle the H1–H6 heading tree from the toolbar or `View → Outline`, jump directly to sections, and highlight the current heading while skipping `#` comments inside code fences.
-- **Floating Search & Replace**: Draggable dialog supporting current-tab and cross-tab search/replace, case sensitivity, whole word, and regular expressions (`Ctrl+F` / `Ctrl+H` / `Ctrl+Shift+F` / `F3` / `Shift+F3` / `Esc`).
-- **Safe Live Preview & Sync Scroll**: Renders GFM (tables, task lists, strikethrough) via `pulldown-cmark` and sanitizes output strictly with `ammonia` (blocking `<script>`, `on*` handlers, and `javascript:` URLs). Bidirectional line-number anchored synchronized scrolling is enabled by default and can be toggled in the View menu or Display Settings.
-- **Image Paste (`Ctrl+V`) & Drop**: Validates images by magic bytes (PNG / JPEG / GIF / WebP, max 15 MB, rejects SVG and unknown formats), saves them under `./assets/`, and inserts relative Markdown links.
-- **Offline CodeMirror 6 & Formatting Shortcuts**: Bundled locally with 4-space hanging indent on wrapped lines, `1.` ordered list continuation, and `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` formatting shortcuts.
-- **Built-in & Local VS Code Themes**: Includes Leafmark Light, Leafmark Dark, and built-in Bear Theme, plus local `.vsix` / `.json` theme import with matching syntax highlighting colors.
-- **Native PDF, Word (`.docx`) & Single-File HTML Export**: Customizable JSON export styles shared across PDF, printing (isolated from editor/app theme), pure-Rust Microsoft Word `.docx` generation with syntax highlighting and embedded images, and standalone single-file `.html` export with embedded CSS and base64-inlined images.
-- **Desktop Integration & Atomic Saves**: Single-instance CLI file opening, external modification/deletion detection with save-conflict protection, recent files history (15 entries), optional session restore, and UTF-8 atomic writes preserving LF / CRLF line endings via temp file + `sync_all()` + atomic rename.
-- **Crash Recovery**: Unsaved dirty drafts are debounced and atomically backed up to `leafmark-data/recovery/recovery.json` (20 MB per-tab / 50 MB total cap, non-blocking background I/O). On restart after an unexpected exit, drafts are restored as dirty tabs and the file is cleared once all tabs are saved or the app closes cleanly.
-- **Large-File Protection**:
-  - **2 MB – 20 MB (Large-File Edit Mode)**: Stays editable with word wrap while pausing live preview, syntax highlighting, and auto-outline (manual preview refresh available). Undo/Redo uses CodeMirror 6's native per-tab incremental history.
-  - **> 20 MB (Read-Only Chunked Viewer)**: Loads 2 MB chunks on demand with pagination, jump-to-chunk, selection/copy, and word wrap—preventing edits, saves, or memory spikes.
-- **Portable Mode & Window Memory**: Stores all data under `leafmark-data/` next to the executable (falling back to OS config dirs if read-only) and remembers window size/position with multi-monitor bounds protection.
+- **Windows:** Run `leafmark-*-windows-x64.exe` directly or extract `leafmark-*-windows-x64-portable.zip` and run `leafmark.exe`.
+- **Linux:** Extract `leafmark-*-linux-x64.tar.gz` and run `./leafmark` inside the extracted directory.
 
-## Download & Installation
+## Writing and editing
 
-Download prebuilt binaries from [GitHub Releases](https://github.com/YukieChen/leafmark/releases):
+- **Focus Mode (Zen):** Choose **View → Focus Mode** or press `F11` to hide menus, toolbars, tabs, sidebars and the status bar. Press `Esc` or `F11` to exit, or hover over the upper-right exit button and click it.
+- **Undo and redo:** CodeMirror 6 keeps a separate incremental edit history for each tab. Switching tabs preserves that history.
+- **Automatic pairs:** Brackets (`()`, `[]`, `{}`), double quotes (`""`) and backticks (`` ` ``) close automatically and wrap selections. Type a matching closer to skip over it, or press `Backspace` inside an empty pair to remove both characters. Quotes and backticks respect backslash escapes, and the third backtick in a code fence stays unpaired. Pairing works with multiple cursors and pauses during IME composition and in read-only tabs.
+- **Lists:** `Enter` continues bullets and tasks. In ordered lists, it increments `1.` or `1)` and renumbers following siblings without changing nested items. Press `Enter` on an empty item to exit.
+- **Writing aids:** The status bar counts CJK characters and Latin words and estimates reading time at 250 units per minute. **View → Spell Check** remembers your choice.
+- **Source files:** Open a file with **All Files** or drop it into the window. Non-Markdown tabs hide the preview and outline. Bundled CodeMirror highlighting covers Python (`.py`), Rust (`.rs`), JavaScript (`.js`, `.mjs`, `.cjs`), JSON (`.json`), HTML (`.html`, `.htm`) and CSS (`.css`).
 
-- **Windows (x64)**:
-  - `leafmark-*-windows-x64.exe` — standalone executable
-  - `leafmark-*-windows-x64-portable.zip` — archive with `leafmark.exe`, `LICENSE`, `THIRD_PARTY_LICENSES.md`, `README.md`, and `README.zh-TW.md`
-- **Linux (x64)**:
-  - `leafmark-*-linux-x64.tar.gz` — extract and run `leafmark`
-- **Checksum Verification**: Every release includes `SHA256SUMS.txt`. Verify with `sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash`.
+## Markdown preview
 
-> **Windows SmartScreen Note**: leafmark is free open-source software without a commercial code-signing certificate. If Windows SmartScreen warns on first launch, verify the SHA-256 checksum, then choose **More info → Run anyway**.
+New tabs and `.md`, `.markdown`, `.mdown`, `.mkd` and `.mdx` files use Markdown mode. Choose editor only, split preview or preview only. In split view, scrolling can sync in either direction. Use the outline to jump to H1–H6 headings.
 
-## Portable Data Directory Structure
+The preview supports tables, task lists, strikethrough, highlighted code blocks, footnotes, collapsible YAML frontmatter and GitHub-style alerts (Note, Tip, Important, Warning, Caution). Rust parses Markdown with `pulldown-cmark` and sanitizes the HTML with `ammonia`.
 
-By default, leafmark creates and uses `leafmark-data/` alongside the executable:
+| Write | Offline preview |
+| --- | --- |
+| `$...$` or `$$...$$` | KaTeX renders inline or display math with `trust: false`. |
+| A fenced block starting with ```` ```mermaid ```` | Mermaid renders the diagram with `securityLevel: "strict"`. |
 
-```text
-leafmark-data/
-├── preferences.json        # Window geometry, preferences, recent files, and session state
-├── themes/
-│   └── themes.json         # Installed themes and active theme selection
-├── export-styles/
-│   └── *.json              # Custom PDF / DOCX export style profiles
-├── export-state.json       # Active export style selection and state
-└── recovery/
-    └── recovery.json       # Crash-recovery draft backup (auto-cleared on clean exit or all-clean save)
-```
+Both renderers ship with the app. Each loads only when needed. Ordinary Markdown loads neither library at startup.
 
-If the executable resides in a read-only directory, leafmark automatically falls back to the OS user config directory (`%APPDATA%\leafmark` on Windows, `~/.config/leafmark` on Linux).
+**Images:** Save the document first, then paste or drop a PNG, JPEG, GIF or WebP image (up to 15 MiB). leafmark saves it in `assets/` beside the document and inserts a relative link. The preview loads local images through `leafmark-asset`. After **Save As** to another directory, check the status bar for a warning about relative images. The images stay in the original directory.
 
-## Keyboard Shortcuts
+## Workspace and search
 
-| Shortcut / Action | Description |
-| :--- | :--- |
-| `Ctrl+N` | New tab |
-| `Ctrl+O` | Open file(s) |
-| `Ctrl+S` | Save current tab |
-| `Ctrl+Shift+S` | Save as |
-| `Ctrl+Alt+S` | Save all tabs |
-| `Ctrl+W` | Close current tab |
-| Middle-click tab | Close tab |
-| `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` | Bold / Italic / Inline Code / Insert Link |
-| `Ctrl+F` | Find (current tab) |
-| `Ctrl+H` | Find and replace (focus replace field) |
-| `Ctrl+Shift+F` | Find across all open tabs |
-| `F3` / `Shift+F3` | Next / previous search match |
-| `Esc` | Close floating search dialog, modal, or submenu |
-| `Ctrl+G` (or click `Ln X, Col Y`) | Go to line |
-| Click `LF` / `CRLF` in status bar | Toggle line ending for current tab |
-| `Ctrl+V` (clipboard image) | Save image to `./assets/` and insert Markdown link |
-| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Undo / Redo |
-| `Ctrl+P` | Print (PDF / DOCX / HTML export available via `File → Export PDF… / Export DOCX… / Export HTML…`) |
-| `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel` | Zoom in / Zoom out / Reset zoom |
-| `Enter` | Continue list (press again on empty item to exit) |
-| `Tab` / `Shift+Tab` | Indent / Outdent |
+**File → Open Folder…** opens a collapsible folder sidebar. `Ctrl+E` searches open tabs and folder files by name or path. Below 760 px, the folder and outline sidebars hide automatically.
 
-## Build from Source
+Drag tabs to reorder them. Middle-click to close one. Right-click to close other tabs or tabs to the right, copy a file path or reveal the file in the file manager. A `●` marks unsaved changes; closing the tab prompts you to save or discard them.
 
-### Windows (x64)
+The search panel supports case sensitivity, whole words and regular expressions.
 
-Requirements:
-- Rust stable (MSVC toolchain)
-- WebView2 Runtime (built into Windows 11; install Evergreen Runtime on Windows 10)
+| Scope | How to use it |
+| --- | --- |
+| **Current Tab** | `Ctrl+F` searches the active tab. Replace one match or all matches. |
+| **All Tabs** | `Ctrl+Shift+F` searches all open tabs. Replace one match or all matches across editable tabs. |
+| **Opened Folder** | Open a folder, press `Ctrl+F`, then select **Opened Folder**. Find in Folder includes unopened files and prefers unsaved edits over disk copies. Search only, no replacement. Close the panel to cancel. Results open only within the selected folder. |
 
-```powershell
-cd src-tauri
-cargo test
-cargo build --release
-```
+The folder scan includes `.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`, `.txt`, `.json`, `.yaml`, `.yml` and `.toml`. Folder search skips files over 2 MiB and returns up to 1,000 matches. To search other source files, open them and use **All Tabs**.
 
-Binary output: `src-tauri/target/release/leafmark.exe`.
+## Themes and languages
 
-### Linux (Ubuntu / Debian)
+- **Settings → Theme Manager…** Choose Leafmark Light, Leafmark Dark or Bear Theme (`builtin-bear`). Import a local VS Code color theme from `.vsix`, `.json` or `.jsonc`. No network connection or Marketplace download is required.
+- **Settings → Language** switches the interface immediately and saves your choice: English (`en`, default), Traditional Chinese (`zh-TW`), Simplified Chinese (`zh-CN`) or Japanese (`ja`).
 
-Install system dependencies:
+## Export and print
+
+| File menu | Output |
+| --- | --- |
+| **File → Export HTML…** | A standalone `.html` file with embedded CSS and supported local images inlined as Base64. |
+| **File → Export PDF…** | Custom print styles and separate body and code fonts. Direct export needs a local browser such as Edge or Chrome on Windows, or Chromium or Chrome on Linux. Alternatively, press `Ctrl+P` and choose **Save as PDF** if available. |
+| **File → Export DOCX…** | Rust generates `.docx` with embedded images, syntax-highlighted code, YAML frontmatter, GFM alerts and superscript footnote references with notes at the end. Ordered lists preserve starting numbers other than 1, including nested lists. |
+
+KaTeX and Mermaid run in the preview only. Exports retain math and diagram source as text. DOCX keeps inline math in the paragraph and centers standalone display math rather than creating Word equations.
+
+## Files and recovery
+
+- **Saving:** UTF-8 saves preserve LF or CRLF. leafmark checks for external changes, writes and syncs a temporary file in the same directory, then atomically replaces the original.
+- **Over 2 MiB through 20 MiB:** Editing and saving stay available. Syntax highlighting, live preview and automatic outline updates pause. Refresh the Markdown preview manually.
+- **Over 20 MiB:** A read-only viewer loads 2 MiB chunks on demand. You can navigate and copy text, but not edit, replace or save.
+- **Portable data:** Preferences, themes, export styles and recovery drafts live in `leafmark-data/` beside the executable, falling back to the user configuration directory if needed. Session restore is optional. After a crash, leafmark restores backed-up drafts from `recovery/recovery.json` as unsaved tabs (20 MiB per tab, 50 MiB total).
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+W` | New tab / open files / close tab |
+| `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Alt+S` | Save / save as / save all |
+| `Ctrl+E` / `Ctrl+G` | Quick Open / go to line |
+| `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+B` / `Ctrl+I` / `` Ctrl+` `` / `Ctrl+K` | Bold / italic / inline code / insert link |
+| `Ctrl+V` | Paste text or a clipboard image |
+| `Enter` / `Tab` / `Shift+Tab` | Continue or exit a list / insert two spaces / outdent |
+| `Ctrl+F` / `Ctrl+H` / `Ctrl+Shift+F` | Find in current tab / focus replacement field / find in all open tabs |
+| `F3` / `Shift+F3` | Next / previous match |
+| `F11` / `Esc` | Toggle Focus Mode / dismiss the active panel or exit Focus Mode |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel` | Zoom in / zoom out / reset / zoom with the mouse wheel |
+| `Ctrl+P` | Print |
+
+## Build from source
+
+Tauri v2 packages the HTML, CSS and JavaScript in `frontend/` directly. No Node.js build step is required. Use stable Rust.
+
+**Windows:** Use the MSVC toolchain and WebView2 Runtime.
+
+**Linux (Ubuntu/Debian):** Install the build dependencies:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev \
-  build-essential \
-  curl \
-  wget \
-  file \
-  libxdo-dev \
-  libssl-dev \
-  libayatana-appindicator3-dev \
-  librsvg2-dev \
-  pkg-config
+sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
 ```
 
-Test and build:
+**Both platforms:** From the repository root, run:
 
-```bash
+```sh
 cd src-tauri
+cargo check
 cargo test
 cargo build --release
 ```
 
-Binary output: `src-tauri/target/release/leafmark`.
+Output: `src-tauri/target/release/leafmark.exe` (Windows) or `src-tauri/target/release/leafmark` (Linux).
 
 ## License
 
-Released under the [MIT License](LICENSE). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party dependency licenses.
+[MIT](LICENSE) · [Third-party licenses](THIRD_PARTY_LICENSES.md)

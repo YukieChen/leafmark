@@ -1,138 +1,120 @@
-[English](./README.md) | **繁體中文**
+[English](README.md) | **繁體中文**
 
 # leafmark
 
-**Lightweight cross-platform multi-tab Markdown editor.**
+leafmark 是一款適用於 Windows 11 和 Linux 的多頁籤 Markdown 編輯器。你可以一邊寫作一邊預覽，不必逐一開檔就能搜尋整個資料夾，還能將文件匯出為 HTML、PDF 或 Word。
 
-輕量、跨平台（Windows 11 / Linux）的多頁籤 Markdown 編輯器，使用 Rust + Tauri v2 與離線 CodeMirror 6，Windows 單檔執行檔約 5.5 MB，前端零 `node_modules`。
+## 下載
 
-## 核心特色
+從 [GitHub Releases](https://github.com/YukieChen/leafmark/releases) 下載對應平台的 x64 版本，並比對下載檔案的 SHA-256 雜湊值是否與 `SHA256SUMS.txt` 中的紀錄一致。
 
-- **頂部選單列與可開關精簡工具列**：提供經典桌面選單列（`檔案（File）` / `編輯（Edit）` / `檢視（View）` / `設定（Settings）`）與單行精簡工具列，並可透過 `檢視（View）→ 顯示工具列` 或顯示設定隱藏／顯示工具列以最大化編輯空間。
-- **四語系即時切換（i18n）**：預設使用 **English (`en`)**，內建 **English**、**繁體中文 (`zh-TW`)**、**简体中文 (`zh-CN`)**、**日本語 (`ja`)** 四語字典；可透過 `設定（Settings）→ 語言（Language）` 或顯示設定（Display Settings）即時切換並持久化至 `preferences.json`。
-- **多頁籤管理**：支援多檔編輯、拖放開檔、同路徑防重複開啟、未存變更（`●`）關閉確認與滑鼠中鍵關閉頁籤。
-- **可收合 Markdown 大綱目錄（Outline / TOC）**：點選工具列右側「大綱」按鈕（或頂部選單列「檢視（View）→ 大綱」）即可在左側展開／收合 H1–H6 標題樹，點擊跳轉並同步高亮目前章節（自動跳過程式碼區塊內的 `#` 註解，開關狀態會持久化）。
-- **獨立可拖曳搜尋與取代浮動對話框**：支援單頁籤與跨全部已開啟頁籤搜尋／取代、區分大小寫、全字匹配與正規表達式（`Ctrl+F`／`Ctrl+H`／`Ctrl+Shift+F`／`F3`／`Shift+F3`／`Esc`）。
-- **即時安全預覽與同步捲動**：以 `pulldown-cmark` 渲染 GFM（表格、任務清單、刪除線），並透過 `ammonia` 嚴格過濾 HTML／XSS（阻斷 `<script>`、`on*` 事件與 `javascript:` URL）。支援雙向行號錨點精準同步捲動（預設開啟，可於頂部選單列「檢視（View）→ 同步捲動」或顯示設定切換並持久化）。
-- **圖片截圖貼上（`Ctrl+V`）與拖放插入**：自動以 magic bytes 驗證格式（PNG / JPEG / GIF / WebP，拒絕 SVG 與未知格式，單張上限 15 MB），存至 `./assets/` 並插入相對路徑 `![](assets/...)`（未存檔頁籤須先存檔）；預覽、列印與 PDF 匯出皆可安全渲染。
-- **離線 CodeMirror 6 編輯器與 Markdown 快捷鍵**：單檔離線打包，支援自動折行第 2 行懸掛縮排 4 空白、固定 `1.` 有序清單延續，以及 `Ctrl+B`（粗體）、`Ctrl+I`（斜體）、``Ctrl+` ``（行內程式碼）、`Ctrl+K`（插入連結）快捷鍵。
-- **主題與語法高亮**：內建 Leafmark Light、Leafmark Dark 與 Bear Theme，並支援本機匯入 VS Code 相容 `.vsix` / `.json` 主題與對應語法高亮配色。
-- **PDF / Word（`.docx`）/ 單檔 HTML 匯出與列印隔離**：內建多組可自訂 JSON 匯出樣式；支援原生純 Rust 生成 Microsoft Word `.docx`（免安裝 Word／Pandoc，共用樣式、語法高亮與圖片內嵌）、獨立單檔 `.html`（內嵌樣式 CSS 與 Base64 圖片）以及 PDF 匯出，列印時與編輯器／視窗主題隔離，確保輸出一致。
-- **桌面整合與檔案安全**：支援命令列開檔與單實例（Single Instance）、外部檔案修改／刪除偵測與存檔衝突保護（涵蓋單檔與全部存檔）、近期開啟檔案（15 筆）與可選啟動還原上次頁籤（Session Restore）。
-- **異常崩潰自動草稿備份與重啟復原**：編輯未存草稿會以背景防抖方式原子寫入 `leafmark-data/recovery/recovery.json`（單頁籤上限 20 MB、總上限 50 MB，不阻塞 UI）；若程式異常關閉或斷電，下次啟動自動還原為未存草稿並提示筆數，正常存檔或正常關閉後自動清除。
-- **原子存檔**：UTF-8、保留原檔 LF / CRLF 換行符，寫入同目錄暫存檔並 `sync_all()` 後原子替換。
-- **綠色可攜模式**：所有設定與主題預設存放於執行檔同目錄的 `leafmark-data/`，可隨身帶著走。
-- **記憶視窗狀態**：記住視窗位置與大小，並包含多螢幕座標邊界防護。
+- **Windows**：直接執行 `leafmark-*-windows-x64.exe`，或將 `leafmark-*-windows-x64-portable.zip` 解壓縮後執行 `leafmark.exe`。
+- **Linux**：解壓縮 `leafmark-*-linux-x64.tar.gz`，進入解壓縮後的目錄執行 `./leafmark`。
 
-## 大檔保護與唯讀模式
+## 寫作與編輯
 
-為避免開啟大型 Markdown 或 log 檔時造成介面卡頓或記憶體暴增，leafmark 內建兩段式保護機制：
+- **專注模式（Zen）**：選擇「**檢視 → 專注模式**」或按 `F11`，即可隱藏選單、工具列、頁籤、側欄和狀態列。按 `Esc` 或 `F11` 即可退出，也可以將滑鼠指標移到右上角，按一下出現的退出按鈕。
+- **復原與重做**：CodeMirror 6 會為每個頁籤分別記錄每次編輯的差異，切換頁籤後仍會保留編輯紀錄。
+- **自動配對**：輸入括號（`()`、`[]`、`{}`）、雙引號（`""`）或反引號（`` ` ``）時，編輯器會自動補上另一半。若已選取文字，則會用成對符號將文字括起來。輸入與游標右側相同的結尾符號可直接跳過它。若成對符號之間沒有內容，在兩者之間按 `Backspace` 即可一併刪除。雙引號和反引號可用反斜線跳脫，程式碼區塊開頭的第三個反引號不會自動配對。自動配對支援多游標，使用輸入法組字時或在唯讀頁籤中則會暫停。
+- **清單**：按 `Enter` 可接續項目符號清單或任務清單。在編號清單中，編輯器會依 `1.` 或 `1)` 的格式遞增編號，並重新編排後續同層項目的編號，不影響巢狀項目。在空白項目上按 `Enter` 即可結束清單。
+- **寫作輔助**：狀態列會統計中日韓文字的字數和拉丁字母拼寫的單字數，並以每分鐘 250 字或詞估算閱讀時間。「**檢視 → 拼字檢查**」會記住你的設定。
+- **原始碼檔案**：開檔時選擇「**所有檔案**」，或將檔案拖入視窗。非 Markdown 頁籤會隱藏預覽和大綱。內建的 CodeMirror 提供下列語言的語法醒目提示：Python（`.py`）、Rust（`.rs`）、JavaScript（`.js`、`.mjs`、`.cjs`）、JSON（`.json`）、HTML（`.html`、`.htm`）和 CSS（`.css`）。
 
-- **2 MB ～ 20 MB（大檔編輯模式）**：可正常編輯與存檔，並保留自動折行；系統會自動暫停即時預覽、語法高亮與自動大綱（可手動點選「手動更新預覽」單次渲染）。Undo/Redo 採用 CodeMirror 6 原生各頁籤獨立的增量歷史。
-- **超過 20 MB（唯讀分段檢視）**：不將整份檔案讀入記憶體，改以 **每段 2 MB** 的方式分段載入檢視；支援翻頁、頁碼跳轉、選取複製與自動折行，**不允許編輯、取代、存檔或另存新檔**，防止誤改大型檔案。
+## Markdown 預覽
 
-## 下載與安裝（綠色免安裝）
+新頁籤和副檔名為 `.md`、`.markdown`、`.mdown`、`.mkd` 或 `.mdx` 的檔案都使用 Markdown 模式。你可以只顯示編輯區、並排顯示編輯區與預覽，或只顯示預覽。並排顯示時，兩側可雙向同步捲動。點選大綱中的標題即可跳至對應的 H1–H6 標題。
 
-請前往 [GitHub Releases](https://github.com/YukieChen/leafmark/releases) 下載對應平台版本：
+預覽支援表格、任務清單、刪除線、程式碼區塊語法醒目提示、註腳、可收合的 YAML 檔頭（frontmatter）和 GitHub 風格的提示區塊（Note、Tip、Important、Warning、Caution）。Rust 後端使用 `pulldown-cmark` 解析 Markdown，再以 `ammonia` 淨化 HTML。
 
-- **Windows（x64）**：
-  - `leafmark-*-windows-x64.exe`：單檔直接執行
-  - `leafmark-*-windows-x64-portable.zip`：解壓後內含 `leafmark.exe`、`LICENSE`、`THIRD_PARTY_LICENSES.md`、`README.md` 與 `README.zh-TW.md`
-- **Linux（x64）**：
-  - `leafmark-*-linux-x64.tar.gz`：解壓後執行 `leafmark`
-- **雜湊驗證**：各 Release 皆附帶 `SHA256SUMS.txt`，下載後可用 `sha256sum -c SHA256SUMS.txt` 或 PowerShell `Get-FileHash` 驗證完整性。
+| 寫法 | 離線預覽 |
+| --- | --- |
+| `$...$` 或 `$$...$$` | KaTeX 以 `trust: false` 分別呈現行內或獨立成行的數學公式。 |
+| 以 ```` ```mermaid ```` 開頭的程式碼區塊 | Mermaid 以 `securityLevel: "strict"` 繪製圖表。 |
 
-> **Windows SmartScreen 提示**：本專案為免費開源軟體，尚未購置商用程式碼簽章憑證。Windows 首次執行時可能跳出 SmartScreen 警告，請確認檔案雜湊無誤後，點選「其他資訊」→「仍要執行」。
+leafmark 內建這兩套工具，只有在需要時才載入對應的工具。若啟動時開啟的是一般 Markdown 文件，兩者都不會載入。
 
-## 綠色軟體目錄結構
+**圖片**：請先儲存文件，再貼上或拖入 PNG、JPEG、GIF 或 WebP 圖片（每張上限 15 MiB）。leafmark 會將圖片存入文件所在目錄下的 `assets/`，並插入相對路徑連結。預覽透過 `leafmark-asset` 載入本機圖片。若使用「**另存新檔**」將文件存到其他目錄，請留意狀態列中關於圖片相對路徑的警告。圖片仍留在原目錄。
 
-執行時預設在執行檔所在目錄建立並使用 `leafmark-data/`：
+## 工作區與搜尋
 
-```text
-leafmark-data/
-├── preferences.json        # 視窗位置／大小、偏好設定、近期檔案與上次頁籤狀態
-├── themes/
-│   └── themes.json         # 已安裝主題與目前啟用主題
-├── export-styles/
-│   └── *.json              # 自訂 PDF / DOCX 匯出樣式定義
-├── export-state.json       # 匯出樣式選擇與狀態
-└── recovery/
-    └── recovery.json       # 異常崩潰自動草稿備份（全部存檔或正常關閉時自動清除）
-```
+選擇「**檔案 → 開啟資料夾…**」即可開啟可收合的資料夾側欄。按 `Ctrl+E` 可依檔名或路徑搜尋已開啟的頁籤和資料夾內的檔案。視窗寬度小於 760 px 時，資料夾和大綱側欄會自動隱藏。
 
-若執行檔位於唯讀目錄（例如受權限限制的系統資料夾），程式會自動 fallback 至作業系統使用者設定目錄（Windows 為 `%APPDATA%\leafmark`、Linux 為 `~/.config/leafmark`），確保功能正常運作。
+拖曳頁籤可調整順序，按滑鼠中鍵可關閉頁籤。按右鍵可關閉其他頁籤或右側的頁籤、複製檔案路徑，或在檔案管理員中顯示檔案。`●` 表示有尚未儲存的變更，關閉頁籤時會詢問你要儲存還是捨棄變更。
 
-## 常用快捷鍵與操作
+搜尋面板支援區分大小寫、全字匹配和正規表示式。
 
-| 快捷鍵 / 操作 | 功能 |
-| :--- | :--- |
-| `Ctrl+N` | 新增頁籤 |
-| `Ctrl+O` | 開啟檔案 |
-| `Ctrl+S` | 儲存目前頁籤 |
-| `Ctrl+Shift+S` | 另存新檔 |
-| `Ctrl+Alt+S` | 全部存檔 |
-| `Ctrl+W` | 關閉目前頁籤 |
-| 頁籤列按滑鼠中鍵 | 關閉頁籤 |
-| `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` | 粗體 / 斜體 / 行內程式碼 / 插入連結 |
-| `Ctrl+F` | 開啟浮動搜尋對話框（目前頁籤） |
-| `Ctrl+H` | 開啟浮動搜尋對話框並聚焦取代欄 |
-| `Ctrl+Shift+F` | 開啟浮動搜尋對話框（跨所有已開啟頁籤） |
-| `F3` / `Shift+F3` | 跳至下一筆 / 上一筆搜尋結果 |
-| `Esc` | 關閉浮動搜尋對話框／彈窗／近期檔案選單 |
-| `Ctrl+G`（或點擊狀態列 `Ln X, Col Y`） | 跳至指定行號 |
-| 點擊狀態列 `LF` / `CRLF` | 切換目前頁籤換行符 |
-| `Ctrl+V`（剪貼簿含圖片） | 存至 `./assets/` 並插入 Markdown 圖片語法 |
-| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | 復原 / 重做 |
-| `Ctrl+P` | 列印（PDF / DOCX / HTML 匯出與樣式設定則由頂部選單列「檔案（File）→ 匯出 PDF… / 匯出 DOCX… / 匯出 HTML…」開啟） |
-| `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+滾輪` | 放大 / 縮小 / 重設縮放 |
-| `Enter` | 延續清單（空白項目再按一次取消） |
-| `Tab` / `Shift+Tab` | 縮排 / 反縮排 |
+| 搜尋範圍 | 使用方式 |
+| --- | --- |
+| **目前頁籤** | 按 `Ctrl+F` 搜尋目前頁籤。可取代單筆或全部相符的內容。 |
+| **全部頁籤** | 按 `Ctrl+Shift+F` 搜尋所有已開啟的頁籤。你可以取代單筆，或一次取代所有可編輯頁籤中的相符內容。 |
+| **已開啟的資料夾** | 開啟資料夾後，按 `Ctrl+F`，再選擇「**已開啟的資料夾**」。搜尋範圍包含尚未開啟的檔案。若有未儲存的變更，會優先搜尋編輯中的內容，而非磁碟上的版本。此範圍只能搜尋，不能取代。關閉面板即可取消搜尋。從搜尋結果只能開啟所選資料夾內的檔案。 |
+
+資料夾搜尋會掃描 `.md`、`.markdown`、`.mdown`、`.mkd`、`.mdx`、`.txt`、`.json`、`.yaml`、`.yml` 和 `.toml` 檔案，略過超過 2 MiB 的檔案，最多顯示 1,000 筆相符結果。若要搜尋其他原始碼檔案，請先開啟檔案，再選擇「**全部頁籤**」。
+
+## 主題與語言
+
+- **設定 → 主題管理…**：可選用 Leafmark Light、Leafmark Dark 或 Bear Theme（`builtin-bear`），也可從本機的 `.vsix`、`.json` 或 `.jsonc` 檔案匯入 VS Code 色彩主題。無須連上網路或從 Marketplace 下載。
+- **設定 → 語言**：立即切換介面語言並記住你的選擇。可選用英文（`en`，預設）、繁體中文（`zh-TW`）、簡體中文（`zh-CN`）或日文（`ja`）。
+
+## 匯出與列印
+
+| 檔案選單 | 輸出內容 |
+| --- | --- |
+| **檔案 → 匯出 HTML…** | 產生單一 `.html` 檔案，內嵌 CSS，並以 Base64 格式內嵌支援的本機圖片。 |
+| **檔案 → 匯出 PDF…** | 可自訂列印樣式，並分別設定內文和程式碼字型。直接匯出需使用本機瀏覽器，例如 Windows 上的 Edge 或 Chrome，或 Linux 上的 Chromium 或 Chrome。也可按 `Ctrl+P`，若列印對話方塊提供「**另存為 PDF**」選項，即可選用。 |
+| **檔案 → 匯出 DOCX…** | Rust 產生的 `.docx` 檔案包含內嵌圖片、具語法醒目提示的程式碼、YAML 檔頭和 GFM 提示區塊。註腳編號以上標顯示，註腳內容列於文末。編號清單即使不從 1 開始，也會保留原本的起始編號，巢狀清單亦同。 |
+
+KaTeX 和 Mermaid 只在預覽中執行。匯出時，公式和圖表的原始碼會以純文字保留。DOCX 會將行內公式留在段落中，將獨立成行的公式置中，不會轉換成 Word 方程式。
+
+## 檔案與復原
+
+- **存檔**：以 UTF-8 儲存，並保留原有的 LF 或 CRLF 換行格式。leafmark 會先檢查檔案是否遭外部程式修改，再將內容寫入同一目錄下的暫存檔並同步至磁碟，最後以原子操作替換原檔。
+- **超過 2 MiB，且不超過 20 MiB**：仍可編輯和存檔，但會暫停語法醒目提示、即時預覽和大綱自動更新。你可以手動更新 Markdown 預覽。
+- **超過 20 MiB**：唯讀檢視器會視需要分段載入檔案，每段 2 MiB。你可以瀏覽和複製文字，但無法編輯、取代或存檔。
+- **可攜式資料**：偏好設定、主題、匯出樣式和備份草稿預設存放在執行檔所在目錄下的 `leafmark-data/`，必要時會改用使用者設定目錄。你可以選擇是否在啟動時還原上次的工作階段。若程式異常終止，leafmark 會從 `recovery/recovery.json` 還原備份草稿，並以未儲存的頁籤開啟（每個頁籤上限 20 MiB，合計上限 50 MiB）。
+
+## 鍵盤快捷鍵
+
+| 快捷鍵 | 功能 |
+| --- | --- |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+W` | 新增頁籤 / 開啟檔案 / 關閉頁籤 |
+| `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Alt+S` | 存檔 / 另存新檔 / 全部存檔 |
+| `Ctrl+E` / `Ctrl+G` | 快速開啟 / 跳至指定行 |
+| `Ctrl+Z` / `Ctrl+Y` 或 `Ctrl+Shift+Z` | 復原 / 重做 |
+| `Ctrl+B` / `Ctrl+I` / `` Ctrl+` `` / `Ctrl+K` | 粗體 / 斜體 / 行內程式碼 / 插入連結 |
+| `Ctrl+V` | 貼上文字或剪貼簿中的圖片 |
+| `Enter` / `Tab` / `Shift+Tab` | 接續或結束清單 / 插入兩個空格 / 減少縮排 |
+| `Ctrl+F` / `Ctrl+H` / `Ctrl+Shift+F` | 搜尋目前頁籤 / 將游標移至取代欄位 / 搜尋所有已開啟的頁籤 |
+| `F3` / `Shift+F3` | 下一筆 / 上一筆搜尋結果 |
+| `F11` / `Esc` | 切換專注模式 / 關閉目前的面板或退出專注模式 |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel` | 放大 / 縮小 / 重設縮放比例 / 使用滑鼠滾輪縮放 |
+| `Ctrl+P` | 列印 |
 
 ## 從原始碼建置
 
-### Windows（x64）
+Tauri v2 直接打包 `frontend/` 中的 HTML、CSS 和 JavaScript，無須透過 Node.js 建置。請使用穩定版 Rust。
 
-需求：
-- Rust stable（MSVC toolchain）
-- Windows 11 內建 WebView2（Windows 10 請安裝 Evergreen Runtime）
+**Windows**：請使用 MSVC 工具鏈和 WebView2 Runtime。
 
-```powershell
-cd src-tauri
-cargo test
-cargo build --release
-```
-
-建置產物位於 `src-tauri/target/release/leafmark.exe`。
-
-### Linux（Ubuntu / Debian）
-
-安裝系統相依套件：
+**Linux（Ubuntu/Debian）**：安裝建置所需的相依套件：
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev \
-  build-essential \
-  curl \
-  wget \
-  file \
-  libxdo-dev \
-  libssl-dev \
-  libayatana-appindicator3-dev \
-  librsvg2-dev \
-  pkg-config
+sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
 ```
 
-編譯與測試：
+**兩個平台皆適用**：在專案根目錄執行：
 
-```bash
+```sh
 cd src-tauri
+cargo check
 cargo test
 cargo build --release
 ```
 
-建置產物位於 `src-tauri/target/release/leafmark`。
+建置完成後，執行檔位於 `src-tauri/target/release/leafmark.exe`（Windows）或 `src-tauri/target/release/leafmark`（Linux）。
 
 ## 授權條款
 
-本專案採用 [MIT License](LICENSE)。第三方相依元件授權詳見 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+[MIT](LICENSE) · [第三方授權條款](THIRD_PARTY_LICENSES.md)
