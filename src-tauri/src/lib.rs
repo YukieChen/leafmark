@@ -861,11 +861,6 @@ fn render_markdown(
 }
 
 #[tauri::command]
-fn extract_markdown_outline(markdown: String) -> Vec<OutlineHeading> {
-    extract_outline(&markdown)
-}
-
-#[tauri::command]
 fn save_clipboard_image(
     tab_id: u64,
     data_base64: String,
@@ -1700,7 +1695,6 @@ pub fn run() {
             replace_single,
             replace_all_documents,
             render_markdown,
-            extract_markdown_outline,
             save_clipboard_image,
             import_dropped_image,
             pick_open_files,

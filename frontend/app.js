@@ -874,8 +874,8 @@ function handleRedo() {
 
 // ---------- Workspace Actions ----------
 
-async function handleNewTab() {
-  await flushPendingEdit();
+export async function handleNewTab() {
+  if (!(await flushPendingEdit())) return;
   try {
     const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("new_tab");
@@ -889,9 +889,9 @@ async function handleNewTab() {
   }
 }
 
-async function openFilePaths(paths) {
+export async function openFilePaths(paths) {
   if (!paths || paths.length === 0) return;
-  await flushPendingEdit();
+  if (!(await flushPendingEdit())) return;
   try {
     const seq = ++workspaceMutationSeq;
     const res = await invoke("open_files", { paths });
@@ -1168,8 +1168,8 @@ async function handleSaveAsActive() {
   await saveTabById(active.id, true);
 }
 
-async function handleSaveAll() {
-  await flushPendingEdit();
+export async function handleSaveAll() {
+  if (!(await flushPendingEdit())) return;
   try {
     const seq = ++workspaceMutationSeq;
     const res = await invoke("save_all_tabs");

@@ -10,7 +10,7 @@ const editor = await import("../frontend/modules/editor.js");
 const { dom, state } = await import("../frontend/modules/state.js");
 delete globalThis.document;
 delete globalThis.window;
-const { applyWorkspace } = await import("../frontend/app.js");
+const { applyWorkspace, handleNewTab, handleSaveAll, openFilePaths } = await import("../frontend/app.js");
 
 test("mixed CJK and alphanumeric runs", () => {
   expect(editor.countWordsAndReadingMinutes("a12中文B 𠀀あア한 café! 🚀")).toEqual({
@@ -217,6 +217,19 @@ test("mixed Backspace handles start, pair, emoji, selection and ordinary charact
   expect(view.state.selection.eq(selection)).toBe(true);
 }));
 
+test("paired Backspace leaves an active IME composition untouched", () => withTab(() => {
+  bracketTab("()", [[1]]);
+  const composing = { ...view, composing: true };
+  expect(editor.handleAutoCloseBracketBackspace(composing)).toBe(false);
+  expect(composing.state).toBe(view.state);
+}));
+
+test("mixed Backspace removes the entire joined emoji beside a pair", () => withTab(() => {
+  bracketTab("() 👩‍💻", [[1], [8]]);
+  expect(editor.handleAutoCloseBracketBackspace(view)).toBe(true);
+  expectBracketEdit(" ", [[0, 0], [1, 1]]);
+}));
+
 test("alphanumeric suffixes, unmatched closers and ordinary Backspace fall through", () => withTab(() => {
   bracketTab("aZ9", [[0], [1], [2]]);
   const before = view.state;
@@ -385,6 +398,32 @@ async function withWorkspace(run) {
     Object.assign(state, before);
     delete globalThis.document;
   }
+}
+
+for (const action of [handleSaveAll, handleNewTab, openFilePaths]) {
+  test(`${action.name} stops when the pending edit fails to sync`, () => withTab(() =>
+    withWorkspace(async () => {
+      const tab = { id: 0, content: "old" };
+      state.workspace = { activeTabId: 0, activeTab: tab, tabs: [tab] };
+      state.editDebounceTimer = setTimeout(() => {}, 1000);
+      dom.statusMessage = { classList: { toggle() {} } };
+      const { invoke } = core;
+      const commands = [];
+      core.invoke = async command => {
+        commands.push(command);
+        throw new Error("sync failed");
+      };
+      try {
+        await action(["another.md"]);
+        expect(commands).toEqual(["update_tab_content"]);
+        expect(editor.getEditorText()).toBe("a");
+      } finally {
+        clearTimeout(state.statusClearTimer);
+        clearTimeout(state.editDebounceTimer);
+        core.invoke = invoke;
+      }
+    })
+  ));
 }
 
 test("switching tabs flushes the outgoing live text and updates only its summary", () => withTab(() =>

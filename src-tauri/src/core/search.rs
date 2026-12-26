@@ -69,56 +69,95 @@ fn build_regex(options: &SearchOptions) -> Result<Option<Regex>, String> {
         .map_err(|e| format!("Invalid regular expression: {e}"))
 }
 
-fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
-    let content = &tab.content;
-    let mut line_starts = vec![0usize];
-    for (idx, b) in content.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(idx + 1);
+const MAX_MATCHES_PER_TAB: usize = 5_000;
+const SNIPPET_CHARS: usize = 240;
+
+struct SearchCursor {
+    line: usize,
+    column: usize,
+    utf16: usize,
+}
+
+impl SearchCursor {
+    fn advance(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.utf16 += ch.len_utf16();
+            if ch == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
         }
     }
+}
 
+// Keep the visible part of the match first, then balance the remaining context.
+// All scans here are bounded, even when the line or match spans megabytes.
+fn match_snippet(text: &str, start: usize, end: usize) -> (String, usize, usize) {
+    let mut visible_end = start;
+    let mut budget = SNIPPET_CHARS;
+    for ch in text[start..end].chars().take(SNIPPET_CHARS) {
+        if ch == '\n' {
+            break;
+        }
+        visible_end += ch.len_utf8();
+        budget -= 1;
+    }
+
+    let mut left = text[..start].chars().rev().take_while(|&c| c != '\n');
+    let mut from = start;
+    for ch in left.by_ref().take(budget / 2) {
+        from -= ch.len_utf8();
+        budget -= 1;
+    }
+    let mut to = visible_end;
+    for ch in text[visible_end..].chars().take(budget) {
+        if ch == '\n' {
+            break;
+        }
+        to += ch.len_utf8();
+        budget -= 1;
+    }
+    for ch in left.take(budget) {
+        from -= ch.len_utf8();
+    }
+
+    let offset = text[from..start].encode_utf16().count();
+    let length = text[start..visible_end].encode_utf16().count();
+    (text[from..to].to_owned(), offset, offset + length)
+}
+
+fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
+    let content = &tab.content;
     let mut matches = Vec::new();
     let mut cursor_byte = 0usize;
-    let mut cursor_utf16 = 0usize;
+    let mut cursor = SearchCursor {
+        line: 1,
+        column: 1,
+        utf16: 0,
+    };
 
-    for m in re.find_iter(content) {
+    for m in re.find_iter(content).take(MAX_MATCHES_PER_TAB) {
         let byte_start = m.start();
         let byte_end = m.end();
-
-        let line_idx = line_starts
-            .partition_point(|&start| start <= byte_start)
-            .saturating_sub(1);
-        let line_start = line_starts[line_idx];
-        let line_end = if line_idx + 1 < line_starts.len() {
-            line_starts[line_idx + 1].saturating_sub(1)
-        } else {
-            content.len()
-        };
-
-        let column = content[line_start..byte_start].chars().count() + 1;
-        let line_text = content[line_start..line_end].to_string();
-
-        cursor_utf16 += content[cursor_byte..byte_start].encode_utf16().count();
-        cursor_byte = byte_start;
-        let utf16_start = cursor_utf16;
-        let utf16_end = utf16_start + content[byte_start..byte_end].encode_utf16().count();
-        let line_utf16_start = content[line_start..byte_start].encode_utf16().count();
-        let line_utf16_end = line_utf16_start
-            + content[byte_start..byte_end.min(line_end)]
-                .encode_utf16()
-                .count();
+        cursor.advance(&content[cursor_byte..byte_start]);
+        let (line, column, utf16_start) = (cursor.line, cursor.column, cursor.utf16);
+        cursor.advance(m.as_str());
+        cursor_byte = byte_end;
+        let (line_text, line_utf16_start, line_utf16_end) =
+            match_snippet(content, byte_start, byte_end);
 
         matches.push(SearchMatch {
             tab_id: tab.id,
             tab_revision: tab.revision,
             tab_title: tab.title.clone(),
-            line: line_idx + 1,
+            line,
             column,
             byte_start,
             byte_end,
             utf16_start,
-            utf16_end,
+            utf16_end: cursor.utf16,
             line_utf16_start,
             line_utf16_end,
             line_text,
@@ -623,6 +662,49 @@ mod tests {
         assert_eq!(ws.tab(id1).unwrap().revision, 1);
         assert_eq!(ws.tab(id2).unwrap().revision, 1);
         assert_eq!(ws.tab(id3).unwrap().revision, 0);
+    }
+
+    #[test]
+    fn search_caps_dense_single_lines_per_tab() {
+        let mut ws = WorkspaceState::new();
+        let first = ws.tabs[0].id;
+        let query = opts("x", true, false, false, SearchScope::AllOpenTabs);
+        // Check the cap before exercising a line that would otherwise allocate 10 GB.
+        ws.update_tab_content(first, "x".repeat(5_001)).unwrap();
+        assert_eq!(search_workspace(&ws, &query).unwrap().len(), 5_000);
+
+        ws.update_tab_content(first, "x".repeat(100_000)).unwrap();
+        let second = ws.new_tab().id;
+        ws.update_tab_content(second, "x".into()).unwrap();
+        let hits = search_workspace(&ws, &query).unwrap();
+        assert_eq!(hits.len(), 5_001);
+        assert_eq!(hits[5_000].tab_id, second);
+        for (i, hit) in hits[..5_000].iter().enumerate() {
+            assert_eq!(hit.column, i + 1);
+            assert_eq!((hit.utf16_start, hit.utf16_end), (i, i + 1));
+            assert!(hit.line_text.len() <= 240);
+            assert_eq!(&hit.line_text[hit.line_utf16_start..hit.line_utf16_end], "x");
+        }
+    }
+
+    #[test]
+    fn long_unicode_snippets_align_with_multiline_matches() {
+        let mut ws = WorkspaceState::new();
+        let text = format!("{}目🚀\n😀目🚀\n", "😀".repeat(300));
+        ws.update_tab_content(ws.tabs[0].id, text).unwrap();
+        let query = opts("目🚀\n", true, false, false, SearchScope::CurrentTab);
+        let hits = search_workspace(&ws, &query).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].line, hits[0].column), (1, 301));
+        assert_eq!((hits[0].utf16_start, hits[0].utf16_end), (600, 604));
+        assert_eq!((hits[1].line, hits[1].column), (2, 2));
+        assert_eq!((hits[1].utf16_start, hits[1].utf16_end), (606, 610));
+        for hit in hits {
+            assert!(hit.line_text.chars().count() <= 240);
+            let units: Vec<_> = hit.line_text.encode_utf16().collect();
+            let marked = &units[hit.line_utf16_start..hit.line_utf16_end];
+            assert_eq!(String::from_utf16(marked).unwrap(), "目🚀");
+        }
     }
 
     #[test]
