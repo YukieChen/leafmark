@@ -40,6 +40,7 @@ let hooks = {
   closeThemeModal: () => {},
   populateExportStyleSelect: () => {},
   refreshPreview: () => {},
+  syncPreviewToEditor: () => {},
   updateSearchDialogPosition: () => {},
   scheduleRecoverySnapshot: () => {},
 };
@@ -63,6 +64,13 @@ export function setViewMode(mode, { isUserAction = false } = {}) {
   }
   if (mode === "split") {
     applySplitRatio(state.splitRatio);
+    if (state.displayPrefs.scrollSync) {
+      requestAnimationFrame(() => {
+        if (state.viewMode === "split" && state.displayPrefs.scrollSync) {
+          hooks.syncPreviewToEditor();
+        }
+      });
+    }
   }
   const active = state.workspace.activeTab;
   if (active && active.isLargeFile && !active.readOnly && (mode === "split" || mode === "preview")) {
@@ -373,9 +381,14 @@ export function setWordWrap(enabled) {
 }
 
 export function setScrollSync(enabled) {
-  state.displayPrefs.scrollSync = Boolean(enabled);
-  if (dom.dsScrollSync) dom.dsScrollSync.checked = state.displayPrefs.scrollSync;
+  const prev = Boolean(state.displayPrefs.scrollSync);
+  const next = Boolean(enabled);
+  state.displayPrefs.scrollSync = next;
+  if (dom.dsScrollSync) dom.dsScrollSync.checked = next;
   applyDisplayPrefs({ persist: true, immediate: true });
+  if (!prev && next && state.viewMode === "split") {
+    hooks.syncPreviewToEditor();
+  }
 }
 
 export function setOutlineOpen(enabled) {

@@ -751,40 +751,231 @@ export function applyEditorPerformanceMode(active) {
 }
 
 
+let syncOrigin = null; // "editor" | "preview" | null
+let syncReleaseTimer = null;
+let syncRafId = null;
+let pendingSyncDirection = null; // "editor" | "preview" | null
+let previewUserScrolledForSeq = -1;
+
+function markSyncOrigin(origin) {
+  syncOrigin = origin;
+  if (syncReleaseTimer !== null) {
+    clearTimeout(syncReleaseTimer);
+  }
+  syncReleaseTimer = setTimeout(() => {
+    syncOrigin = null;
+    syncReleaseTimer = null;
+  }, 100);
+}
+
+function buildPreviewAnchors() {
+  if (!editorView || !dom.preview || !dom.previewPane) return [];
+
+  const paneRect = dom.previewPane.getBoundingClientRect();
+  const scrollTop = dom.previewPane.scrollTop;
+  const totalLines = editorView.state.doc.lines;
+
+  const byLine = new Map();
+  const nodes = dom.preview.querySelectorAll("[data-source-line]");
+  for (const el of nodes) {
+    const raw = el.getAttribute("data-source-line");
+    const line = Number.parseInt(raw, 10);
+    if (!Number.isFinite(line) || line < 1 || line > totalLines) continue;
+    const top = el.getBoundingClientRect().top - paneRect.top + scrollTop;
+    const existing = byLine.get(line);
+    if (existing === undefined || top < existing) {
+      byLine.set(line, top);
+    }
+  }
+
+  const anchors = Array.from(byLine.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([line, top]) => ({ line, top }));
+
+  if (anchors.length === 0 || anchors[0].line > 1) {
+    anchors.unshift({ line: 1, top: 0 });
+  } else if (anchors[0].top > 0) {
+    anchors[0].top = 0;
+  }
+
+  let prevTop = 0;
+  for (const anchor of anchors) {
+    if (anchor.top < prevTop) {
+      anchor.top = prevTop;
+    } else {
+      prevTop = anchor.top;
+    }
+  }
+
+  const endLine = totalLines + 1;
+  const endTop = Math.max(prevTop, dom.previewPane.scrollHeight);
+  if (anchors[anchors.length - 1].line < endLine) {
+    anchors.push({ line: endLine, top: endTop });
+  } else {
+    anchors[anchors.length - 1].top = endTop;
+  }
+
+  return anchors;
+}
+
+function interpolateLineToTop(anchors, sourceLine) {
+  if (anchors.length === 0) return 0;
+  if (sourceLine <= anchors[0].line) return anchors[0].top;
+  const last = anchors[anchors.length - 1];
+  if (sourceLine >= last.line) return last.top;
+
+  let lo = 0;
+  let hi = anchors.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (anchors[mid].line <= sourceLine) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const a = anchors[lo];
+  const b = anchors[hi];
+  if (b.line <= a.line) return a.top;
+  const t = (sourceLine - a.line) / (b.line - a.line);
+  return a.top + t * (b.top - a.top);
+}
+
+function interpolateTopToLine(anchors, previewTop) {
+  if (anchors.length === 0) return 1;
+  if (previewTop <= anchors[0].top) return anchors[0].line;
+  const last = anchors[anchors.length - 1];
+  if (previewTop >= last.top) return last.line;
+
+  let lo = 0;
+  let hi = anchors.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (anchors[mid].top <= previewTop) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const a = anchors[lo];
+  const b = anchors[hi];
+  if (b.top <= a.top) return a.line;
+  const t = (previewTop - a.top) / (b.top - a.top);
+  return a.line + t * (b.line - a.line);
+}
+
+export function syncPreviewToEditor({ respectPreviewScroll = false } = {}) {
+  if (!state.displayPrefs.scrollSync || state.viewMode !== "split" || !editorView || !dom.previewPane) {
+    return;
+  }
+  if (
+    respectPreviewScroll &&
+    (syncOrigin === "preview" || previewUserScrolledForSeq === state.renderSeq)
+  ) {
+    return;
+  }
+  if (!respectPreviewScroll) {
+    previewUserScrolledForSeq = -1;
+  }
+
+  const scroller = editorView.scrollDOM;
+  const docPadTop = editorView.documentPadding?.top ?? 0;
+  const maxEditor = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const maxPreview = Math.max(0, dom.previewPane.scrollHeight - dom.previewPane.clientHeight);
+  if (maxPreview <= 0) return;
+
+  let targetTop;
+  if (scroller.scrollTop <= 1) {
+    targetTop = 0;
+  } else if (maxEditor > 0 && scroller.scrollTop >= maxEditor - 1) {
+    targetTop = maxPreview;
+  } else {
+    const contentTop = Math.max(0, scroller.scrollTop - docPadTop);
+    const block = editorView.lineBlockAtHeight(contentTop);
+    const line = editorView.state.doc.lineAt(block.from);
+    const frac = block.height > 0 ? Math.min(1, Math.max(0, (contentTop - block.top) / block.height)) : 0;
+    const sourceLine = line.number + frac;
+    const anchors = buildPreviewAnchors();
+    targetTop = Math.min(maxPreview, Math.max(0, interpolateLineToTop(anchors, sourceLine)));
+  }
+
+  if (Math.abs(dom.previewPane.scrollTop - targetTop) >= 1) {
+    markSyncOrigin("editor");
+    dom.previewPane.scrollTop = targetTop;
+  }
+}
+
+function syncEditorToPreview() {
+  if (!state.displayPrefs.scrollSync || state.viewMode !== "split" || !editorView || !dom.previewPane) {
+    return;
+  }
+
+  const scroller = editorView.scrollDOM;
+  const doc = editorView.state.doc;
+  const docPadTop = editorView.documentPadding?.top ?? 0;
+  const maxEditor = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const maxPreview = Math.max(0, dom.previewPane.scrollHeight - dom.previewPane.clientHeight);
+  if (maxEditor <= 0) return;
+
+  let targetScrollTop;
+  if (dom.previewPane.scrollTop <= 1) {
+    targetScrollTop = 0;
+  } else if (maxPreview > 0 && dom.previewPane.scrollTop >= maxPreview - 1) {
+    targetScrollTop = maxEditor;
+  } else {
+    const anchors = buildPreviewAnchors();
+    const rawLine = interpolateTopToLine(anchors, dom.previewPane.scrollTop);
+    const clampedLine = Math.min(doc.lines + 1, Math.max(1, rawLine));
+    const lineNo = Math.min(doc.lines, Math.max(1, Math.floor(clampedLine)));
+    const lineFrac = Math.min(1, Math.max(0, clampedLine - lineNo));
+    const block = editorView.lineBlockAt(doc.line(lineNo).from);
+    targetScrollTop = Math.min(maxEditor, Math.max(0, docPadTop + block.top + lineFrac * block.height));
+  }
+
+  if (Math.abs(scroller.scrollTop - targetScrollTop) >= 1) {
+    markSyncOrigin("preview");
+    scroller.scrollTop = targetScrollTop;
+  }
+}
+
+function scheduleScrollSync(direction) {
+  pendingSyncDirection = direction;
+  if (syncRafId !== null) return;
+  syncRafId = requestAnimationFrame(() => {
+    syncRafId = null;
+    const dir = pendingSyncDirection;
+    pendingSyncDirection = null;
+    if (dir === "editor") {
+      syncPreviewToEditor();
+    } else if (dir === "preview") {
+      syncEditorToPreview();
+    }
+  });
+}
+
 export function setupScrollSync() {
   const scroller = editorView ? editorView.scrollDOM : null;
-  if (!scroller) return;
+  if (!scroller || !dom.previewPane) return;
 
   scroller.addEventListener("scroll", () => {
-    if (!state.displayPrefs.scrollSync) return;
-    if (state.viewMode !== "split" || state.syncingScroll) return;
-
-    const maxEditor = scroller.scrollHeight - scroller.clientHeight;
-    const maxPreview = dom.previewPane.scrollHeight - dom.previewPane.clientHeight;
-    if (maxEditor <= 0 || maxPreview <= 0) return;
-
-    state.syncingScroll = true;
-    const ratio = scroller.scrollTop / maxEditor;
-    dom.previewPane.scrollTop = ratio * maxPreview;
-    requestAnimationFrame(() => {
-      state.syncingScroll = false;
-    });
+    if (!state.displayPrefs.scrollSync || state.viewMode !== "split") return;
+    if (syncOrigin === "preview") return;
+    if (syncOrigin === "editor") {
+      markSyncOrigin("editor");
+    }
+    scheduleScrollSync("editor");
   });
 
   dom.previewPane.addEventListener("scroll", () => {
-    if (!state.displayPrefs.scrollSync) return;
-    if (state.viewMode !== "split" || state.syncingScroll) return;
-
-    const maxEditor = scroller.scrollHeight - scroller.clientHeight;
-    const maxPreview = dom.previewPane.scrollHeight - dom.previewPane.clientHeight;
-    if (maxEditor <= 0 || maxPreview <= 0) return;
-
-    state.syncingScroll = true;
-    const ratio = dom.previewPane.scrollTop / maxPreview;
-    scroller.scrollTop = ratio * maxEditor;
-    requestAnimationFrame(() => {
-      state.syncingScroll = false;
-    });
+    if (!state.displayPrefs.scrollSync || state.viewMode !== "split") return;
+    if (syncOrigin === "editor") return;
+    previewUserScrolledForSeq = state.renderSeq;
+    if (syncOrigin === "preview") {
+      markSyncOrigin("preview");
+    }
+    scheduleScrollSync("preview");
   });
 }
 

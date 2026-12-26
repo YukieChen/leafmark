@@ -54,7 +54,7 @@ fn default_word_wrap() -> bool {
 }
 
 fn default_scroll_sync() -> bool {
-    false
+    true
 }
 
 fn default_outline_open() -> bool {
@@ -690,13 +690,27 @@ mod tests {
         assert!(res.exists);
         assert_eq!(res.prefs.language, DEFAULT_LANGUAGE);
         assert!(!res.prefs.word_wrap);
-        assert!(!res.prefs.scroll_sync);
+        assert!(res.prefs.scroll_sync);
         assert!(!res.prefs.outline_open);
         assert!(res.prefs.show_toolbar);
         assert!(res.prefs.restore_session);
         assert_eq!(res.prefs.zoom, 120);
         assert_eq!(res.prefs.editor_font_size_px, 14);
         assert_eq!(res.prefs.preview_font_size_px, 15);
+    }
+
+    #[test]
+    fn default_scroll_sync_is_true_and_explicit_false_is_preserved() {
+        assert!(DisplayPrefs::default().scroll_sync);
+
+        let dir = TestDir::new("scroll-sync-explicit-false");
+        let prefs_path = dir.path.join(PREFERENCES_FILE);
+        fs::write(&prefs_path, br#"{"scrollSync":false}"#).unwrap();
+
+        let store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        let res = store.get();
+        assert!(res.exists);
+        assert!(!res.prefs.scroll_sync);
     }
 
     #[test]

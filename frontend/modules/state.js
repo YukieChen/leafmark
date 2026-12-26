@@ -15,7 +15,7 @@ const DISPLAY_PREFS_KEY = "leafmark.displayPrefs.v1";
 const DEFAULT_DISPLAY_PREFS = {
   language: DEFAULT_LANGUAGE,
   wordWrap: true,
-  scrollSync: false,
+  scrollSync: true,
   outlineOpen: false,
   showToolbar: true,
   restoreSession: true,
@@ -68,7 +68,6 @@ const state = {
   },
   searchMatches: [],
   activeMatchIndex: -1,
-  syncingScroll: false,
   replaceInFlight: false,
   historyInFlight: false,
   modalOpen: false,

@@ -9,7 +9,7 @@ use crate::core::export::{
     build_print_document_with_base_dir, export_markdown_to_pdf_with_base_dir, ExportStyle,
     ExportStyleStore, ExportStylesSnapshot, PrintDocument,
 };
-use crate::core::markdown::render_markdown_safe;
+use crate::core::markdown::render_markdown_preview_safe;
 use crate::core::marketplace::{
     download_vsix, search_marketplace_themes as marketplace_search, InstallThemeResult,
     MarketplaceThemeSummary, ThemeStore,
@@ -799,7 +799,7 @@ fn render_markdown(
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
     });
-    let html = render_markdown_safe(&markdown);
+    let html = render_markdown_preview_safe(&markdown);
     match doc_dir {
         Some(dir) => inline_local_images_in_html(&html, &dir),
         None => html,

@@ -39,6 +39,7 @@ import {
   handleDroppedImages,
   updateCursorAndCounts,
   setupScrollSync,
+  syncPreviewToEditor,
   reconfigureWordWrap,
   reconfigurePlaceholder,
   setupSplitter,
@@ -104,6 +105,26 @@ async function refreshPreview(markdown) {
     if (seq === state.renderSeq) {
       // Output is strictly sanitized by Rust ammonia::Builder
       dom.preview.innerHTML = html;
+      if (state.displayPrefs.scrollSync && state.viewMode === "split") {
+        requestAnimationFrame(() => {
+          if (seq === state.renderSeq && state.displayPrefs.scrollSync && state.viewMode === "split") {
+            syncPreviewToEditor({ respectPreviewScroll: true });
+          }
+        });
+        for (const img of dom.preview.querySelectorAll("img")) {
+          if (!img.complete) {
+            img.addEventListener(
+              "load",
+              () => {
+                if (seq === state.renderSeq && state.displayPrefs.scrollSync && state.viewMode === "split") {
+                  syncPreviewToEditor({ respectPreviewScroll: true });
+                }
+              },
+              { once: true }
+            );
+          }
+        }
+      }
     }
   } catch (err) {
     if (seq === state.renderSeq) {
@@ -1366,6 +1387,7 @@ function wireModuleHooks() {
     closeThemeModal,
     populateExportStyleSelect,
     refreshPreview,
+    syncPreviewToEditor,
     updateSearchDialogPosition,
     scheduleRecoverySnapshot,
   });
