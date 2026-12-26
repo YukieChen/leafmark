@@ -1560,6 +1560,13 @@ body:not(.focus-mode) #btn-exit-focus {
   border-radius: 6px;
 }
 
+.markdown-body .md-mermaid svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
 .markdown-body .md-mermaid pre {
   margin: 0;
   text-align: left;
