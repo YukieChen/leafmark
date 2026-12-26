@@ -1,8 +1,9 @@
 pub mod core;
 
 use crate::core::assets::{
-    base64_decode, import_image_file_to_assets, inline_local_images_in_html,
-    save_image_bytes_to_assets, MAX_IMAGE_BASE64_LEN, MAX_IMAGE_BYTES,
+    base64_decode, import_image_file_to_assets, parse_preview_asset_token,
+    rewrite_local_images_to_protocol, save_image_bytes_to_assets, PreviewAssetRegistry,
+    MAX_IMAGE_BASE64_LEN, MAX_IMAGE_BYTES, PREVIEW_ASSET_SCHEME,
 };
 use crate::core::docx::export_markdown_to_docx;
 use crate::core::export::{
@@ -10,7 +11,7 @@ use crate::core::export::{
     export_markdown_to_pdf_with_base_dir, ExportStyle, ExportStyleStore, ExportStylesSnapshot,
     PrintDocument,
 };
-use crate::core::markdown::render_markdown_preview_safe;
+use crate::core::markdown::{extract_outline, render_markdown_preview_safe, OutlineHeading};
 use crate::core::theme::{InstallThemeResult, LeafmarkTheme, ThemeStore};
 use crate::core::model::{
     read_disk_fingerprint, CloseTabOutcome, ExternalChange, LineEnding, WorkspaceSnapshot,
@@ -42,6 +43,7 @@ pub struct AppState {
     pub themes: Mutex<ThemeStore>,
     pub export_styles: Mutex<ExportStyleStore>,
     pub display_prefs: Mutex<DisplayPrefsStore>,
+    pub preview_assets: Mutex<PreviewAssetRegistry>,
     pub recovery: RecoveryStore,
     pub recovered_count: AtomicUsize,
     pub window_state: Mutex<Option<WindowState>>,
@@ -66,6 +68,7 @@ impl AppState {
             themes: Mutex::new(ThemeStore::load_in_dir(data_dir.join("themes"))),
             export_styles: Mutex::new(ExportStyleStore::load_in_dir(data_dir)),
             display_prefs: Mutex::new(display_prefs),
+            preview_assets: Mutex::new(PreviewAssetRegistry::default()),
             recovery,
             recovered_count: AtomicUsize::new(0),
             window_state: Mutex::new(initial_window_state),
@@ -101,6 +104,8 @@ fn capture_window_state(window: &tauri::Window, state: &AppState) {
     let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
         return;
     };
+    let pos: tauri::PhysicalPosition<i32> = pos;
+    let size: tauri::PhysicalSize<u32> = size;
     if size.width == 0 || size.height == 0 {
         return;
     }
@@ -292,12 +297,12 @@ fn restore_window_state(window: &WebviewWindow, state: &AppState) {
     let placement = resolve_window_placement(&saved, &monitors);
     state.restoring_window.store(true, Ordering::Release);
     let _restore_guard = RestoreWindowGuard(&state.restoring_window);
-    let _ = window.set_size(tauri::PhysicalSize::new(placement.width, placement.height));
     if let Some((x, y)) = placement.position {
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
     } else {
         let _ = window.center();
     }
+    let _ = window.set_size(tauri::PhysicalSize::new(placement.width, placement.height));
     if placement.maximized {
         let _ = window.maximize();
     }
@@ -463,11 +468,11 @@ fn load_tab_chunk(
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
         if !tab.read_only {
-            return Err("此頁籤並非唯讀分段檢視模式".to_string());
+            return Err("This tab is not in read-only chunk viewer mode".to_string());
         }
         tab.path
             .clone()
-            .ok_or_else(|| "此頁籤沒有對應的磁碟檔案".to_string())?
+            .ok_or_else(|| "This tab has no associated file on disk".to_string())?
     };
 
     let chunk = read_file_chunk(&path, chunk_index, READONLY_CHUNK_BYTES)?;
@@ -495,7 +500,7 @@ fn reload_tab_from_disk(
         let path = tab
             .path
             .clone()
-            .ok_or_else(|| "未命名頁籤沒有對應的磁碟檔案".to_string())?;
+            .ok_or_else(|| "Untitled tab has no associated file on disk".to_string())?;
         (path, tab.read_only, tab.chunk_index)
     };
     let disk_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -594,7 +599,7 @@ fn set_tab_line_ending(
     let parsed = match line_ending.trim().to_ascii_uppercase().as_str() {
         "LF" => LineEnding::Lf,
         "CRLF" => LineEnding::Crlf,
-        other => return Err(format!("不支援的換行符：{other}")),
+        other => return Err(format!("Unsupported line ending: {other}")),
     };
     let mut ws = lock_workspace(&state)?;
     ws.set_tab_line_ending(tab_id, parsed)
@@ -655,7 +660,7 @@ fn save_tab(
             return Err(READ_ONLY_ERROR_MSG.to_string());
         }
         if !force_overwrite.unwrap_or(false) && tab.has_external_conflict() {
-            return Err("EXTERNAL_CONFLICT: 檔案已在外部被修改".to_string());
+            return Err("EXTERNAL_CONFLICT: File was modified externally".to_string());
         }
     }
     let saved_path = storage_save_tab(&mut ws, tab_id)?;
@@ -748,12 +753,19 @@ fn replace_all_documents(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderMarkdownResult {
+    pub html: String,
+    pub outline: Vec<OutlineHeading>,
+}
+
 #[tauri::command]
 fn render_markdown(
     markdown: String,
     tab_id: Option<u64>,
     state: State<'_, AppState>,
-) -> String {
+) -> RenderMarkdownResult {
     let doc_dir = state.workspace.lock().ok().and_then(|ws| {
         let target_id = tab_id.or(ws.active_tab_id);
         target_id
@@ -762,11 +774,21 @@ fn render_markdown(
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
     });
-    let html = render_markdown_preview_safe(&markdown);
-    match doc_dir {
-        Some(dir) => inline_local_images_in_html(&html, &dir),
-        None => html,
-    }
+    let safe_html = render_markdown_preview_safe(&markdown);
+    let html = match doc_dir {
+        Some(dir) => match state.preview_assets.lock() {
+            Ok(mut registry) => rewrite_local_images_to_protocol(&safe_html, &dir, &mut registry),
+            Err(_) => safe_html,
+        },
+        None => safe_html,
+    };
+    let outline = extract_outline(&markdown);
+    RenderMarkdownResult { html, outline }
+}
+
+#[tauri::command]
+fn extract_markdown_outline(markdown: String) -> Vec<OutlineHeading> {
+    extract_outline(&markdown)
 }
 
 #[tauri::command]
@@ -777,11 +799,11 @@ fn save_clipboard_image(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     if data_base64.is_empty() {
-        return Err("圖片資料為空".to_string());
+        return Err("Image data is empty".to_string());
     }
     if data_base64.len() > MAX_IMAGE_BASE64_LEN {
         return Err(format!(
-            "圖片大小超過上限（最大 {} MB）",
+            "Image size exceeds limit (max {} MB)",
             MAX_IMAGE_BYTES / (1024 * 1024)
         ));
     }
@@ -794,7 +816,8 @@ fn save_clipboard_image(
             return Err(READ_ONLY_ERROR_MSG.to_string());
         }
         tab.path.clone().ok_or_else(|| {
-            "UNTITLED_TAB: 請先存檔後再貼上圖片，以決定 assets/ 相對路徑".to_string()
+            "UNTITLED_TAB: Please save the document before pasting images to resolve the assets/ directory"
+                .to_string()
         })?
     };
     let bytes = base64_decode(&data_base64)?;
@@ -816,7 +839,8 @@ fn import_dropped_image(
             return Err(READ_ONLY_ERROR_MSG.to_string());
         }
         tab.path.clone().ok_or_else(|| {
-            "UNTITLED_TAB: 請先存檔後再拖放圖片，以決定 assets/ 相對路徑".to_string()
+            "UNTITLED_TAB: Please save the document before dropping images to resolve the assets/ directory"
+                .to_string()
         })?
     };
     import_image_file_to_assets(&doc_path, Path::new(&source_path))
@@ -983,7 +1007,7 @@ fn open_export_styles_dir(state: State<'_, AppState>) -> Result<String, String> 
         store.styles_dir().to_path_buf()
     };
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("無法建立匯出樣式資料夾 '{}'：{e}", dir.display()))?;
+        .map_err(|e| format!("Failed to create export styles directory '{}': {e}", dir.display()))?;
 
     #[cfg(target_os = "windows")]
     let spawn_res = std::process::Command::new("explorer.exe").arg(&dir).spawn();
@@ -992,7 +1016,7 @@ fn open_export_styles_dir(state: State<'_, AppState>) -> Result<String, String> 
     #[cfg(all(unix, not(target_os = "macos")))]
     let spawn_res = std::process::Command::new("xdg-open").arg(&dir).spawn();
 
-    spawn_res.map_err(|e| format!("無法開啟樣式資料夾 '{}'：{e}", dir.display()))?;
+    spawn_res.map_err(|e| format!("Failed to open export styles directory '{}': {e}", dir.display()))?;
     Ok(dir.to_string_lossy().into_owned())
 }
 
@@ -1036,7 +1060,7 @@ fn build_print_document(
         let target_id = tab_id.or(ws.active_tab_id);
         let tab = target_id
             .and_then(|id| ws.tab(id))
-            .ok_or_else(|| "沒有可列印的文件頁籤".to_string())?;
+            .ok_or_else(|| "No document tab available for printing".to_string())?;
         if tab.read_only {
             return Err(READ_ONLY_ERROR_MSG.to_string());
         }
@@ -1052,7 +1076,7 @@ fn build_print_document(
         match style_id.as_deref() {
             Some(id) if !id.trim().is_empty() => store
                 .get_style(id)
-                .ok_or_else(|| format!("找不到匯出樣式：{id}"))?,
+                .ok_or_else(|| format!("Export style not found: {id}"))?,
             _ => store.print_style(),
         }
     };
@@ -1065,7 +1089,7 @@ async fn pick_export_pdf_path(
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut builder = app.dialog().file().add_filter("PDF 文件", &["pdf"]);
+    let mut builder = app.dialog().file().add_filter("PDF Document", &["pdf"]);
 
     if let Some(name) = default_name {
         let trimmed = name.trim();
@@ -1104,7 +1128,7 @@ async fn pick_export_docx_path(
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut builder = app.dialog().file().add_filter("Word 文件", &["docx"]);
+    let mut builder = app.dialog().file().add_filter("Word Document", &["docx"]);
 
     if let Some(name) = default_name {
         let trimmed = name.trim();
@@ -1143,7 +1167,7 @@ async fn pick_export_html_path(
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut builder = app.dialog().file().add_filter("HTML 文件", &["html", "htm"]);
+    let mut builder = app.dialog().file().add_filter("HTML Document", &["html", "htm"]);
 
     if let Some(name) = default_name {
         let trimmed = name.trim();
@@ -1203,7 +1227,7 @@ async fn export_markdown_html(
 
     let trimmed = output_path.trim();
     if trimmed.is_empty() {
-        return Err("輸出檔案路徑不可為空白".to_string());
+        return Err("Output file path cannot be empty".to_string());
     }
     let mut target_path = PathBuf::from(trimmed);
     let has_html_ext = target_path
@@ -1222,7 +1246,7 @@ async fn export_markdown_html(
         let store = lock_export_styles(&state)?;
         store
             .get_style(&style_id)
-            .ok_or_else(|| format!("找不到匯出樣式：{style_id}"))?
+            .ok_or_else(|| format!("Export style not found: {style_id}"))?
     };
 
     let used_style_id = style.id.clone();
@@ -1237,7 +1261,7 @@ async fn export_markdown_html(
         )
     })
     .await
-    .map_err(|e| format!("HTML 匯出執行緒錯誤：{e}"))??;
+    .map_err(|e| format!("HTML export task error: {e}"))??;
 
     if let Ok(mut store) = lock_export_styles(&state) {
         let _ = store.set_active_style(&used_style_id);
@@ -1271,7 +1295,7 @@ async fn export_tab_to_docx(
 
     let trimmed = output_path.trim();
     if trimmed.is_empty() {
-        return Err("輸出檔案路徑不可為空白".to_string());
+        return Err("Output file path cannot be empty".to_string());
     }
     let mut target_path = PathBuf::from(trimmed);
     let has_docx_ext = target_path
@@ -1290,7 +1314,7 @@ async fn export_tab_to_docx(
         let store = lock_export_styles(&state)?;
         store
             .get_style(&style_id)
-            .ok_or_else(|| format!("找不到匯出樣式：{style_id}"))?
+            .ok_or_else(|| format!("Export style not found: {style_id}"))?
     };
 
     let used_style_id = style.id.clone();
@@ -1299,7 +1323,7 @@ async fn export_tab_to_docx(
         export_markdown_to_docx(&markdown, &style, &target_path, doc_dir.as_deref())
     })
     .await
-    .map_err(|e| format!("DOCX 匯出執行緒錯誤：{e}"))??;
+    .map_err(|e| format!("DOCX export task error: {e}"))??;
 
     if let Ok(mut store) = lock_export_styles(&state) {
         let _ = store.set_active_style(&used_style_id);
@@ -1334,7 +1358,7 @@ async fn export_tab_to_pdf(
         let store = lock_export_styles(&state)?;
         store
             .get_style(&style_id)
-            .ok_or_else(|| format!("找不到匯出樣式：{style_id}"))?
+            .ok_or_else(|| format!("Export style not found: {style_id}"))?
     };
 
     let used_style_id = style.id.clone();
@@ -1350,7 +1374,7 @@ async fn export_tab_to_pdf(
         )
     })
     .await
-    .map_err(|e| format!("PDF 匯出執行緒錯誤：{e}"))??;
+    .map_err(|e| format!("PDF export task error: {e}"))??;
 
     // Remember the last successfully exported style as the next default.
     if let Ok(mut store) = lock_export_styles(&state) {
@@ -1401,6 +1425,35 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
+        .register_uri_scheme_protocol(PREVIEW_ASSET_SCHEME, |ctx, request| {
+            let not_found = || {
+                tauri::http::Response::builder()
+                    .status(404)
+                    .header("Content-Type", "text/plain")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(Vec::new())
+                    .expect("build 404 response")
+            };
+            let Some(token) = parse_preview_asset_token(request.uri().path()) else {
+                return not_found();
+            };
+            let state = ctx.app_handle().state::<AppState>();
+            let asset = state
+                .preview_assets
+                .lock()
+                .ok()
+                .and_then(|mut registry| registry.read_asset_bytes(token));
+            let Some((mime, bytes)) = asset else {
+                return not_found();
+            };
+            tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", mime)
+                .header("Cache-Control", "no-cache")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(bytes)
+                .unwrap_or_else(|_| not_found())
+        })
         .setup(|app| {
             let state = app.state::<AppState>();
             if let Some(window) = app.get_webview_window("main") {
@@ -1477,6 +1530,7 @@ pub fn run() {
             replace_single,
             replace_all_documents,
             render_markdown,
+            extract_markdown_outline,
             save_clipboard_image,
             import_dropped_image,
             pick_open_files,

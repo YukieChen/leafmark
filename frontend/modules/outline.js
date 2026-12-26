@@ -1,4 +1,5 @@
 // leafmark — Markdown Outline / TOC (ES Module)
+// Headings are parsed exclusively in Rust via pulldown-cmark (single source of truth).
 import { EditorView } from "../vendor/codemirror-bundle.js";
 import { t } from "../i18n.js";
 import { state, dom } from "./state.js";
@@ -13,77 +14,7 @@ export function initOutline(deps = {}) {
   hooks = { ...hooks, ...deps };
 }
 
-// ---------- Markdown Outline / TOC (Issue #20) ----------
-
-function cleanInlineMarkdown(raw) {
-  let text = String(raw).trim();
-  let prev = "";
-  while (text !== prev) {
-    prev = text;
-    text = text
-      .replace(/`([^`]+)`/g, "$1")
-      .replace(/\*\*([^*]+)\*\*/g, "$1")
-      .replace(/__([^_]+)__/g, "$1")
-      .replace(/\*([^*]+)\*/g, "$1")
-      .replace(/(^|\s)_([^_]+)_($|\s)/g, "$1$2$3");
-  }
-  return text.trim();
-}
-
-export function extractMarkdownHeadings(text) {
-  const src = typeof text === "string" ? text : "";
-  const headings = [];
-  let offset = 0;
-  let lfOffset = 0;
-  let lineNumber = 1;
-  let fenceChar = null;
-  let fenceLen = 0;
-
-  while (offset <= src.length) {
-    const nextLf = src.indexOf("\n", offset);
-    const lineEnd = nextLf === -1 ? src.length : nextLf;
-    const rawLine = src.slice(offset, lineEnd);
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-
-    if (fenceChar) {
-      const closeMatch = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`).exec(line);
-      if (closeMatch) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
-    } else {
-      const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-      if (
-        openMatch &&
-        !(openMatch[1][0] === "`" && line.slice(openMatch[0].length).includes("`"))
-      ) {
-        fenceChar = openMatch[1][0];
-        fenceLen = openMatch[1].length;
-      } else {
-        const headingMatch = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/.exec(line);
-        if (headingMatch) {
-          const level = headingMatch[1].length;
-          const cleaned = cleanInlineMarkdown(headingMatch[2]);
-          if (cleaned) {
-            headings.push({
-              level,
-              text: cleaned,
-              lineNumber,
-              from: lfOffset,
-            });
-          }
-        }
-      }
-    }
-
-    if (nextLf === -1) break;
-    offset = nextLf + 1;
-    lfOffset += line.length + 1;
-    lineNumber += 1;
-  }
-
-  return headings;
-}
+// ---------- Markdown Outline / TOC (Issue #20 / #41) ----------
 
 export function updateActiveOutlineItem(currentLine) {
   if (!dom.outlineList || state.outlineHeadings.length === 0) {
@@ -92,8 +23,8 @@ export function updateActiveOutlineItem(currentLine) {
   }
   let activeLine = -1;
   for (const h of state.outlineHeadings) {
-    if (h.lineNumber <= currentLine) {
-      activeLine = h.lineNumber;
+    if (h.line <= currentLine) {
+      activeLine = h.line;
     } else {
       break;
     }
@@ -102,7 +33,7 @@ export function updateActiveOutlineItem(currentLine) {
   state.activeOutlineLine = activeLine;
   const items = dom.outlineList.querySelectorAll(".outline-item");
   for (const el of items) {
-    el.classList.toggle("active", Number(el.dataset.lineNumber) === activeLine);
+    el.classList.toggle("active", Number(el.dataset.line) === activeLine);
   }
 }
 
@@ -113,7 +44,7 @@ export function jumpToHeading(heading) {
     hooks.setViewMode("split");
   }
   const doc = editorView.state.doc;
-  const targetLine = Math.max(1, Math.min(doc.lines, heading.lineNumber));
+  const targetLine = Math.max(1, Math.min(doc.lines, heading.line));
   const pos = doc.line(targetLine).from;
   editorView.dispatch({
     selection: { anchor: pos },
@@ -123,9 +54,9 @@ export function jumpToHeading(heading) {
   hooks.updateCursorAndCounts();
 }
 
-export function renderOutline(text) {
+export function renderOutline(headingsInput) {
   if (!dom.outlineList) return;
-  const headings = extractMarkdownHeadings(text);
+  const headings = Array.isArray(headingsInput) ? headingsInput : [];
   state.outlineHeadings = headings;
   state.activeOutlineLine = -1;
   dom.outlineList.textContent = "";
@@ -144,12 +75,12 @@ export function renderOutline(text) {
     btn.type = "button";
     btn.className = "outline-item";
     btn.setAttribute("role", "listitem");
-    btn.dataset.lineNumber = String(heading.lineNumber);
+    btn.dataset.line = String(heading.line);
     btn.style.setProperty("--heading-level", String(heading.level));
     btn.textContent = heading.text;
     btn.title = t("outline.itemTitle", {
       level: heading.level,
-      line: heading.lineNumber,
+      line: heading.line,
       text: heading.text,
     });
     btn.addEventListener("click", () => jumpToHeading(heading));

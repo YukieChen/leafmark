@@ -31,6 +31,8 @@ pub struct SearchMatch {
     pub byte_end: usize,
     pub utf16_start: usize,
     pub utf16_end: usize,
+    pub line_utf16_start: usize,
+    pub line_utf16_end: usize,
     pub line_text: String,
 }
 
@@ -101,6 +103,11 @@ fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
         cursor_byte = byte_start;
         let utf16_start = cursor_utf16;
         let utf16_end = utf16_start + content[byte_start..byte_end].encode_utf16().count();
+        let line_utf16_start = content[line_start..byte_start].encode_utf16().count();
+        let line_utf16_end = line_utf16_start
+            + content[byte_start..byte_end.min(line_end)]
+                .encode_utf16()
+                .count();
 
         matches.push(SearchMatch {
             tab_id: tab.id,
@@ -112,6 +119,8 @@ fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
             byte_end,
             utf16_start,
             utf16_end,
+            line_utf16_start,
+            line_utf16_end,
             line_text,
         });
     }
@@ -614,5 +623,27 @@ mod tests {
         assert_eq!(ws.tab(id1).unwrap().revision, 1);
         assert_eq!(ws.tab(id2).unwrap().revision, 1);
         assert_eq!(ws.tab(id3).unwrap().revision, 0);
+    }
+
+    #[test]
+    fn search_tab_reports_line_utf16_offsets_for_emoji_and_multiline() {
+        let mut ws = WorkspaceState::new();
+        let id = ws.new_tab().id;
+        let text = "line1\n😀🚀 foo bar 😀\n";
+        ws.update_tab_content(id, text.to_string()).unwrap();
+
+        let matches = search_workspace(
+            &ws,
+            &opts("foo", true, false, false, SearchScope::CurrentTab),
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 1);
+        let m = &matches[0];
+        assert_eq!(m.line, 2);
+        assert_eq!(m.line_text, "😀🚀 foo bar 😀");
+
+        let line_u16: Vec<u16> = m.line_text.encode_utf16().collect();
+        let hit = String::from_utf16(&line_u16[m.line_utf16_start..m.line_utf16_end]).unwrap();
+        assert_eq!(hit, "foo");
     }
 }

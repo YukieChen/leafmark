@@ -281,7 +281,7 @@ export function refreshDynamicI18n() {
       dom.outlineList.appendChild(empty);
     }
   } else {
-    hooks.renderOutline(active ? hooks.getEditorText() : "");
+    hooks.renderOutline(active ? state.outlineHeadings : []);
   }
   hooks.renderLargeFileBanner(active);
   hooks.renderExternalChangeBanner();
@@ -396,7 +396,7 @@ export function setOutlineOpen(enabled) {
   applyDisplayPrefs({ persist: true, immediate: true });
   hooks.requestEditorMeasure();
   if (state.displayPrefs.outlineOpen) {
-    hooks.renderOutline(hooks.getEditorText());
+    hooks.renderOutline(state.outlineHeadings);
   }
 }
 

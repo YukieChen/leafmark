@@ -14,7 +14,6 @@ import {
 } from "./modules/state.js";
 import {
   initOutline,
-  extractMarkdownHeadings,
   renderOutline,
 } from "./modules/outline.js";
 import {
@@ -97,18 +96,19 @@ import {
   bindExportEvents,
 } from "./modules/export.js";
 
-export { extractMarkdownHeadings };
-
 async function refreshPreview(markdown) {
   const seq = ++state.renderSeq;
   try {
-    const html = await invoke("render_markdown", {
+    const result = await invoke("render_markdown", {
       markdown,
       tabId: state.workspace.activeTabId,
     });
     if (seq === state.renderSeq) {
+      const html = typeof result === "string" ? result : (result?.html ?? "");
+      const outline = Array.isArray(result?.outline) ? result.outline : [];
       // Output is strictly sanitized by Rust ammonia::Builder
       dom.preview.innerHTML = html;
+      renderOutline(outline);
       if (state.displayPrefs.scrollSync && state.viewMode === "split") {
         requestAnimationFrame(() => {
           if (seq === state.renderSeq && state.displayPrefs.scrollSync && state.viewMode === "split") {
@@ -403,7 +403,7 @@ function applyWorkspace(
     dom.statusReadonly?.classList.add("hidden");
     dom.statusFileSize?.classList.add("hidden");
     updateCursorAndCounts();
-    renderOutline("");
+    renderOutline([]);
     renderLargeFileBanner(null);
     state.externalChanges.clear();
     renderExternalChangeBanner();
@@ -475,7 +475,6 @@ function applyWorkspace(
       dom.preview.textContent = "";
     }
   } else {
-    renderOutline(active.content);
     refreshPreview(active.content);
   }
   renderLargeFileBanner(active);
@@ -1011,9 +1010,7 @@ function handleEditorInput() {
     if (state.previewDebounceTimer) clearTimeout(state.previewDebounceTimer);
     state.previewDebounceTimer = setTimeout(() => {
       state.previewDebounceTimer = null;
-      const text = getEditorText();
-      refreshPreview(text);
-      renderOutline(text);
+      refreshPreview(getEditorText());
     }, 120);
   }
 

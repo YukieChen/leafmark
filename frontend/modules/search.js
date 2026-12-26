@@ -243,14 +243,16 @@ export function renderSearchResults() {
       const snippet = document.createElement("span");
       snippet.className = "result-snippet";
       const lineText = match.lineText || " ";
-      const matchLen = Math.max(0, match.utf16End - match.utf16Start);
-      const colIdx = Math.max(0, match.column - 1);
-      const chars = Array.from(lineText);
-      const before = chars.slice(0, colIdx).join("");
-      const rest = chars.slice(colIdx).join("");
-      if (matchLen > 0 && rest.length >= matchLen) {
-        const hit = rest.slice(0, matchLen);
-        const after = rest.slice(matchLen);
+      const lineStart = Number.isInteger(match.lineUtf16Start)
+        ? match.lineUtf16Start
+        : -1;
+      const lineEnd = Number.isInteger(match.lineUtf16End)
+        ? match.lineUtf16End
+        : -1;
+      if (lineStart >= 0 && lineEnd > lineStart && lineEnd <= lineText.length) {
+        const before = lineText.slice(0, lineStart);
+        const hit = lineText.slice(lineStart, lineEnd);
+        const after = lineText.slice(lineEnd);
         snippet.innerHTML =
           escapeHtml(before) +
           `<mark class="result-hit">${escapeHtml(hit)}</mark>` +

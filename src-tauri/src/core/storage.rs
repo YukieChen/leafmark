@@ -470,7 +470,7 @@ pub fn save_all_tabs(ws: &mut WorkspaceState) -> SaveAllSummary {
                     tab_id,
                     title,
                     path: path.to_string_lossy().into_owned(),
-                    error: "EXTERNAL_CONFLICT: 檔案已在外部被修改".to_string(),
+                    error: "EXTERNAL_CONFLICT: File was modified externally".to_string(),
                 });
             }
             Some(path) => match atomic_write_utf8(&path, &content, line_ending) {
