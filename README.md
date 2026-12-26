@@ -21,7 +21,7 @@ Built with Rust, Tauri v2, and offline CodeMirror 6 for Windows 11 and Linux. Th
 - **Desktop Integration & Atomic Saves**: Single-instance CLI file opening, external modification/deletion detection with save-conflict protection, recent files history (15 entries), optional session restore, and UTF-8 atomic writes preserving LF / CRLF line endings via temp file + `sync_all()` + atomic rename.
 - **Crash Recovery**: Unsaved dirty drafts are debounced and atomically backed up to `leafmark-data/recovery/recovery.json` (20 MB per-tab / 50 MB total cap, non-blocking background I/O). On restart after an unexpected exit, drafts are restored as dirty tabs and the file is cleared once all tabs are saved or the app closes cleanly.
 - **Large-File Protection**:
-  - **2 MB – 20 MB (Large-File Edit Mode)**: Stays editable with word wrap while pausing live preview, syntax highlighting, and auto-outline (manual preview refresh available). Undo history is capped at 100 steps and 50 MB per tab (keeping at least 1 step).
+  - **2 MB – 20 MB (Large-File Edit Mode)**: Stays editable with word wrap while pausing live preview, syntax highlighting, and auto-outline (manual preview refresh available). Undo/Redo uses CodeMirror 6's native per-tab incremental history.
   - **> 20 MB (Read-Only Chunked Viewer)**: Loads 2 MB chunks on demand with pagination, jump-to-chunk, selection/copy, and word wrap—preventing edits, saves, or memory spikes.
 - **Portable Mode & Window Memory**: Stores all data under `leafmark-data/` next to the executable (falling back to OS config dirs if read-only) and remembers window size/position with multi-monitor bounds protection.
 

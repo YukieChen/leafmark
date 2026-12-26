@@ -1,12 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
-
-/// Maximum number of snapshots retained per tab in the undo/redo stacks.
-pub const MAX_UNDO_HISTORY: usize = 100;
-
-/// Maximum total byte size retained per tab in the undo stack (50 MiB).
-pub const MAX_UNDO_BYTES: usize = 50 * 1024 * 1024;
 
 /// File size threshold above which an editable file enters large-file mode (2 MiB).
 pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
@@ -197,9 +190,6 @@ pub struct DocumentTab {
     pub chunk_index: u64,
     pub chunk_count: u64,
     pub revision: u64,
-    undo_stack: VecDeque<String>,
-    undo_bytes: usize,
-    redo_stack: VecDeque<String>,
 }
 
 impl DocumentTab {
@@ -221,9 +211,6 @@ impl DocumentTab {
             chunk_index: 0,
             chunk_count: 1,
             revision: 0,
-            undo_stack: VecDeque::new(),
-            undo_bytes: 0,
-            redo_stack: VecDeque::new(),
         }
     }
 
@@ -256,9 +243,6 @@ impl DocumentTab {
             chunk_index: 0,
             chunk_count: 1,
             revision: 0,
-            undo_stack: VecDeque::new(),
-            undo_bytes: 0,
-            redo_stack: VecDeque::new(),
         }
     }
 
@@ -291,9 +275,6 @@ impl DocumentTab {
             chunk_index,
             chunk_count: chunk_count.max(1),
             revision: 0,
-            undo_stack: VecDeque::new(),
-            undo_bytes: 0,
-            redo_stack: VecDeque::new(),
         }
     }
 
@@ -318,48 +299,12 @@ impl DocumentTab {
             && self.revision == 0
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.read_only && !self.undo_stack.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.read_only && !self.redo_stack.is_empty()
-    }
-
-    fn push_undo_entry(&mut self, snapshot: String) {
-        self.undo_bytes = self.undo_bytes.saturating_add(snapshot.len());
-        self.undo_stack.push_back(snapshot);
-        while self.undo_stack.len() > MAX_UNDO_HISTORY
-            || (self.undo_bytes > MAX_UNDO_BYTES && self.undo_stack.len() > 1)
-        {
-            if let Some(evicted) = self.undo_stack.pop_front() {
-                self.undo_bytes = self.undo_bytes.saturating_sub(evicted.len());
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn push_undo_snapshot(&mut self, snapshot: String) {
-        self.push_undo_entry(snapshot);
-        self.redo_stack.clear();
-    }
-
-    fn push_redo_snapshot(&mut self, snapshot: String) {
-        if self.redo_stack.len() >= MAX_UNDO_HISTORY {
-            self.redo_stack.pop_front();
-        }
-        self.redo_stack.push_back(snapshot);
-    }
-
-    /// Commit already LF-normalized content, recording an undo snapshot and advancing `revision`
-    /// only when the content actually changed.
+    /// Commit already LF-normalized content and advance `revision` only when it actually changed.
     pub(crate) fn commit_normalized_content(&mut self, new_content: String) -> bool {
         if new_content == self.content {
             return false;
         }
-        let prev = std::mem::replace(&mut self.content, new_content);
-        self.push_undo_snapshot(prev);
+        self.content = new_content;
         self.revision += 1;
         true
     }
@@ -367,27 +312,6 @@ impl DocumentTab {
     pub fn set_content(&mut self, content: String) -> bool {
         let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
         self.commit_normalized_content(normalized)
-    }
-
-    pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop_back() else {
-            return false;
-        };
-        self.undo_bytes = self.undo_bytes.saturating_sub(prev.len());
-        let current = std::mem::replace(&mut self.content, prev);
-        self.push_redo_snapshot(current);
-        self.revision += 1;
-        true
-    }
-
-    pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop_back() else {
-            return false;
-        };
-        let current = std::mem::replace(&mut self.content, next);
-        self.push_undo_entry(current);
-        self.revision += 1;
-        true
     }
 
     pub fn mark_saved(&mut self, new_path: Option<PathBuf>) {
@@ -430,8 +354,6 @@ impl DocumentTab {
             dirty: self.is_dirty(),
             line_ending: self.line_ending,
             revision: self.revision,
-            can_undo: self.can_undo(),
-            can_redo: self.can_redo(),
             read_only: self.read_only,
             is_large_file: self.is_large_file(),
             file_size_bytes: self.file_size_bytes,
@@ -449,8 +371,6 @@ impl DocumentTab {
             dirty: self.is_dirty(),
             line_ending: self.line_ending,
             revision: self.revision,
-            can_undo: self.can_undo(),
-            can_redo: self.can_redo(),
             read_only: self.read_only,
             is_large_file: self.is_large_file(),
             file_size_bytes: self.file_size_bytes,
@@ -469,8 +389,6 @@ pub struct TabSummary {
     pub dirty: bool,
     pub line_ending: LineEnding,
     pub revision: u64,
-    pub can_undo: bool,
-    pub can_redo: bool,
     pub read_only: bool,
     pub is_large_file: bool,
     pub file_size_bytes: u64,
@@ -488,8 +406,6 @@ pub struct TabDetail {
     pub dirty: bool,
     pub line_ending: LineEnding,
     pub revision: u64,
-    pub can_undo: bool,
-    pub can_redo: bool,
     pub read_only: bool,
     pub is_large_file: bool,
     pub file_size_bytes: u64,
@@ -737,9 +653,6 @@ impl WorkspaceState {
                         chunk_index: 0,
                         chunk_count: 1,
                         revision: 0,
-                        undo_stack: VecDeque::new(),
-                        undo_bytes: 0,
-                        redo_stack: VecDeque::new(),
                     }
                 }
             };
@@ -816,26 +729,6 @@ impl WorkspaceState {
         Ok(self.snapshot())
     }
 
-    pub fn undo_tab(&mut self, tab_id: u64) -> Result<bool, String> {
-        let tab = self
-            .tab_mut(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
-        Ok(tab.undo())
-    }
-
-    pub fn redo_tab(&mut self, tab_id: u64) -> Result<bool, String> {
-        let tab = self
-            .tab_mut(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
-        Ok(tab.redo())
-    }
-
     pub fn set_tab_chunk(
         &mut self,
         tab_id: u64,
@@ -900,9 +793,6 @@ impl WorkspaceState {
         tab.chunk_count = chunk_count.max(1);
         tab.disk_fingerprint = fp;
         tab.disk_deleted_dismissed = false;
-        tab.undo_stack.clear();
-        tab.undo_bytes = 0;
-        tab.redo_stack.clear();
         if changed {
             tab.revision += 1;
         }
@@ -999,8 +889,7 @@ impl WorkspaceState {
         let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
         let changed = normalized != tab.content || line_ending != tab.line_ending;
         if normalized != tab.content {
-            let prev = std::mem::replace(&mut tab.content, normalized);
-            tab.push_undo_snapshot(prev);
+            tab.content = normalized;
         }
         tab.saved_content_hash = hash_content(&tab.content);
         tab.line_ending = line_ending;
@@ -1171,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_redo_tracks_edits_revisions_and_clears_dirty_when_reverted_to_saved() {
+    fn update_tab_content_tracks_revisions_and_dirty_without_undo_snapshots() {
         let mut ws = WorkspaceState::empty();
         let id = ws.open_loaded_document(
             PathBuf::from("history.md"),
@@ -1182,89 +1071,37 @@ mod tests {
         let t = ws.tab(id).unwrap();
         assert_eq!(t.revision, 0);
         assert!(!t.is_dirty());
-        assert!(!t.can_undo());
-        assert!(!t.can_redo());
 
         // Edit 1
         ws.update_tab_content(id, "v1".to_string()).unwrap();
         let t = ws.tab(id).unwrap();
         assert_eq!(t.revision, 1);
         assert!(t.is_dirty());
-        assert!(t.can_undo());
-        assert!(!t.can_redo());
 
-        // No-op edit does not advance revision or push duplicate undo entry
+        // No-op edit does not advance revision
         ws.update_tab_content(id, "v1".to_string()).unwrap();
         assert_eq!(ws.tab(id).unwrap().revision, 1);
 
-        // Edit 2
-        ws.update_tab_content(id, "v2".to_string()).unwrap();
-        assert_eq!(ws.tab(id).unwrap().revision, 2);
-
-        // Undo back to v1
-        assert!(ws.undo_tab(id).unwrap());
+        // Edit 2 with CRLF normalizes to LF
+        ws.update_tab_content(id, "v2\r\nline".to_string()).unwrap();
         let t = ws.tab(id).unwrap();
-        assert_eq!(t.content, "v1");
+        assert_eq!(t.content, "v2\nline");
+        assert_eq!(t.revision, 2);
+        assert!(t.is_dirty());
+
+        // Revert to saved content clears dirty automatically
+        ws.update_tab_content(id, "v0".to_string()).unwrap();
+        let t = ws.tab(id).unwrap();
         assert_eq!(t.revision, 3);
-        assert!(t.is_dirty());
-        assert!(t.can_undo());
-        assert!(t.can_redo());
-
-        // Undo back to v0 (saved content) -> dirty automatically clears
-        assert!(ws.undo_tab(id).unwrap());
-        let t = ws.tab(id).unwrap();
-        assert_eq!(t.content, "v0");
-        assert_eq!(t.revision, 4);
         assert!(!t.is_dirty());
-        assert!(!t.can_undo());
-        assert!(t.can_redo());
 
-        // Further undo is a no-op
-        assert!(!ws.undo_tab(id).unwrap());
-        assert_eq!(ws.tab(id).unwrap().revision, 4);
-
-        // Redo to v1
-        assert!(ws.redo_tab(id).unwrap());
+        // Large-file threshold is detected without holding duplicate history buffers
+        let big = "a".repeat(LARGE_FILE_THRESHOLD_BYTES as usize + 16);
+        ws.update_tab_content(id, big.clone()).unwrap();
         let t = ws.tab(id).unwrap();
-        assert_eq!(t.content, "v1");
-        assert_eq!(t.revision, 5);
+        assert!(t.is_large_file());
         assert!(t.is_dirty());
-
-        // New edit clears redo stack
-        ws.update_tab_content(id, "v1-branch".to_string()).unwrap();
-        let t = ws.tab(id).unwrap();
-        assert_eq!(t.revision, 6);
-        assert!(!t.can_redo());
-        assert!(!ws.redo_tab(id).unwrap());
-
-        // Save at v1-branch, edit again, undo -> dirty clears automatically
-        ws.tab_mut(id).unwrap().mark_saved(None);
-        assert!(!ws.tab(id).unwrap().is_dirty());
-        ws.update_tab_content(id, "v2-unsaved".to_string()).unwrap();
-        assert!(ws.tab(id).unwrap().is_dirty());
-        assert!(ws.undo_tab(id).unwrap());
-        assert_eq!(ws.tab(id).unwrap().content, "v1-branch");
-        assert!(!ws.tab(id).unwrap().is_dirty());
-    }
-
-    #[test]
-    fn undo_history_is_bounded_by_max_undo_history() {
-        let mut ws = WorkspaceState::new();
-        let id = ws.tabs[0].id;
-
-        let total_edits = MAX_UNDO_HISTORY + 25;
-        for i in 1..=total_edits {
-            ws.update_tab_content(id, format!("rev-{i}")).unwrap();
-        }
-        assert_eq!(ws.tab(id).unwrap().revision, total_edits as u64);
-
-        let mut undo_count = 0;
-        while ws.undo_tab(id).unwrap() {
-            undo_count += 1;
-        }
-        assert_eq!(undo_count, MAX_UNDO_HISTORY);
-        assert_eq!(ws.tab(id).unwrap().content, "rev-25");
-        assert!(!ws.tab(id).unwrap().can_undo());
+        assert_eq!(t.content.len(), big.len());
     }
 
     #[test]
@@ -1287,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn dto_serialization_exposes_revision_and_undo_redo_flags() {
+    fn dto_serialization_exposes_revision_without_undo_redo_flags() {
         let mut ws = WorkspaceState::new();
         let id = ws.tabs[0].id;
         ws.update_tab_content(id, "hello".to_string()).unwrap();
@@ -1295,11 +1132,11 @@ mod tests {
         let snap = ws.snapshot();
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["tabs"][0]["revision"], 1);
-        assert_eq!(json["tabs"][0]["canUndo"], true);
-        assert_eq!(json["tabs"][0]["canRedo"], false);
+        assert!(json["tabs"][0].get("canUndo").is_none());
+        assert!(json["tabs"][0].get("canRedo").is_none());
         assert_eq!(json["activeTab"]["revision"], 1);
-        assert_eq!(json["activeTab"]["canUndo"], true);
-        assert_eq!(json["activeTab"]["canRedo"], false);
+        assert!(json["activeTab"].get("canUndo").is_none());
+        assert!(json["activeTab"].get("canRedo").is_none());
     }
 
     #[test]
@@ -1381,7 +1218,7 @@ mod tests {
         assert_eq!(del_change.status, "deleted");
         assert!(!del_change.is_dirty);
 
-        // Local edit marks dirty; reload clears dirty AND preserves undo snapshot.
+        // Local edit marks dirty; reload replaces content and clears dirty.
         ws.update_tab_content(mod_id, "local draft".to_string()).unwrap();
         assert!(ws.tab(mod_id).unwrap().is_dirty());
         let new_fp = read_disk_fingerprint(&mod_path);
@@ -1392,14 +1229,8 @@ mod tests {
         let reloaded = snap.tabs.iter().find(|t| t.id == mod_id).unwrap();
         assert!(!reloaded.dirty);
         assert_eq!(reloaded.line_ending, LineEnding::Crlf);
-        assert!(reloaded.can_undo);
         assert_eq!(ws.tab(mod_id).unwrap().content, "v2 external longer");
         assert_eq!(ws.tab(mod_id).unwrap().file_size_bytes, expected_size);
-
-        // Undo restores the pre-reload local draft!
-        assert!(ws.undo_tab(mod_id).unwrap());
-        assert_eq!(ws.tab(mod_id).unwrap().content, "local draft");
-        assert!(ws.tab(mod_id).unwrap().is_dirty());
 
         // Dismiss clears external change until modified again.
         ws.dismiss_external_change(del_id, None);
@@ -1421,43 +1252,29 @@ mod tests {
     }
 
     #[test]
-    fn undo_history_is_bounded_by_max_undo_bytes() {
+    fn document_tab_has_no_redundant_snapshot_memory_on_large_edits() {
         let mut ws = WorkspaceState::empty();
         let id = ws.open_loaded_document(
-            PathBuf::from("big-undo.md"),
+            PathBuf::from("big-edit.md"),
             "initial".to_string(),
             LineEnding::Lf,
         );
 
-        // Each snapshot is 18 MiB; 4 edits push snapshots totaling > 50 MiB.
-        let chunk_size = 18 * 1024 * 1024;
-        let s1 = "a".repeat(chunk_size);
-        let s2 = "b".repeat(chunk_size);
-        let s3 = "c".repeat(chunk_size);
-        let s4 = "d".repeat(chunk_size);
-
-        ws.update_tab_content(id, s1).unwrap();
-        ws.update_tab_content(id, s2).unwrap();
-        ws.update_tab_content(id, s3).unwrap();
-        ws.update_tab_content(id, s4).unwrap();
-
+        let chunk = "a".repeat(256 * 1024);
+        ws.update_tab_content(id, chunk.clone()).unwrap();
         let tab = ws.tab(id).unwrap();
-        assert!(tab.undo_bytes <= MAX_UNDO_BYTES);
-        assert!(tab.undo_stack.len() >= 1);
-        assert_eq!(tab.undo_bytes, tab.undo_stack.iter().map(String::len).sum::<usize>());
+        assert_eq!(tab.content.len(), chunk.len());
+        assert_eq!(tab.revision, 1);
+        assert!(tab.is_dirty());
 
-        // Eviction drops oldest snapshots while keeping the most recent ones within 50 MiB.
-        assert_eq!(tab.undo_stack.len(), 2);
-
-        // Even a single snapshot larger than MAX_UNDO_BYTES is still retained (at least 1 step).
-        let huge = "z".repeat(MAX_UNDO_BYTES + 1024);
-        ws.update_tab_content(id, huge).unwrap();
-        ws.update_tab_content(id, "after-huge".to_string()).unwrap();
+        // Replacing with shorter content drops previous allocation; no undo stack retained.
+        ws.update_tab_content(id, "short".to_string()).unwrap();
         let tab_after = ws.tab(id).unwrap();
-        assert_eq!(tab_after.undo_stack.len(), 1);
-        assert_eq!(tab_after.undo_bytes, MAX_UNDO_BYTES + 1024);
-        assert!(ws.undo_tab(id).unwrap());
-        assert_eq!(ws.tab(id).unwrap().content.len(), MAX_UNDO_BYTES + 1024);
+        assert_eq!(tab_after.content, "short");
+        assert_eq!(tab_after.revision, 2);
+        assert!(tab_after.is_dirty());
+        // DocumentTab holds no VecDeque<String> history buffers.
+        assert!(std::mem::size_of::<DocumentTab>() < 384);
     }
 
     #[test]
@@ -1478,14 +1295,6 @@ mod tests {
 
         assert!(ws
             .update_tab_content(id, "hack".to_string())
-            .unwrap_err()
-            .starts_with("READ_ONLY_LARGE_FILE:"));
-        assert!(ws
-            .undo_tab(id)
-            .unwrap_err()
-            .starts_with("READ_ONLY_LARGE_FILE:"));
-        assert!(ws
-            .redo_tab(id)
             .unwrap_err()
             .starts_with("READ_ONLY_LARGE_FILE:"));
         assert!(ws

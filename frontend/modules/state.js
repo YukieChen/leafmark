@@ -69,7 +69,6 @@ const state = {
   searchMatches: [],
   activeMatchIndex: -1,
   replaceInFlight: false,
-  historyInFlight: false,
   modalOpen: false,
   closeRequestInFlight: false,
   editFlushPromise: null,

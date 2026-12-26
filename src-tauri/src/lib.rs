@@ -374,16 +374,6 @@ pub struct UpdateContentResult {
     pub tab_id: u64,
     pub dirty: bool,
     pub revision: u64,
-    pub can_undo: bool,
-    pub can_redo: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UndoRedoResult {
-    pub tab_id: u64,
-    pub changed: bool,
-    pub workspace: WorkspaceSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -624,30 +614,6 @@ fn update_tab_content(
         tab_id,
         dirty,
         revision: tab.revision,
-        can_undo: tab.can_undo(),
-        can_redo: tab.can_redo(),
-    })
-}
-
-#[tauri::command]
-fn undo_tab(tab_id: u64, state: State<'_, AppState>) -> Result<UndoRedoResult, String> {
-    let mut ws = lock_workspace(&state)?;
-    let changed = ws.undo_tab(tab_id)?;
-    Ok(UndoRedoResult {
-        tab_id,
-        changed,
-        workspace: ws.snapshot(),
-    })
-}
-
-#[tauri::command]
-fn redo_tab(tab_id: u64, state: State<'_, AppState>) -> Result<UndoRedoResult, String> {
-    let mut ws = lock_workspace(&state)?;
-    let changed = ws.redo_tab(tab_id)?;
-    Ok(UndoRedoResult {
-        tab_id,
-        changed,
-        workspace: ws.snapshot(),
     })
 }
 
@@ -1387,8 +1353,6 @@ pub fn run() {
             set_active_tab,
             set_tab_line_ending,
             update_tab_content,
-            undo_tab,
-            redo_tab,
             close_tab,
             save_tab,
             save_tab_as,
