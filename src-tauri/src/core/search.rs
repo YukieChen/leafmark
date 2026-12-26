@@ -146,8 +146,8 @@ pub fn search_workspace(
 }
 
 /// Replace a single match by UTF-8 byte offsets in memory.
-/// Verifies `expected_revision` against `tab.revision` to prevent stale-offset overwrites,
-/// expands regex capture groups when `options.use_regex` is true, and records an undo snapshot.
+/// Verifies `expected_revision` against `tab.revision` to prevent stale-offset overwrites
+/// and expands regex capture groups when `options.use_regex` is true.
 pub fn replace_one(
     ws: &mut WorkspaceState,
     tab_id: u64,
@@ -537,13 +537,7 @@ mod tests {
         .unwrap();
         assert_eq!(ws.tab(id).unwrap().content, "bar[1] lit[$1]");
         assert_eq!(ws.tab(id).unwrap().revision, 2);
-
-        // Undo reverts both single replaces back to clean original content
-        assert!(ws.undo_tab(id).unwrap());
-        assert_eq!(ws.tab(id).unwrap().content, "bar[1] foo_2");
-        assert!(ws.undo_tab(id).unwrap());
-        assert_eq!(ws.tab(id).unwrap().content, "foo_1 foo_2");
-        assert!(!ws.tab(id).unwrap().is_dirty());
+        assert!(ws.tab(id).unwrap().is_dirty());
     }
 
     #[test]
@@ -584,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_all_across_multiple_tabs_supports_per_tab_undo_and_clears_dirty() {
+    fn replace_all_across_multiple_tabs_updates_only_matching_tabs_and_revisions() {
         let mut ws = WorkspaceState::empty();
         let id1 = ws.open_loaded_document(
             PathBuf::from("one.md"),
@@ -617,25 +611,8 @@ mod tests {
         assert!(ws.tab(id1).unwrap().is_dirty());
         assert!(ws.tab(id2).unwrap().is_dirty());
         assert!(!ws.tab(id3).unwrap().is_dirty());
-        assert!(ws.tab(id1).unwrap().can_undo());
-        assert!(ws.tab(id2).unwrap().can_undo());
-        assert!(!ws.tab(id3).unwrap().can_undo());
-
-        // Undo tab 1 only -> tab 1 becomes clean; tab 2 remains replaced and dirty
-        assert!(ws.undo_tab(id1).unwrap());
-        assert_eq!(ws.tab(id1).unwrap().content, "leaf one leaf");
-        assert!(!ws.tab(id1).unwrap().is_dirty());
-        assert_eq!(ws.tab(id2).unwrap().content, "mark two");
-        assert!(ws.tab(id2).unwrap().is_dirty());
-
-        // Undo tab 2 -> tab 2 also returns to saved clean state
-        assert!(ws.undo_tab(id2).unwrap());
-        assert_eq!(ws.tab(id2).unwrap().content, "leaf two");
-        assert!(!ws.tab(id2).unwrap().is_dirty());
-
-        // Redo tab 1 -> reapplies replacement and marks dirty again
-        assert!(ws.redo_tab(id1).unwrap());
-        assert_eq!(ws.tab(id1).unwrap().content, "mark one mark");
-        assert!(ws.tab(id1).unwrap().is_dirty());
+        assert_eq!(ws.tab(id1).unwrap().revision, 1);
+        assert_eq!(ws.tab(id2).unwrap().revision, 1);
+        assert_eq!(ws.tab(id3).unwrap().revision, 0);
     }
 }

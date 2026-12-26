@@ -32,9 +32,13 @@ import {
   initEditor,
   getEditorView,
   getEditorText,
+  getEditorHistoryState,
+  undoEditor,
+  redoEditor,
   focusEditor,
   requestEditorMeasure,
-  setEditorContent,
+  switchEditorTab,
+  deleteEditorTabState,
   applyEditorPerformanceMode,
   handleDroppedImages,
   updateCursorAndCounts,
@@ -202,8 +206,9 @@ function renderTabs() {
 function updateUndoRedoButtons() {
   const active = state.workspace.activeTab;
   const isReadOnly = Boolean(active?.readOnly);
-  const undoDisabled = isReadOnly || !(active && active.canUndo);
-  const redoDisabled = isReadOnly || !(active && active.canRedo);
+  const { canUndo, canRedo } = isReadOnly ? { canUndo: false, canRedo: false } : getEditorHistoryState();
+  const undoDisabled = isReadOnly || !canUndo;
+  const redoDisabled = isReadOnly || !canRedo;
   if (dom.btnUndo) dom.btnUndo.disabled = undoDisabled;
   if (dom.miUndo) dom.miUndo.disabled = undoDisabled;
   if (dom.btnRedo) dom.btnRedo.disabled = redoDisabled;
@@ -276,7 +281,7 @@ async function loadTabChunk(chunkIndex) {
       chunkIndex: clamped,
     });
     if (seq !== state.chunkLoadSeq || state.workspace.activeTabId !== tabId) return;
-    applyWorkspace(snapshot, { preserveEditorFocus: true, resetScroll: true });
+    applyWorkspace(snapshot, { preserveEditorFocus: true, resetScroll: true, resetHistory: true });
     const loadedActive = snapshot.activeTab;
     const loadedPage = (Number(loadedActive?.chunkIndex) || 0) + 1;
     const loadedCount = Math.max(1, Number(loadedActive?.chunkCount) || 1);
@@ -372,15 +377,16 @@ function renderLargeFileBanner(active) {
   dom.largeFileBanner.classList.remove("hidden");
 }
 
-function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = false } = {}) {
+function applyWorkspace(
+  snapshot,
+  { preserveEditorFocus = false, resetScroll = false, resetHistory = false } = {}
+) {
   const prevActiveId = state.workspace.activeTabId;
   state.workspace = snapshot;
   renderTabs();
   updateWindowTitle();
 
   const active = snapshot.activeTab;
-  updateToolbarForActiveTab(active);
-  applyEditorPerformanceMode(active);
 
   if (!active) {
     if (state.editDebounceTimer) {
@@ -388,7 +394,8 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = f
       state.editDebounceTimer = null;
     }
     dom.emptyState.classList.remove("hidden");
-    setEditorContent("", { resetScroll: true });
+    switchEditorTab(null, "", { resetState: true, resetScroll: true });
+    updateToolbarForActiveTab(null);
     dom.preview.textContent = "";
     dom.statusPath.textContent = t("status.noOpenDoc");
     dom.statusPath.title = "";
@@ -416,8 +423,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = f
     }
   }
 
-  const shouldResetScroll = tabChanged || resetScroll;
-  if (shouldResetScroll || getEditorText() !== active.content) {
+  if (tabChanged || resetHistory || resetScroll || getEditorText() !== active.content) {
     if (state.editDebounceTimer) {
       clearTimeout(state.editDebounceTimer);
       state.editDebounceTimer = null;
@@ -426,11 +432,19 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = f
       clearTimeout(state.previewDebounceTimer);
       state.previewDebounceTimer = null;
     }
-    setEditorContent(active.content, { resetScroll: shouldResetScroll });
-    if (shouldResetScroll) {
+    switchEditorTab(active.id, active.content, {
+      readOnly: active.readOnly,
+      isLargeFile: active.isLargeFile,
+      resetState: resetHistory,
+      resetScroll,
+    });
+    if (tabChanged || resetScroll || resetHistory) {
       dom.previewPane.scrollTop = 0;
     }
+  } else {
+    applyEditorPerformanceMode(active);
   }
+  updateToolbarForActiveTab(active);
 
   dom.statusPath.textContent = active.path || t("status.unsavedSuffix", { title: active.title });
   dom.statusPath.title = active.path || active.title;
@@ -472,7 +486,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = f
   }
 }
 
-function syncLocalTabMeta(tabId, dirty, revision, canUndo, canRedo, content) {
+function syncLocalTabMeta(tabId, dirty, revision, content) {
   let dirtyChanged = false;
   const summary = state.workspace.tabs.find((t) => t.id === tabId);
   if (summary) {
@@ -481,8 +495,6 @@ function syncLocalTabMeta(tabId, dirty, revision, canUndo, canRedo, content) {
       dirtyChanged = true;
     }
     if (typeof revision === "number") summary.revision = revision;
-    if (typeof canUndo === "boolean") summary.canUndo = canUndo;
-    if (typeof canRedo === "boolean") summary.canRedo = canRedo;
   }
   if (state.workspace.activeTab && state.workspace.activeTab.id === tabId) {
     if (state.workspace.activeTab.dirty !== dirty) {
@@ -490,8 +502,6 @@ function syncLocalTabMeta(tabId, dirty, revision, canUndo, canRedo, content) {
       dirtyChanged = true;
     }
     if (typeof revision === "number") state.workspace.activeTab.revision = revision;
-    if (typeof canUndo === "boolean") state.workspace.activeTab.canUndo = canUndo;
-    if (typeof canRedo === "boolean") state.workspace.activeTab.canRedo = canRedo;
     state.workspace.activeTab.content = content;
   }
   if (dirtyChanged) {
@@ -508,7 +518,7 @@ async function syncEditorContentNow(tabId, content) {
     .catch(() => {})
     .then(async () => {
       const res = await invoke("update_tab_content", { tabId, content });
-      syncLocalTabMeta(res.tabId, res.dirty, res.revision, res.canUndo, res.canRedo, content);
+      syncLocalTabMeta(res.tabId, res.dirty, res.revision, content);
       return res;
     });
   state.editFlushPromise = p;
@@ -543,56 +553,24 @@ async function flushPendingEdit() {
   }
 }
 
-async function handleUndo() {
-  if (state.historyInFlight) return;
+function handleUndo() {
   const active = state.workspace.activeTab;
   if (!active) return;
   if (active.readOnly) {
     setStatusMessage(t("largeFile.readOnlyTip"), true, 3000);
     return;
   }
-  const activeId = active.id;
-
-  state.historyInFlight = true;
-  try {
-    await flushPendingEdit();
-    const res = await invoke("undo_tab", { tabId: activeId });
-    applyWorkspace(res.workspace, { preserveEditorFocus: true });
-    scheduleRecoverySnapshot(300);
-    if (res.changed && state.searchOpen) {
-      await runSearch();
-    }
-  } catch (err) {
-    setStatusMessage(t("status.undoFailed", { err }), true);
-  } finally {
-    state.historyInFlight = false;
-  }
+  undoEditor();
 }
 
-async function handleRedo() {
-  if (state.historyInFlight) return;
+function handleRedo() {
   const active = state.workspace.activeTab;
   if (!active) return;
   if (active.readOnly) {
     setStatusMessage(t("largeFile.readOnlyTip"), true, 3000);
     return;
   }
-  const activeId = active.id;
-
-  state.historyInFlight = true;
-  try {
-    await flushPendingEdit();
-    const res = await invoke("redo_tab", { tabId: activeId });
-    applyWorkspace(res.workspace, { preserveEditorFocus: true });
-    scheduleRecoverySnapshot(300);
-    if (res.changed && state.searchOpen) {
-      await runSearch();
-    }
-  } catch (err) {
-    setStatusMessage(t("status.redoFailed", { err }), true);
-  } finally {
-    state.historyInFlight = false;
-  }
+  redoEditor();
 }
 
 // ---------- Workspace Actions ----------
@@ -748,7 +726,7 @@ async function handleReloadTabFromDisk(tabId) {
   try {
     const snapshot = await invoke("reload_tab_from_disk", { tabId });
     state.externalChanges.delete(tabId);
-    applyWorkspace(snapshot, { preserveEditorFocus: true });
+    applyWorkspace(snapshot, { preserveEditorFocus: true, resetHistory: true });
     scheduleRecoverySnapshot(300);
     setStatusMessage(t("status.reloadedFromDisk"));
     if (state.searchOpen) {
@@ -961,6 +939,7 @@ async function handleCloseTab(tabId) {
   try {
     const res = await invoke("close_tab", { tabId, force: false });
     if (res.closed) {
+      deleteEditorTabState(tabId);
       state.externalChanges.delete(tabId);
       applyWorkspace(res.workspace, { preserveEditorFocus: true });
       renderExternalChangeBanner();
@@ -982,6 +961,7 @@ async function handleCloseTab(tabId) {
 
       if (choice === "discard") {
         const forced = await invoke("close_tab", { tabId, force: true });
+        deleteEditorTabState(tabId);
         state.externalChanges.delete(tabId);
         applyWorkspace(forced.workspace, { preserveEditorFocus: true });
         renderExternalChangeBanner();
@@ -991,6 +971,7 @@ async function handleCloseTab(tabId) {
         const ok = await saveTabById(tabId, false);
         if (ok) {
           const closed = await invoke("close_tab", { tabId, force: false });
+          deleteEditorTabState(tabId);
           state.externalChanges.delete(tabId);
           applyWorkspace(closed.workspace, { preserveEditorFocus: true });
           renderExternalChangeBanner();
@@ -1423,8 +1404,7 @@ function wireModuleHooks() {
   configureEditor({
     applySplitRatio,
     handleEditorInput,
-    handleUndo,
-    handleRedo,
+    handleHistoryStateChange: updateUndoRedoButtons,
     syncEditorContentNow,
   });
 }

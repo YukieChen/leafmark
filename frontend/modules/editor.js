@@ -3,9 +3,16 @@ import {
   EditorState,
   Compartment,
   Prec,
+  Transaction,
   EditorView,
   keymap,
   defaultKeymap,
+  history,
+  historyKeymap,
+  undo,
+  redo,
+  undoDepth,
+  redoDepth,
   lineNumbers,
   highlightActiveLine,
   highlightActiveLineGutter,
@@ -36,8 +43,7 @@ import { updateActiveOutlineItem } from "./outline.js";
 let hooks = {
   applySplitRatio: () => {},
   handleEditorInput: () => {},
-  handleUndo: async () => {},
-  handleRedo: async () => {},
+  handleHistoryStateChange: () => {},
   syncEditorContentNow: async () => {},
 };
 
@@ -47,6 +53,10 @@ export function configureEditor(deps = {}) {
 
 let editorView = null;
 let measureRafId = null;
+let currentTabId = null;
+const tabStates = new Map();
+const tabScrollPositions = new Map();
+const tabCompartmentConfigs = new Map();
 const lineWrapCompartment = new Compartment();
 const readOnlyCompartment = new Compartment();
 const syntaxHighlightCompartment = new Compartment();
@@ -184,28 +194,295 @@ export function requestEditorMeasure() {
   });
 }
 
-export function setEditorContent(text, { resetScroll = false } = {}) {
-  if (!editorView) return;
-  const docLen = editorView.state.doc.length;
-  const sel = editorView.state.selection.main;
-  const nextAnchor = resetScroll ? 0 : Math.min(sel.anchor, text.length);
-  const nextHead = resetScroll ? 0 : Math.min(sel.head, text.length);
-
-  suppressEditorChange = true;
-  try {
-    editorView.dispatch({
-      changes: { from: 0, to: docLen, insert: text },
-      selection: { anchor: nextAnchor, head: nextHead },
-    });
-  } finally {
-    suppressEditorChange = false;
+function computeMinimalDiff(oldText, newText) {
+  if (oldText === newText) return null;
+  let start = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (start < minLen && oldText.charCodeAt(start) === newText.charCodeAt(start)) {
+    start += 1;
   }
+  let oldEnd = oldText.length;
+  let newEnd = newText.length;
+  while (
+    oldEnd > start &&
+    newEnd > start &&
+    oldText.charCodeAt(oldEnd - 1) === newText.charCodeAt(newEnd - 1)
+  ) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+  return {
+    from: start,
+    to: oldEnd,
+    insert: newText.slice(start, newEnd),
+  };
+}
 
+function buildSyntaxExtensions(disableSyntax) {
+  return disableSyntax
+    ? []
+    : [
+        markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
+        syntaxHighlighting(leafmarkHighlightStyle),
+      ];
+}
+
+function buildReadOnlyExtensions(readOnly) {
+  return readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [];
+}
+
+function createEditorExtensions({ readOnly = false, isLargeFile = false } = {}) {
+  const leafmarkKeymap = Prec.high(
+    keymap.of([
+      {
+        key: "Enter",
+        run: handleListEnterCommand,
+      },
+      {
+        key: "Tab",
+        run: handleTabIndent,
+      },
+      {
+        key: "Shift-Tab",
+        run: handleShiftTabOutdent,
+      },
+      {
+        key: "Mod-b",
+        run: (view) => toggleInlineWrap(view, "**"),
+      },
+      {
+        key: "Mod-i",
+        run: (view) => toggleInlineWrap(view, "*"),
+      },
+      {
+        key: "Mod-`",
+        run: (view) => toggleInlineWrap(view, "`"),
+      },
+      {
+        key: "Mod-k",
+        run: insertMarkdownLink,
+      },
+    ])
+  );
+
+  return [
+    history({ minDepth: 100 }),
+    leafmarkKeymap,
+    keymap.of([...historyKeymap, ...defaultKeymap]),
+    lineNumbers(),
+    highlightActiveLine(),
+    highlightActiveLineGutter(),
+    drawSelection(),
+    rectangularSelection(),
+    bracketMatching(),
+    indentUnit.of("  "),
+    EditorState.tabSize.of(2),
+    placeholderCompartment.of(placeholder(t("editor.placeholder"))),
+    syntaxHighlightCompartment.of(buildSyntaxExtensions(readOnly || isLargeFile)),
+    readOnlyCompartment.of(buildReadOnlyExtensions(readOnly)),
+    leafmarkEditorTheme,
+    lineWrapCompartment.of(state.displayPrefs.wordWrap ? EditorView.lineWrapping : []),
+    EditorView.updateListener.of((update) => {
+      if (update.docChanged && !suppressEditorChange) {
+        hooks.handleEditorInput();
+      } else if (update.selectionSet && !suppressEditorChange) {
+        updateCursorAndCounts();
+      }
+      if (!suppressEditorChange) {
+        hooks.handleHistoryStateChange();
+      }
+    }),
+    EditorView.domEventHandlers({
+      paste(event, view) {
+        const items = event.clipboardData?.items;
+        if (!items) return false;
+        for (const item of items) {
+          if (item.kind === "file" && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (!file) continue;
+            event.preventDefault();
+            handleImagePaste(file, view);
+            return true;
+          }
+        }
+        return false;
+      },
+    }),
+    EditorView.contentAttributes.of({
+      spellcheck: "false",
+      autocapitalize: "off",
+      autocomplete: "off",
+      autocorrect: "off",
+      "aria-label": t("editor.aria"),
+    }),
+  ];
+}
+
+function createTabState(doc = "", { readOnly = false, isLargeFile = false } = {}) {
+  return EditorState.create({
+    doc,
+    extensions: createEditorExtensions({ readOnly, isLargeFile }),
+  });
+}
+
+export function getEditorHistoryState() {
+  if (!editorView || editorView.state.readOnly) {
+    return { canUndo: false, canRedo: false };
+  }
+  return {
+    canUndo: undoDepth(editorView.state) > 0,
+    canRedo: redoDepth(editorView.state) > 0,
+  };
+}
+
+export function undoEditor() {
+  if (!editorView || editorView.state.readOnly) return false;
+  const changed = undo(editorView);
+  if (changed) {
+    editorView.focus();
+    hooks.handleHistoryStateChange();
+  }
+  return changed;
+}
+
+export function redoEditor() {
+  if (!editorView || editorView.state.readOnly) return false;
+  const changed = redo(editorView);
+  if (changed) {
+    editorView.focus();
+    hooks.handleHistoryStateChange();
+  }
+  return changed;
+}
+
+export function deleteEditorTabState(tabId) {
+  tabStates.delete(tabId);
+  tabScrollPositions.delete(tabId);
+  tabCompartmentConfigs.delete(tabId);
+  if (currentTabId === tabId) {
+    currentTabId = null;
+  }
+}
+
+export function applyEditorContentDiff(text, { addToHistory = true, resetScroll = false } = {}) {
+  if (!editorView) return false;
+  const diff = computeMinimalDiff(editorView.state.doc.toString(), text);
+  if (diff) {
+    suppressEditorChange = true;
+    try {
+      editorView.dispatch({
+        changes: diff,
+        userEvent: "input.replace",
+        annotations: Transaction.addToHistory.of(addToHistory),
+      });
+    } finally {
+      suppressEditorChange = false;
+    }
+  }
   if (resetScroll) {
     editorView.scrollDOM.scrollTop = 0;
     editorView.scrollDOM.scrollLeft = 0;
   }
+  hooks.handleHistoryStateChange();
   requestEditorMeasure();
+  return Boolean(diff);
+}
+
+export function switchEditorTab(
+  tabId,
+  content = "",
+  { readOnly = false, isLargeFile = false, resetState = false, resetScroll = false } = {}
+) {
+  if (!editorView) return;
+
+  if (currentTabId != null && currentTabId !== tabId) {
+    tabStates.set(currentTabId, editorView.state);
+    tabScrollPositions.set(currentTabId, {
+      top: editorView.scrollDOM.scrollTop,
+      left: editorView.scrollDOM.scrollLeft,
+    });
+  }
+
+  suppressEditorChange = true;
+  try {
+    if (tabId == null) {
+      currentTabId = null;
+      state.editorReadOnly = false;
+      state.editorSyntaxDisabled = false;
+      editorView.setState(createTabState(""));
+      editorView.scrollDOM.scrollTop = 0;
+      editorView.scrollDOM.scrollLeft = 0;
+      return;
+    }
+
+    const wantWordWrap = Boolean(state.displayPrefs.wordWrap);
+    const wantPlaceholder = t("editor.placeholder");
+    const wantReadOnly = Boolean(readOnly);
+    const wantDisableSyntax = Boolean(readOnly || isLargeFile);
+    const nextConfig = {
+      wordWrap: wantWordWrap,
+      placeholder: wantPlaceholder,
+      readOnly: wantReadOnly,
+      disableSyntax: wantDisableSyntax,
+    };
+    const shouldCreateFresh = resetState || !tabStates.has(tabId);
+    const nextState = shouldCreateFresh
+      ? createTabState(content, { readOnly: wantReadOnly, isLargeFile })
+      : tabStates.get(tabId);
+
+    editorView.setState(nextState);
+    currentTabId = tabId;
+    state.editorReadOnly = wantReadOnly;
+    state.editorSyntaxDisabled = wantDisableSyntax;
+
+    if (!shouldCreateFresh) {
+      const prevConfig = tabCompartmentConfigs.get(tabId);
+      const effects = [];
+      if (!prevConfig || prevConfig.wordWrap !== wantWordWrap) {
+        effects.push(lineWrapCompartment.reconfigure(wantWordWrap ? EditorView.lineWrapping : []));
+      }
+      if (!prevConfig || prevConfig.placeholder !== wantPlaceholder) {
+        effects.push(placeholderCompartment.reconfigure(placeholder(wantPlaceholder)));
+      }
+      if (!prevConfig || prevConfig.readOnly !== wantReadOnly) {
+        effects.push(readOnlyCompartment.reconfigure(buildReadOnlyExtensions(wantReadOnly)));
+      }
+      if (!prevConfig || prevConfig.disableSyntax !== wantDisableSyntax) {
+        effects.push(syntaxHighlightCompartment.reconfigure(buildSyntaxExtensions(wantDisableSyntax)));
+      }
+      if (effects.length > 0) {
+        editorView.dispatch({
+          effects,
+          annotations: Transaction.addToHistory.of(false),
+        });
+      }
+
+      const diff = computeMinimalDiff(editorView.state.doc.toString(), content);
+      if (diff) {
+        editorView.dispatch({
+          changes: diff,
+          userEvent: "input.replace",
+          annotations: Transaction.addToHistory.of(true),
+        });
+      }
+    }
+
+    tabCompartmentConfigs.set(tabId, nextConfig);
+
+    const savedScroll = !resetState && !resetScroll ? tabScrollPositions.get(tabId) : null;
+    editorView.scrollDOM.scrollTop = savedScroll ? savedScroll.top : 0;
+    editorView.scrollDOM.scrollLeft = savedScroll ? savedScroll.left : 0;
+    tabStates.set(tabId, editorView.state);
+  } finally {
+    suppressEditorChange = false;
+  }
+
+  hooks.handleHistoryStateChange();
+  requestEditorMeasure();
+}
+
+export function setEditorContent(text, { resetScroll = false, addToHistory = true } = {}) {
+  applyEditorContentDiff(text, { addToHistory, resetScroll });
 }
 
 function flushPreEnterEdit(currentText) {
@@ -582,116 +859,8 @@ export async function handleDroppedImages(imagePaths) {
 export function initEditor() {
   if (editorView || !dom.editorHost) return;
 
-  const leafmarkKeymap = Prec.high(
-    keymap.of([
-      {
-        key: "Enter",
-        run: handleListEnterCommand,
-      },
-      {
-        key: "Tab",
-        run: handleTabIndent,
-      },
-      {
-        key: "Shift-Tab",
-        run: handleShiftTabOutdent,
-      },
-      {
-        key: "Mod-z",
-        run: () => {
-          hooks.handleUndo();
-          return true;
-        },
-      },
-      {
-        key: "Mod-Shift-z",
-        run: () => {
-          hooks.handleRedo();
-          return true;
-        },
-      },
-      {
-        key: "Mod-y",
-        run: () => {
-          hooks.handleRedo();
-          return true;
-        },
-      },
-      {
-        key: "Mod-b",
-        run: (view) => toggleInlineWrap(view, "**"),
-      },
-      {
-        key: "Mod-i",
-        run: (view) => toggleInlineWrap(view, "*"),
-      },
-      {
-        key: "Mod-`",
-        run: (view) => toggleInlineWrap(view, "`"),
-      },
-      {
-        key: "Mod-k",
-        run: insertMarkdownLink,
-      },
-    ])
-  );
-
-  const extensions = [
-    leafmarkKeymap,
-    keymap.of(defaultKeymap),
-    lineNumbers(),
-    highlightActiveLine(),
-    highlightActiveLineGutter(),
-    drawSelection(),
-    rectangularSelection(),
-    bracketMatching(),
-    indentUnit.of("  "),
-    EditorState.tabSize.of(2),
-    placeholderCompartment.of(placeholder(t("editor.placeholder"))),
-    syntaxHighlightCompartment.of([
-      markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
-      syntaxHighlighting(leafmarkHighlightStyle),
-    ]),
-    readOnlyCompartment.of([]),
-    leafmarkEditorTheme,
-    lineWrapCompartment.of(state.displayPrefs.wordWrap ? EditorView.lineWrapping : []),
-    EditorView.updateListener.of((update) => {
-      if (update.docChanged && !suppressEditorChange) {
-        hooks.handleEditorInput();
-      } else if (update.selectionSet && !suppressEditorChange) {
-        updateCursorAndCounts();
-      }
-    }),
-    EditorView.domEventHandlers({
-      paste(event, view) {
-        const items = event.clipboardData?.items;
-        if (!items) return false;
-        for (const item of items) {
-          if (item.kind === "file" && item.type.startsWith("image/")) {
-            const file = item.getAsFile();
-            if (!file) continue;
-            event.preventDefault();
-            handleImagePaste(file, view);
-            return true;
-          }
-        }
-        return false;
-      },
-    }),
-    EditorView.contentAttributes.of({
-      spellcheck: "false",
-      autocapitalize: "off",
-      autocomplete: "off",
-      autocorrect: "off",
-      "aria-label": t("editor.aria"),
-    }),
-  ];
-
   editorView = new EditorView({
-    state: EditorState.create({
-      doc: "",
-      extensions,
-    }),
+    state: createTabState(""),
     parent: dom.editorHost,
   });
 }
@@ -723,29 +892,26 @@ export function applyEditorPerformanceMode(active) {
 
   if (wantReadOnly !== state.editorReadOnly) {
     state.editorReadOnly = wantReadOnly;
-    effects.push(
-      readOnlyCompartment.reconfigure(
-        wantReadOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : []
-      )
-    );
+    effects.push(readOnlyCompartment.reconfigure(buildReadOnlyExtensions(wantReadOnly)));
   }
 
   if (wantDisableSyntax !== state.editorSyntaxDisabled) {
     state.editorSyntaxDisabled = wantDisableSyntax;
-    effects.push(
-      syntaxHighlightCompartment.reconfigure(
-        wantDisableSyntax
-          ? []
-          : [
-              markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
-              syntaxHighlighting(leafmarkHighlightStyle),
-            ]
-      )
-    );
+    effects.push(syntaxHighlightCompartment.reconfigure(buildSyntaxExtensions(wantDisableSyntax)));
   }
 
   if (effects.length > 0) {
-    editorView.dispatch({ effects });
+    editorView.dispatch({
+      effects,
+      annotations: Transaction.addToHistory.of(false),
+    });
+    if (currentTabId != null) {
+      const cfg = tabCompartmentConfigs.get(currentTabId);
+      if (cfg) {
+        cfg.readOnly = wantReadOnly;
+        cfg.disableSyntax = wantDisableSyntax;
+      }
+    }
     requestEditorMeasure();
   }
 }
@@ -990,16 +1156,31 @@ export function isEditorReadOnly() {
 
 export function reconfigureWordWrap(enabled) {
   if (!editorView) return;
+  const nextWordWrap = Boolean(enabled);
   editorView.dispatch({
-    effects: lineWrapCompartment.reconfigure(enabled ? EditorView.lineWrapping : []),
+    effects: lineWrapCompartment.reconfigure(nextWordWrap ? EditorView.lineWrapping : []),
+    annotations: Transaction.addToHistory.of(false),
   });
+  if (currentTabId != null) {
+    const cfg = tabCompartmentConfigs.get(currentTabId);
+    if (cfg) {
+      cfg.wordWrap = nextWordWrap;
+    }
+  }
 }
 
 export function reconfigurePlaceholder(text) {
   if (!editorView) return;
   editorView.dispatch({
     effects: placeholderCompartment.reconfigure(placeholder(text)),
+    annotations: Transaction.addToHistory.of(false),
   });
+  if (currentTabId != null) {
+    const cfg = tabCompartmentConfigs.get(currentTabId);
+    if (cfg) {
+      cfg.placeholder = text;
+    }
+  }
 }
 
 export function setupSplitter() {
