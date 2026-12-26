@@ -35,6 +35,26 @@ leafmark 內建這兩套工具，只有在需要時才載入對應的工具。�
 
 **圖片**：請先儲存文件，再貼上或拖入 PNG、JPEG、GIF 或 WebP 圖片（每張上限 15 MiB）。leafmark 會將圖片存入文件所在目錄下的 `assets/`，並插入相對路徑連結。預覽透過 `leafmark-asset` 載入本機圖片。若使用「**另存新檔**」將文件存到其他目錄，請留意狀態列中關於圖片相對路徑的警告。圖片仍留在原目錄。
 
+### Mermaid 圖表範例
+
+將以下程式碼區塊貼到 Markdown 頁籤中。即使離線，預覽區的流程圖也會隨著編輯即時更新。
+
+````markdown
+```mermaid
+flowchart TD
+  A[Push] --> B{Tests pass?}
+  B -->|Yes| C[Deploy]
+  B -->|No| D[Fix]
+```
+````
+
+```mermaid
+flowchart TD
+  A[Push] --> B{Tests pass?}
+  B -->|Yes| C[Deploy]
+  B -->|No| D[Fix]
+```
+
 ## 工作區與搜尋
 
 選擇「**檔案 → 開啟資料夾…**」即可開啟可收合的資料夾側欄。按 `Ctrl+E` 可依檔名或路徑搜尋已開啟的頁籤和資料夾內的檔案。視窗寬度小於 760 px 時，資料夾和大綱側欄會自動隱藏。

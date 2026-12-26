@@ -35,6 +35,26 @@ Both renderers ship with the app. Each loads only when needed. Ordinary Markdown
 
 **Images:** Save the document first, then paste or drop a PNG, JPEG, GIF or WebP image (up to 15 MiB). leafmark saves it in `assets/` beside the document and inserts a relative link. The preview loads local images through `leafmark-asset`. After **Save As** to another directory, check the status bar for a warning about relative images. The images stay in the original directory.
 
+### Mermaid Diagram Example
+
+Paste this block into a Markdown tab. The preview updates the flowchart as you edit, even offline.
+
+````markdown
+```mermaid
+flowchart TD
+  A[Push] --> B{Tests pass?}
+  B -->|Yes| C[Deploy]
+  B -->|No| D[Fix]
+```
+````
+
+```mermaid
+flowchart TD
+  A[Push] --> B{Tests pass?}
+  B -->|Yes| C[Deploy]
+  B -->|No| D[Fix]
+```
+
 ## Workspace and search
 
 **File → Open Folder…** opens a collapsible folder sidebar. `Ctrl+E` searches open tabs and folder files by name or path. Below 760 px, the folder and outline sidebars hide automatically.
