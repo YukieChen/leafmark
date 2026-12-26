@@ -16,8 +16,10 @@ let hooks = {
   handleRedo: async () => {},
   openSearchPanel: () => {},
   openGotoLineDialog: () => {},
+  applyMarkdownFormat: () => {},
   setViewMode: () => {},
   setOutlineOpen: () => {},
+  setShowToolbar: () => {},
   setWordWrap: () => {},
   setScrollSync: () => {},
   adjustZoom: () => {},
@@ -287,6 +289,10 @@ export function bindMenubar() {
     runMenuAction(() => hooks.openSearchPanel("allOpenTabs", "search"))
   );
   dom.miGotoLine.addEventListener("click", () => runMenuAction(hooks.openGotoLineDialog));
+  dom.miFmtBold?.addEventListener("click", () => runMenuAction(() => hooks.applyMarkdownFormat("bold")));
+  dom.miFmtItalic?.addEventListener("click", () => runMenuAction(() => hooks.applyMarkdownFormat("italic")));
+  dom.miFmtCode?.addEventListener("click", () => runMenuAction(() => hooks.applyMarkdownFormat("code")));
+  dom.miFmtLink?.addEventListener("click", () => runMenuAction(() => hooks.applyMarkdownFormat("link")));
 
   // View menu
   for (const item of dom.miModeButtons) {
@@ -296,6 +302,9 @@ export function bindMenubar() {
   }
   dom.miOutline.addEventListener("click", () =>
     runMenuAction(() => hooks.setOutlineOpen(!state.displayPrefs.outlineOpen))
+  );
+  dom.miShowToolbar?.addEventListener("click", () =>
+    runMenuAction(() => hooks.setShowToolbar(!state.displayPrefs.showToolbar))
   );
   dom.miWordWrap.addEventListener("click", () =>
     runMenuAction(() => hooks.setWordWrap(!state.displayPrefs.wordWrap))

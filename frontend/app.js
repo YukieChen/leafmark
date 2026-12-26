@@ -42,6 +42,7 @@ import {
   reconfigureWordWrap,
   reconfigurePlaceholder,
   setupSplitter,
+  applyMarkdownFormat,
 } from "./modules/editor.js";
 import {
   initSearch,
@@ -51,6 +52,7 @@ import {
   stepSearchMatch,
   renderSearchResults,
   runSearch,
+  updateSearchDialogPosition,
   bindSearchEvents,
 } from "./modules/search.js";
 import {
@@ -71,6 +73,7 @@ import {
   setWordWrap,
   setScrollSync,
   setOutlineOpen,
+  setShowToolbar,
   setZoomPercent,
   adjustZoom,
   openDisplayModal,
@@ -213,6 +216,12 @@ function updateToolbarForActiveTab(active) {
   if (dom.miPrint) {
     dom.miPrint.disabled = isReadOnly;
     dom.miPrint.title = isReadOnly ? roTitle : "";
+  }
+  for (const el of [dom.miFmtBold, dom.miFmtItalic, dom.miFmtCode, dom.miFmtLink]) {
+    if (el) {
+      el.disabled = isReadOnly;
+      el.title = isReadOnly ? roTitle : "";
+    }
   }
   for (const btn of dom.modeButtons) {
     if (btn.dataset.mode === "split" || btn.dataset.mode === "preview") {
@@ -1320,6 +1329,7 @@ function wireModuleHooks() {
     closeThemeModal,
     populateExportStyleSelect,
     refreshPreview,
+    updateSearchDialogPosition,
   });
   initMenubar({
     openFilePaths,
@@ -1335,8 +1345,10 @@ function wireModuleHooks() {
     handleRedo,
     openSearchPanel,
     openGotoLineDialog,
+    applyMarkdownFormat,
     setViewMode,
     setOutlineOpen,
+    setShowToolbar,
     setWordWrap,
     setScrollSync,
     adjustZoom,

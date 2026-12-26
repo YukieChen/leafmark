@@ -40,6 +40,7 @@ let hooks = {
   closeThemeModal: () => {},
   populateExportStyleSelect: () => {},
   refreshPreview: () => {},
+  updateSearchDialogPosition: () => {},
 };
 
 export function initModals(deps = {}) {
@@ -92,6 +93,7 @@ export function loadDisplayPrefs() {
       wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
       scrollSync: typeof parsed.scrollSync === "boolean" ? parsed.scrollSync : DEFAULT_DISPLAY_PREFS.scrollSync,
       outlineOpen: typeof parsed.outlineOpen === "boolean" ? parsed.outlineOpen : DEFAULT_DISPLAY_PREFS.outlineOpen,
+      showToolbar: typeof parsed.showToolbar === "boolean" ? parsed.showToolbar : DEFAULT_DISPLAY_PREFS.showToolbar,
       restoreSession: typeof parsed.restoreSession === "boolean" ? parsed.restoreSession : DEFAULT_DISPLAY_PREFS.restoreSession,
       zoomPercent: Math.round(clampNumber(parsed.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent) / 10) * 10,
       editorFontFamily: safeCssFontFamily(parsed.editorFontFamily) || DEFAULT_DISPLAY_PREFS.editorFontFamily,
@@ -126,6 +128,7 @@ function toBackendDisplayPrefs(prefs) {
     wordWrap: Boolean(prefs.wordWrap),
     scrollSync: Boolean(prefs.scrollSync),
     outlineOpen: Boolean(prefs.outlineOpen),
+    showToolbar: typeof prefs.showToolbar === "boolean" ? prefs.showToolbar : DEFAULT_DISPLAY_PREFS.showToolbar,
     restoreSession: typeof prefs.restoreSession === "boolean" ? prefs.restoreSession : DEFAULT_DISPLAY_PREFS.restoreSession,
     zoom: Math.round(clampNumber(prefs.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent)),
     editorFont: toBackendFontValue(prefs.editorFontFamily, DEFAULT_DISPLAY_PREFS.editorFontFamily),
@@ -141,6 +144,7 @@ function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
     scrollSync: typeof backendPrefs.scrollSync === "boolean" ? backendPrefs.scrollSync : basePrefs.scrollSync,
     outlineOpen: typeof backendPrefs.outlineOpen === "boolean" ? backendPrefs.outlineOpen : basePrefs.outlineOpen,
+    showToolbar: typeof backendPrefs.showToolbar === "boolean" ? backendPrefs.showToolbar : basePrefs.showToolbar,
     restoreSession: typeof backendPrefs.restoreSession === "boolean" ? backendPrefs.restoreSession : basePrefs.restoreSession,
     zoomPercent: Math.round(clampNumber(backendPrefs.zoom, 70, 220, basePrefs.zoomPercent) / 10) * 10,
     editorFontFamily: fromBackendFontValue(backendPrefs.editorFont, DEFAULT_DISPLAY_PREFS.editorFontFamily),
@@ -328,9 +332,11 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
   document.documentElement.style.setProperty("--preview-font-size", previewFontSize);
 
   dom.editorPane.classList.toggle("no-wrap", !prefs.wordWrap);
+  dom.toolbar?.classList.toggle("hidden", !prefs.showToolbar);
   setMenuItemChecked(dom.miWordWrap, prefs.wordWrap);
   setMenuItemChecked(dom.miScrollSync, prefs.scrollSync);
   setMenuItemChecked(dom.miOutline, prefs.outlineOpen);
+  setMenuItemChecked(dom.miShowToolbar, prefs.showToolbar);
   if (dom.btnOutline) {
     dom.btnOutline.classList.toggle("active", prefs.outlineOpen);
     dom.btnOutline.setAttribute("aria-pressed", String(prefs.outlineOpen));
@@ -349,7 +355,10 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
     if (prefs.wordWrap) {
       hooks.getEditorView().scrollDOM.scrollLeft = 0;
     }
-    hooks.requestEditorMeasure();
+  }
+  hooks.requestEditorMeasure();
+  if (state.searchOpen) {
+    hooks.updateSearchDialogPosition();
   }
   if (langChanged) {
     refreshDynamicI18n();
@@ -375,6 +384,12 @@ export function setOutlineOpen(enabled) {
   if (state.displayPrefs.outlineOpen) {
     hooks.renderOutline(hooks.getEditorText());
   }
+}
+
+export function setShowToolbar(enabled) {
+  state.displayPrefs.showToolbar = Boolean(enabled);
+  if (dom.dsShowToolbar) dom.dsShowToolbar.checked = state.displayPrefs.showToolbar;
+  applyDisplayPrefs({ persist: true, immediate: true });
 }
 
 export function setZoomPercent(nextPercent, { immediate = false } = {}) {
@@ -412,6 +427,7 @@ export function fillDisplaySettingsForm() {
   dom.dsZoomPercent.value = String(p.zoomPercent);
   dom.dsWordWrap.checked = p.wordWrap;
   if (dom.dsScrollSync) dom.dsScrollSync.checked = p.scrollSync;
+  if (dom.dsShowToolbar) dom.dsShowToolbar.checked = Boolean(p.showToolbar);
   if (dom.dsRestoreSession) dom.dsRestoreSession.checked = Boolean(p.restoreSession);
 }
 
@@ -612,6 +628,7 @@ export function bindDisplayAndGotoEvents() {
   });
   dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
   dom.dsScrollSync.addEventListener("change", () => setScrollSync(dom.dsScrollSync.checked));
+  dom.dsShowToolbar?.addEventListener("change", () => setShowToolbar(dom.dsShowToolbar.checked));
   dom.dsRestoreSession?.addEventListener("change", () => {
     state.displayPrefs.restoreSession = Boolean(dom.dsRestoreSession.checked);
     saveDisplayPrefs({ immediate: true });

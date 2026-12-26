@@ -315,6 +315,140 @@ function handleShiftTabOutdent(view) {
   return true;
 }
 
+function countRun(doc, pos, step) {
+  let count = 0;
+  let i = step < 0 ? pos - 1 : pos;
+  while (i >= 0 && i < doc.length && doc.sliceString(i, i + 1) === "*") {
+    count += 1;
+    i += step;
+  }
+  return count;
+}
+
+function hasOuterMarker(doc, from, to, marker) {
+  const len = marker.length;
+  if (from < len || doc.length - to < len) return false;
+  if (doc.sliceString(from - len, from) !== marker) return false;
+  if (doc.sliceString(to, to + len) !== marker) return false;
+  if (marker === "*") {
+    return countRun(doc, from, -1) % 2 === 1 && countRun(doc, to, 1) % 2 === 1;
+  }
+  return true;
+}
+
+function isSelfWrapped(selected, marker) {
+  const len = marker.length;
+  if (selected.length < len * 2 || !selected.startsWith(marker) || !selected.endsWith(marker)) {
+    return false;
+  }
+  if (marker === "*") {
+    const lead = selected.match(/^\*+/)[0].length;
+    const trail = selected.match(/\*+$/)[0].length;
+    return lead % 2 === 1 && trail % 2 === 1;
+  }
+  return true;
+}
+
+export function toggleInlineWrap(view, marker) {
+  if (!view || view.state.readOnly || view.composing) return false;
+  const { state: edState } = view;
+  const { from, to } = edState.selection.main;
+  const len = marker.length;
+
+  if (from === to) {
+    if (hasOuterMarker(edState.doc, from, from, marker)) {
+      view.dispatch({
+        changes: { from: from - len, to: from + len, insert: "" },
+        selection: { anchor: from - len },
+        scrollIntoView: true,
+      });
+    } else {
+      view.dispatch({
+        changes: { from, to, insert: marker + marker },
+        selection: { anchor: from + len },
+        scrollIntoView: true,
+      });
+    }
+    return true;
+  }
+
+  if (hasOuterMarker(edState.doc, from, to, marker)) {
+    view.dispatch({
+      changes: [
+        { from: from - len, to: from, insert: "" },
+        { from: to, to: to + len, insert: "" },
+      ],
+      selection: { anchor: from - len, head: to - len },
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  const selected = edState.sliceDoc(from, to);
+  if (isSelfWrapped(selected, marker)) {
+    const inner = selected.slice(len, -len);
+    view.dispatch({
+      changes: { from, to, insert: inner },
+      selection: { anchor: from, head: from + inner.length },
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  view.dispatch({
+    changes: { from, to, insert: `${marker}${selected}${marker}` },
+    selection: { anchor: from + len, head: to + len },
+    scrollIntoView: true,
+  });
+  return true;
+}
+
+export function insertMarkdownLink(view) {
+  if (!view || view.state.readOnly || view.composing) return false;
+  const { from, to } = view.state.selection.main;
+  const selected = from < to ? view.state.sliceDoc(from, to) : "";
+
+  if (selected && /^https?:\/\/\S+$/i.test(selected)) {
+    const insert = `[text](${selected})`;
+    view.dispatch({
+      changes: { from, to, insert },
+      selection: { anchor: from + 1, head: from + 5 },
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  if (selected) {
+    const insert = `[${selected}](url)`;
+    const urlStart = from + selected.length + 3;
+    view.dispatch({
+      changes: { from, to, insert },
+      selection: { anchor: urlStart, head: urlStart + 3 },
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  const insert = "[text](url)";
+  view.dispatch({
+    changes: { from, to, insert },
+    selection: { anchor: from + 1, head: from + 5 },
+    scrollIntoView: true,
+  });
+  return true;
+}
+
+export function applyMarkdownFormat(kind) {
+  if (!editorView) return false;
+  let handled = false;
+  if (kind === "bold") handled = toggleInlineWrap(editorView, "**");
+  else if (kind === "italic") handled = toggleInlineWrap(editorView, "*");
+  else if (kind === "code") handled = toggleInlineWrap(editorView, "`");
+  else if (kind === "link") handled = insertMarkdownLink(editorView);
+  editorView.focus();
+  return handled;
+}
+
 function formatMarkdownImage(relPath) {
   const path = /[\s()]/.test(relPath) ? `<${relPath}>` : relPath;
   return `![](${path})`;
@@ -482,6 +616,22 @@ export function initEditor() {
           hooks.handleRedo();
           return true;
         },
+      },
+      {
+        key: "Mod-b",
+        run: (view) => toggleInlineWrap(view, "**"),
+      },
+      {
+        key: "Mod-i",
+        run: (view) => toggleInlineWrap(view, "*"),
+      },
+      {
+        key: "Mod-`",
+        run: (view) => toggleInlineWrap(view, "`"),
+      },
+      {
+        key: "Mod-k",
+        run: insertMarkdownLink,
       },
     ])
   );

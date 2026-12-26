@@ -19,8 +19,27 @@ export function initSearch(deps = {}) {
 // ---------- Multi-File Search & Replace ----------
 
 export function getSearchDialogMinTop() {
-  const toolbarBottom = dom.toolbar ? dom.toolbar.getBoundingClientRect().bottom : 0;
-  return Math.max(8, Math.ceil(toolbarBottom) + 6);
+  const toolbarRect = dom.toolbar ? dom.toolbar.getBoundingClientRect() : null;
+  const toolbarVisible =
+    Boolean(dom.toolbar) &&
+    !dom.toolbar.classList.contains("hidden") &&
+    Boolean(toolbarRect) &&
+    toolbarRect.height > 0;
+  const anchorBottom = toolbarVisible
+    ? toolbarRect.bottom
+    : dom.menubar
+      ? dom.menubar.getBoundingClientRect().bottom
+      : 0;
+  return Math.max(8, Math.ceil(anchorBottom) + 6);
+}
+
+export function updateSearchDialogPosition() {
+  if (!state.searchOpen || !dom.searchDialog) return;
+  if (state.searchDialogPos) {
+    applySearchDialogPosition(state.searchDialogPos);
+  } else {
+    dom.searchDialog.style.top = `${getSearchDialogMinTop()}px`;
+  }
 }
 
 export function clampSearchDialogPosition(left, top) {
@@ -84,14 +103,7 @@ export function setupSearchDialogDrag() {
   dom.searchDialogHeader.addEventListener("pointerup", endDrag);
   dom.searchDialogHeader.addEventListener("pointercancel", endDrag);
 
-  window.addEventListener("resize", () => {
-    if (!state.searchOpen) return;
-    if (state.searchDialogPos) {
-      applySearchDialogPosition(state.searchDialogPos);
-    } else if (dom.searchDialog) {
-      dom.searchDialog.style.top = `${getSearchDialogMinTop()}px`;
-    }
-  });
+  window.addEventListener("resize", updateSearchDialogPosition);
 }
 
 function readSingleLineSelection() {
@@ -108,11 +120,7 @@ export function openSearchPanel(scope = null, focusTarget = "search") {
   dom.searchDialog.classList.remove("hidden");
   dom.btnSearch.classList.add("active");
 
-  if (state.searchDialogPos) {
-    applySearchDialogPosition(state.searchDialogPos);
-  } else if (dom.searchDialog) {
-    dom.searchDialog.style.top = `${getSearchDialogMinTop()}px`;
-  }
+  updateSearchDialogPosition();
 
   if (scope) {
     setSearchScope(scope);
@@ -258,11 +266,7 @@ export function renderSearchResults() {
 
   dom.searchResults.appendChild(frag);
   dom.searchResults.classList.remove("hidden");
-  if (state.searchDialogPos) {
-    applySearchDialogPosition(state.searchDialogPos);
-  } else if (dom.searchDialog) {
-    dom.searchDialog.style.top = `${getSearchDialogMinTop()}px`;
-  }
+  updateSearchDialogPosition();
 
   const activeEl = dom.searchResults.querySelector(".result-item.active");
   if (activeEl) {

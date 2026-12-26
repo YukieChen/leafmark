@@ -43,6 +43,11 @@
           <button id="mi-find-all" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.findAll">Find in All Tabs</span><span class="menu-shortcut">Ctrl+Shift+F</span></button>
           <div class="menu-sep" role="separator"></div>
           <button id="mi-goto-line" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.gotoLine">Go to Line…</span><span class="menu-shortcut">Ctrl+G</span></button>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-fmt-bold" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.formatBold">Bold</span><span class="menu-shortcut">Ctrl+B</span></button>
+          <button id="mi-fmt-italic" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.formatItalic">Italic</span><span class="menu-shortcut">Ctrl+I</span></button>
+          <button id="mi-fmt-code" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.formatCode">Inline Code</span><span class="menu-shortcut">Ctrl+`</span></button>
+          <button id="mi-fmt-link" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.formatLink">Insert Link</span><span class="menu-shortcut">Ctrl+K</span></button>
         </div>
       </div>
 
@@ -54,6 +59,7 @@
           <button id="mi-mode-preview" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="preview"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modePreview">Preview Only</span><span class="menu-shortcut"></span></button>
           <div class="menu-sep" role="separator"></div>
           <button id="mi-outline" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.outline">Outline Sidebar</span><span class="menu-shortcut"></span></button>
+          <button id="mi-show-toolbar" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.showToolbar">Show Toolbar</span><span class="menu-shortcut"></span></button>
           <button id="mi-word-wrap" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.wordWrap">Word Wrap</span><span class="menu-shortcut"></span></button>
           <button id="mi-scroll-sync" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.scrollSync">Sync Scrolling</span><span class="menu-shortcut"></span></button>
           <div class="menu-sep" role="separator"></div>
@@ -490,6 +496,10 @@
         <label class="export-check-row">
           <input id="ds-scroll-sync" type="checkbox" />
           <span data-i18n="display.scrollSync">Sync scrolling between editor and preview</span>
+        </label>
+        <label class="export-check-row">
+          <input id="ds-show-toolbar" type="checkbox" checked />
+          <span data-i18n="display.showToolbar">Show toolbar</span>
         </label>
         <label class="export-check-row">
           <input id="ds-restore-session" type="checkbox" checked />

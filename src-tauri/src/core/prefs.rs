@@ -27,6 +27,7 @@ const DISPLAY_PREF_KEYS: &[&str] = &[
     "wordWrap",
     "scrollSync",
     "outlineOpen",
+    "showToolbar",
     "restoreSession",
     "zoom",
     "editorFont",
@@ -58,6 +59,10 @@ fn default_scroll_sync() -> bool {
 
 fn default_outline_open() -> bool {
     false
+}
+
+fn default_show_toolbar() -> bool {
+    true
 }
 
 fn default_restore_session() -> bool {
@@ -101,6 +106,8 @@ pub struct DisplayPrefs {
     pub scroll_sync: bool,
     #[serde(default = "default_outline_open")]
     pub outline_open: bool,
+    #[serde(default = "default_show_toolbar")]
+    pub show_toolbar: bool,
     #[serde(default = "default_restore_session")]
     pub restore_session: bool,
     pub zoom: u16,
@@ -117,6 +124,7 @@ impl Default for DisplayPrefs {
             word_wrap: default_word_wrap(),
             scroll_sync: default_scroll_sync(),
             outline_open: default_outline_open(),
+            show_toolbar: default_show_toolbar(),
             restore_session: default_restore_session(),
             zoom: default_zoom(),
             editor_font: default_font(),
@@ -565,6 +573,7 @@ mod tests {
                 word_wrap: false,
                 scroll_sync: true,
                 outline_open: true,
+                show_toolbar: false,
                 restore_session: false,
                 zoom: 130,
                 editor_font: "Cascadia Mono, monospace".to_string(),
@@ -579,6 +588,7 @@ mod tests {
         assert!(!saved.word_wrap);
         assert!(saved.scroll_sync);
         assert!(saved.outline_open);
+        assert!(!saved.show_toolbar);
         assert!(!saved.restore_session);
         assert_eq!(saved.zoom, 130);
         assert_eq!(saved.editor_font_size_px, 18);
@@ -604,6 +614,7 @@ mod tests {
                 word_wrap: true,
                 scroll_sync: false,
                 outline_open: false,
+                show_toolbar: true,
                 restore_session: true,
                 zoom: 10,
                 editor_font: "JetBrains Mono; background: red".to_string(),
@@ -625,6 +636,7 @@ mod tests {
                 word_wrap: false,
                 scroll_sync: true,
                 outline_open: false,
+                show_toolbar: false,
                 restore_session: true,
                 zoom: 999,
                 editor_font: r#""Noto Sans TC", "PingFang TC", sans-serif"#.to_string(),
@@ -680,6 +692,7 @@ mod tests {
         assert!(!res.prefs.word_wrap);
         assert!(!res.prefs.scroll_sync);
         assert!(!res.prefs.outline_open);
+        assert!(res.prefs.show_toolbar);
         assert!(res.prefs.restore_session);
         assert_eq!(res.prefs.zoom, 120);
         assert_eq!(res.prefs.editor_font_size_px, 14);
@@ -717,6 +730,7 @@ mod tests {
             word_wrap: false,
             scroll_sync: false,
             outline_open: false,
+            show_toolbar: false,
             restore_session: true,
             zoom: 115,
             editor_font: "system".to_string(),
@@ -794,6 +808,7 @@ mod tests {
             word_wrap: false,
             scroll_sync: true,
             outline_open: true,
+            show_toolbar: true,
             restore_session: true,
             zoom: 125,
             editor_font: "Cascadia Mono, monospace".to_string(),
@@ -1110,5 +1125,37 @@ mod tests {
         let reloaded_only_lang = DisplayPrefsStore::load_in_dir(dir.path.clone());
         assert!(reloaded_only_lang.get().exists);
         assert_eq!(reloaded_only_lang.get().prefs.language, "ja");
+    }
+
+    #[test]
+    fn show_toolbar_roundtrip_and_legacy_default() {
+        let dir = TestDir::new("show-toolbar");
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(store.get().prefs.show_toolbar);
+
+        let saved = store
+            .save(DisplayPrefs {
+                show_toolbar: false,
+                ..DisplayPrefs::default()
+            })
+            .unwrap();
+        assert!(!saved.show_toolbar);
+
+        let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded.get().exists);
+        assert!(!reloaded.get().prefs.show_toolbar);
+
+        // File containing only showToolbar is recognized as having display prefs.
+        let prefs_path = dir.path.join(PREFERENCES_FILE);
+        fs::write(&prefs_path, br#"{"showToolbar":false}"#).unwrap();
+        let reloaded_only_tb = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded_only_tb.get().exists);
+        assert!(!reloaded_only_tb.get().prefs.show_toolbar);
+
+        // Legacy file without showToolbar defaults to true.
+        fs::write(&prefs_path, br#"{"wordWrap":true,"zoom":100}"#).unwrap();
+        let reloaded_legacy = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded_legacy.get().exists);
+        assert!(reloaded_legacy.get().prefs.show_toolbar);
     }
 }
