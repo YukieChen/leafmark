@@ -283,6 +283,19 @@ export function closeExportEditorPanel() {
   applyExportPreview(getSelectedExportStyle());
 }
 
+function setActiveExportFormat(format) {
+  const buttons = {
+    html: dom.btnExportRunHtml,
+    docx: dom.btnExportRunDocx,
+    pdf: dom.btnExportRunPdf,
+  };
+  const active = format === "html" || format === "docx" ? format : "pdf";
+  for (const [name, button] of Object.entries(buttons)) {
+    button?.classList.toggle("primary", name === active);
+  }
+  return buttons[active];
+}
+
 export async function openExportModal(preferredFormat = "pdf") {
   if (state.themeModalOpen) {
     hooks.closeThemeModal();
@@ -304,13 +317,7 @@ export async function openExportModal(preferredFormat = "pdf") {
   }
   state.exportModalOpen = true;
   dom.exportModalBackdrop.classList.remove("hidden");
-  if (preferredFormat === "docx") {
-    dom.btnExportRunDocx?.focus();
-  } else if (preferredFormat === "html") {
-    dom.btnExportRunHtml?.focus();
-  } else {
-    dom.exportStyleSelect?.focus();
-  }
+  setActiveExportFormat(preferredFormat)?.focus();
 }
 
 export function closeExportModal() {
@@ -441,6 +448,7 @@ export async function handlePrintDocument(styleId = null) {
 }
 
 export async function handleExportTabToHtml() {
+  setActiveExportFormat("html");
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
@@ -468,6 +476,7 @@ export async function handleExportTabToHtml() {
 }
 
 export async function handleExportTabToDocx() {
+  setActiveExportFormat("docx");
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
@@ -495,6 +504,7 @@ export async function handleExportTabToDocx() {
 }
 
 export async function handleExportTabToPdf() {
+  setActiveExportFormat("pdf");
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
