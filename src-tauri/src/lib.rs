@@ -6,6 +6,7 @@ use crate::core::assets::{
     MAX_IMAGE_BASE64_LEN, MAX_IMAGE_BYTES, PREVIEW_ASSET_SCHEME,
 };
 use crate::core::docx::export_markdown_to_docx;
+use crate::core::folder;
 use crate::core::export::{
     build_print_document_with_base_dir, export_markdown_to_html_with_base_dir,
     export_markdown_to_pdf_with_base_dir, ExportStyle, ExportStyleStore, ExportStylesSnapshot,
@@ -43,6 +44,7 @@ pub struct AppState {
     pub themes: Mutex<ThemeStore>,
     pub export_styles: Mutex<ExportStyleStore>,
     pub display_prefs: Mutex<DisplayPrefsStore>,
+    authorized_folder_root: Mutex<Option<PathBuf>>,
     pub preview_assets: Mutex<PreviewAssetRegistry>,
     pub recovery: RecoveryStore,
     pub recovered_count: AtomicUsize,
@@ -62,12 +64,19 @@ impl AppState {
         let data_dir = resolve_app_data_dir();
         let display_prefs = DisplayPrefsStore::load_in_dir(data_dir.clone());
         let initial_window_state = display_prefs.get_window_state();
+        let authorized_folder_root = display_prefs
+            .get()
+            .prefs
+            .last_folder_path
+            .as_deref()
+            .and_then(|path| folder::folder_root(Path::new(path)).ok());
         let recovery = RecoveryStore::new(data_dir.clone());
         Self {
             workspace: Mutex::new(WorkspaceState::new()),
             themes: Mutex::new(ThemeStore::load_in_dir(data_dir.join("themes"))),
             export_styles: Mutex::new(ExportStyleStore::load_in_dir(data_dir)),
             display_prefs: Mutex::new(display_prefs),
+            authorized_folder_root: Mutex::new(authorized_folder_root),
             preview_assets: Mutex::new(PreviewAssetRegistry::default()),
             recovery,
             recovered_count: AtomicUsize::new(0),
@@ -75,6 +84,19 @@ impl AppState {
             allow_close: AtomicBool::new(false),
             restoring_window: AtomicBool::new(false),
         }
+    }
+
+    fn folder_root(&self) -> Result<PathBuf, String> {
+        let root = self
+            .authorized_folder_root
+            .lock()
+            .map_err(|_| "Folder authorization lock poisoned")?
+            .clone()
+            .ok_or("No folder authorized. Please open a folder first.")?;
+        if folder::folder_root(&root)? != root {
+            return Err("Authorized folder changed. Please open it again.".into());
+        }
+        Ok(root)
     }
 }
 
@@ -356,7 +378,12 @@ fn save_display_prefs(
     state: State<'_, AppState>,
 ) -> Result<DisplayPrefs, String> {
     let mut store = lock_display_prefs(&state)?;
-    store.save(prefs)
+    // The general preferences IPC must not grant access on the next launch.
+    let last_folder_path = store.get().prefs.last_folder_path;
+    store.save(DisplayPrefs {
+        last_folder_path,
+        ..prefs
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -891,6 +918,97 @@ fn import_dropped_image(
         })?
     };
     import_image_file_to_assets(&doc_path, Path::new(&source_path))
+}
+
+#[tauri::command]
+async fn pick_open_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let root = folder::folder_root(&file.into_path().map_err(|e| e.to_string())?)?;
+        let path = core::model::normalize_path(&root)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Invalid folder encoding")?;
+        let state = app.state::<AppState>();
+        let mut authorized = state
+            .authorized_folder_root
+            .lock()
+            .map_err(|_| "Folder authorization lock poisoned")?;
+        let mut store = lock_display_prefs(&state)?;
+        let mut prefs = store.get().prefs;
+        prefs.last_folder_path = Some(path.clone());
+        store.save(prefs)?;
+        *authorized = Some(root);
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn scan_folder(app: tauri::AppHandle) -> Result<folder::FolderTreeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = app.state::<AppState>().folder_root()?;
+        folder::scan_folder_tree(&root)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_folder_file(
+    target_path: String,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let root = state.folder_root()?;
+    let (snapshot, path) = {
+        let mut ws = lock_workspace(&state)?;
+        let path = folder::resolve_regular_file_inside_root(&root, Path::new(&target_path))?;
+        open_file_into_workspace(&mut ws, &path)?;
+        (ws.snapshot(), core::model::normalize_path(&path))
+    };
+    record_recent_paths(&state, &[path.to_string_lossy().into_owned()]);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn create_folder_file(
+    parent_rel: String,
+    file_name: String,
+    state: State<'_, AppState>,
+) -> Result<PathBuf, String> {
+    folder::create_file_in_folder(&state.folder_root()?, &parent_rel, &file_name)
+        .map(|path| core::model::normalize_path(&path))
+}
+
+#[tauri::command]
+fn rename_folder_file(
+    target_path: String,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let root = state.folder_root()?;
+    let mut ws = lock_workspace(&state)?;
+    let target = Path::new(&target_path);
+    let (old, destination) = folder::rename_paths(&root, target, &new_name)?;
+    let id = ws.find_tab_by_path(&old);
+    if ws.find_tab_by_path(&destination).is_some() {
+        return Err("Destination already open".into());
+    }
+    let path = folder::rename_file_in_folder(&root, target, &new_name)?;
+    if let Some(tab) = id.and_then(|id| ws.tab_mut(id)) {
+        // A rename is not a save: retain dirty content and the disk fingerprint.
+        tab.title = core::model::extract_title(&path);
+        tab.path = Some(core::model::normalize_path(&path));
+    }
+    Ok(ws.snapshot())
+}
+
+#[tauri::command]
+fn delete_folder_file(target_path: String, state: State<'_, AppState>) -> Result<(), String> {
+    folder::delete_file_in_folder(&state.folder_root()?, Path::new(&target_path))
 }
 
 #[tauri::command]
@@ -1560,6 +1678,12 @@ pub fn run() {
             get_workspace,
             new_tab,
             open_files,
+            pick_open_folder,
+            scan_folder,
+            open_folder_file,
+            create_folder_file,
+            rename_folder_file,
+            delete_folder_file,
             set_active_tab,
             reorder_tabs,
             reveal_tab_in_file_manager,

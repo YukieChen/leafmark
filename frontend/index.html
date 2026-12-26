@@ -15,6 +15,7 @@
         <div id="menu-file" class="menubar-dropdown hidden" data-menu="file" role="menu" aria-label="File" data-i18n-aria-label="menu.file">
           <button id="mi-new" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.new">New Tab</span><span class="menu-shortcut">Ctrl+N</span></button>
           <button id="mi-open" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.open">Open File…</span><span class="menu-shortcut">Ctrl+O</span></button>
+          <button id="mi-open-folder" class="menu-item" type="button" role="menuitem"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.file.openFolder">Open Folder…</span></button>
           <div id="recent-submenu-wrap" class="menu-submenu-wrap">
             <button id="mi-recent-files" class="menu-item" type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.recent">Recent Files</span><span class="menu-shortcut">▸</span></button>
             <div id="recent-files-menu" class="menubar-submenu hidden" role="menu" aria-label="Recently opened files" data-i18n-aria-label="menu.file.recentAria"></div>
@@ -60,6 +61,8 @@
           <button id="mi-mode-preview" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="preview"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modePreview">Preview Only</span><span class="menu-shortcut"></span></button>
           <div class="menu-sep" role="separator"></div>
           <button id="mi-outline" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.outline">Outline Sidebar</span><span class="menu-shortcut"></span></button>
+          <button id="mi-folder-sidebar" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.view.folderSidebar">Folder Sidebar</span></button>
+          <button id="mi-quick-open" class="menu-item" type="button" role="menuitem"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.view.quickOpen">Quick Open…</span><span class="menu-shortcut">Ctrl+E</span></button>
           <button id="mi-show-toolbar" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.showToolbar">Show Toolbar</span><span class="menu-shortcut"></span></button>
           <button id="mi-word-wrap" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.wordWrap">Word Wrap</span><span class="menu-shortcut"></span></button>
           <button id="mi-scroll-sync" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.scrollSync">Sync Scrolling</span><span class="menu-shortcut"></span></button>
@@ -155,6 +158,19 @@
 
     <!-- Main Editor & Preview Split Area -->
     <main id="workspace" class="workspace mode-split">
+      <aside id="folder-sidebar" class="outline-pane hidden" data-i18n-aria-label="menu.view.folderSidebar">
+        <div class="outline-header">
+          <span id="folder-title" class="outline-title"></span>
+          <button id="folder-new" type="button" data-i18n-title="folder.new" data-i18n-aria-label="folder.new" disabled>+</button>
+          <button id="folder-refresh" type="button" data-i18n-title="folder.refresh" data-i18n-aria-label="folder.refresh" disabled>↻</button>
+          <button id="folder-open" type="button" data-i18n-title="menu.file.openFolder" data-i18n-aria-label="menu.file.openFolder">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 16V4h6l2 2h7v3M2 16l3-7h14l-3 7Z"/></svg>
+          </button>
+          <button id="folder-collapse" type="button" data-i18n-title="folder.collapse" data-i18n-aria-label="folder.collapse">×</button>
+        </div>
+        <div id="folder-tree" class="outline-list"></div>
+        <div id="folder-notice" class="outline-empty hidden" role="status"></div>
+      </aside>
       <!-- Empty Workspace State -->
       <div id="empty-state" class="empty-state hidden">
         <div class="empty-card">
@@ -263,6 +279,21 @@
   </section>
 
   <!-- Go To Line Dialog -->
+  <dialog id="quick-open" class="modal-card folder-dialog" data-i18n-aria-label="menu.view.quickOpen">
+    <input id="quick-input" class="search-field" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="quick-results" autocomplete="off" data-i18n-placeholder="quick.placeholder" data-i18n-aria-label="quick.placeholder" autofocus />
+    <div id="quick-results" role="listbox" data-i18n-aria-label="menu.view.quickOpen"></div>
+  </dialog>
+  <dialog id="folder-actions" class="modal-card folder-dialog" aria-labelledby="folder-action-title">
+    <h3 id="folder-action-title" class="modal-title"></h3>
+    <form method="dialog" id="folder-form">
+      <input id="folder-name" class="search-field" aria-labelledby="folder-action-title" autocomplete="off" required />
+      <div class="modal-actions">
+        <button class="action-btn" type="button" id="folder-cancel" data-i18n="modal.cancel">Cancel</button>
+        <button class="action-btn primary" type="submit" id="folder-submit" value="submit"></button>
+      </div>
+    </form>
+    <div id="folder-options"></div>
+  </dialog>
   <div id="goto-line-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="goto-line-title">
     <form id="goto-line-form" class="modal-card goto-line-card" novalidate>
       <h3 id="goto-line-title" class="modal-title" data-i18n="goto.title">Go to Line</h3>

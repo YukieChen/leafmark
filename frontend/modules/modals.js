@@ -27,6 +27,7 @@ let hooks = {
   reconfigureWordWrap: () => {},
   reconfigurePlaceholder: () => {},
   renderOutline: () => {},
+  renderFolder: () => {},
   renderTabs: () => {},
   renderLargeFileBanner: () => {},
   renderExternalChangeBanner: () => {},
@@ -102,6 +103,8 @@ export function loadDisplayPrefs() {
       wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
       scrollSync: typeof parsed.scrollSync === "boolean" ? parsed.scrollSync : DEFAULT_DISPLAY_PREFS.scrollSync,
       outlineOpen: typeof parsed.outlineOpen === "boolean" ? parsed.outlineOpen : DEFAULT_DISPLAY_PREFS.outlineOpen,
+      lastFolderPath: typeof parsed.lastFolderPath === "string" ? parsed.lastFolderPath : null,
+      showFolderSidebar: parsed.showFolderSidebar === true,
       showToolbar: typeof parsed.showToolbar === "boolean" ? parsed.showToolbar : DEFAULT_DISPLAY_PREFS.showToolbar,
       restoreSession: typeof parsed.restoreSession === "boolean" ? parsed.restoreSession : DEFAULT_DISPLAY_PREFS.restoreSession,
       zoomPercent: Math.round(clampNumber(parsed.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent) / 10) * 10,
@@ -137,6 +140,7 @@ function toBackendDisplayPrefs(prefs) {
     wordWrap: Boolean(prefs.wordWrap),
     scrollSync: Boolean(prefs.scrollSync),
     outlineOpen: Boolean(prefs.outlineOpen),
+    showFolderSidebar: prefs.showFolderSidebar,
     showToolbar: typeof prefs.showToolbar === "boolean" ? prefs.showToolbar : DEFAULT_DISPLAY_PREFS.showToolbar,
     restoreSession: typeof prefs.restoreSession === "boolean" ? prefs.restoreSession : DEFAULT_DISPLAY_PREFS.restoreSession,
     zoom: Math.round(clampNumber(prefs.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent)),
@@ -153,6 +157,8 @@ function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
     scrollSync: typeof backendPrefs.scrollSync === "boolean" ? backendPrefs.scrollSync : basePrefs.scrollSync,
     outlineOpen: typeof backendPrefs.outlineOpen === "boolean" ? backendPrefs.outlineOpen : basePrefs.outlineOpen,
+    lastFolderPath: typeof backendPrefs.lastFolderPath === "string" ? backendPrefs.lastFolderPath : null,
+    showFolderSidebar: backendPrefs.showFolderSidebar === true,
     showToolbar: typeof backendPrefs.showToolbar === "boolean" ? backendPrefs.showToolbar : basePrefs.showToolbar,
     restoreSession: typeof backendPrefs.restoreSession === "boolean" ? backendPrefs.restoreSession : basePrefs.restoreSession,
     zoomPercent: Math.round(clampNumber(backendPrefs.zoom, 70, 220, basePrefs.zoomPercent) / 10) * 10,
@@ -251,6 +257,7 @@ export function refreshHeadingInputTitles() {
 }
 
 export function refreshDynamicI18n() {
+  hooks.renderFolder();
   if (dom.miToggleThemeLabel) {
     dom.miToggleThemeLabel.textContent =
       state.theme === "dark" ? t("menu.settings.switchToLight") : t("menu.settings.switchToDark");
@@ -345,6 +352,8 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
   setMenuItemChecked(dom.miWordWrap, prefs.wordWrap);
   setMenuItemChecked(dom.miScrollSync, prefs.scrollSync);
   setMenuItemChecked(dom.miOutline, prefs.outlineOpen);
+  setMenuItemChecked(dom.miFolderSidebar, prefs.showFolderSidebar);
+  dom.folderSidebar.classList.toggle("hidden", !prefs.showFolderSidebar);
   setMenuItemChecked(dom.miShowToolbar, prefs.showToolbar);
   if (dom.btnOutline) {
     dom.btnOutline.classList.toggle("active", prefs.outlineOpen);
@@ -602,7 +611,7 @@ export function bindDisplayAndGotoEvents() {
   dom.btnCloseDisplayModal.addEventListener("click", closeDisplayModal);
   dom.btnDisplayClose.addEventListener("click", closeDisplayModal);
   dom.btnDisplayReset.addEventListener("click", () => {
-    state.displayPrefs = { ...DEFAULT_DISPLAY_PREFS };
+    state.displayPrefs = { ...DEFAULT_DISPLAY_PREFS, lastFolderPath: state.displayPrefs.lastFolderPath };
     fillDisplaySettingsForm();
     applyDisplayPrefs({ immediate: true });
     setDisplayStatus(t("display.resetDone"));
