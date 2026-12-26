@@ -515,6 +515,7 @@ impl<'a> DocxBuilder<'a> {
         opts.insert(Options::ENABLE_STRIKETHROUGH);
         opts.insert(Options::ENABLE_TASKLISTS);
         opts.insert(Options::ENABLE_FOOTNOTES);
+        opts.insert(Options::ENABLE_MATH);
 
         let body_md = if let Some((yaml, fm_end)) = extract_yaml_frontmatter(markdown) {
             self.emit_frontmatter_box(yaml);
@@ -681,7 +682,20 @@ impl<'a> DocxBuilder<'a> {
             Event::Start(tag) => self.handle_start(tag),
             Event::End(tag_end) => self.handle_end(tag_end),
             Event::Text(text) => self.handle_text(&text),
-            Event::Code(code) => self.handle_inline_code(&code),
+            Event::Code(code) | Event::InlineMath(code) => self.handle_inline_code(&code),
+            Event::DisplayMath(text) => {
+                // Cells, links and image descriptions collect inline content only.
+                if self.in_table_cell || self.in_image || self.active_link.is_some() {
+                    self.handle_inline_code(&text);
+                } else {
+                    if !self.para_buf.is_empty() {
+                        self.flush_paragraph();
+                    }
+                    self.begin_paragraph(None, self.para_list, Some(Alignment::Center));
+                    self.handle_inline_code(&text);
+                    self.flush_paragraph();
+                }
+            }
             Event::TaskListMarker(checked) => {
                 self.pending_task_prefix = Some(if checked { "☑ " } else { "☐ " });
             }
@@ -710,9 +724,7 @@ impl<'a> DocxBuilder<'a> {
             Event::FootnoteReference(label) => {
                 self.emit_footnote_reference(&label);
             }
-            Event::Html(_) | Event::InlineHtml(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
-                // Intentionally ignore raw HTML and unsupported extensions for safety/strictness.
-            }
+            Event::Html(_) | Event::InlineHtml(_) => {}
         }
     }
 
@@ -1668,6 +1680,26 @@ mod tests {
         assert!(!doc_xml.contains('\u{0000}'));
         assert!(!doc_xml.contains('\u{0008}'));
         assert!(doc_xml.contains(r#"w:w="11906" w:h="16838""#));
+    }
+
+    #[test]
+    fn exports_escaped_inline_and_centered_display_math() {
+        let bytes = build_docx_bytes(
+            "Before $a<&>b$ after\n\n$$x<&>y$$\n\nEnd",
+            &default_screen_color_style(),
+            None,
+        )
+        .expect("build math docx");
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("open zip");
+        let xml = read_zip_text(&mut archive, "word/document.xml");
+        let paragraphs: Vec<_> = xml.split("<w:p>").skip(1).collect();
+        assert_eq!(paragraphs.len(), 3);
+        assert!(paragraphs[0].contains("Before ") && paragraphs[0].contains(" after"));
+        assert!(paragraphs[0].contains(">a&lt;&amp;&gt;b</w:t>"));
+        assert!(paragraphs[0].contains("<w:rFonts "));
+        assert!(paragraphs[1].contains(r#"<w:jc w:val="center"/>"#));
+        assert!(paragraphs[1].contains(">x&lt;&amp;&gt;y</w:t>"));
+        assert!(paragraphs[2].contains(">End</w:t>"));
     }
 
     #[test]

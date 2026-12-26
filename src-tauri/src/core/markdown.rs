@@ -415,6 +415,7 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_MATH);
 
     let line_starts = if with_source_lines {
         Some(compute_line_starts(markdown))
@@ -484,6 +485,12 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
             Event::InlineHtml(raw) if raw.contains('=') => {
                 events.push(Event::InlineHtml(strip_raw_ids(raw.into_string()).into()));
             }
+            Event::InlineMath(text) => events.push(Event::InlineHtml(
+                format!(r#"<span class="md-math-inline">{}</span>"#, escape_html(&text)).into(),
+            )),
+            Event::DisplayMath(text) => events.push(Event::Html(
+                format!(r#"<div class="md-math-display">{}</div>"#, escape_html(&text)).into(),
+            )),
             Event::FootnoteReference(label) => {
                 events.push(Event::FootnoteReference(footnote_id(&label).into()));
             }
@@ -509,28 +516,23 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
             }
             Event::End(TagEnd::CodeBlock) if in_code_block.is_some() => {
                 let block = in_code_block.take().expect("code block state present");
-                let pre_open = if with_source_lines {
-                    format!(r#"<pre data-source-line="{}">"#, block.start_line)
+                let source = if with_source_lines {
+                    format!(r#" data-source-line="{}""#, block.start_line)
                 } else {
-                    "<pre>".to_string()
+                    String::new()
                 };
-                let html_block = match block.lang {
-                    Some(lang) => {
-                        let lang_token = lang.split_whitespace().next().unwrap_or("");
-                        let highlighted = highlight_code_html(lang_token, &code_buf);
-                        if lang_token.is_empty() {
-                            format!("{pre_open}<code>{highlighted}</code></pre>\n")
-                        } else {
-                            let safe_lang = escape_html(lang_token);
-                            format!(
-                                r#"{pre_open}<code class="language-{safe_lang}">{highlighted}</code></pre>"#
-                            ) + "\n"
-                        }
-                    }
-                    None => {
-                        let escaped = escape_html(&code_buf);
-                        format!("{pre_open}<code>{escaped}</code></pre>\n")
-                    }
+                let lang = block.lang.as_deref().and_then(|info| info.split_whitespace().next());
+                let html_block = match lang {
+                    Some(token) if token.eq_ignore_ascii_case("mermaid") => format!(
+                        "<div class=\"md-mermaid\"{source}><pre><code>{}</code></pre></div>\n",
+                        escape_html(&code_buf)
+                    ),
+                    Some(token) => format!(
+                        "<pre{source}><code class=\"language-{}\">{}</code></pre>\n",
+                        escape_html(token),
+                        highlight_code_html(token, &code_buf)
+                    ),
+                    None => format!("<pre{source}><code>{}</code></pre>\n", escape_html(&code_buf)),
                 };
                 events.push(Event::Html(html_block.into()));
             }
@@ -652,8 +654,7 @@ fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
                     None
                 }
             } else if element == "span" && attribute == "class" {
-                // Strictly allow only single whitelisted `tok-*` classes from syntax.rs
-                if is_allowed_tok_class(value) {
+                if value == "md-math-inline" || is_allowed_tok_class(value) {
                     Some(Cow::Borrowed(value))
                 } else {
                     None
@@ -668,7 +669,7 @@ fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
                     None
                 }
             } else if element == "div" && attribute == "class" {
-                if value == "footnote-definition"
+                if matches!(value, "footnote-definition" | "md-math-display" | "md-mermaid")
                     || (allow_source_lines && value == "md-table-wrap")
                 {
                     Some(Cow::Borrowed(value))
@@ -707,6 +708,30 @@ fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_is_escaped_text_in_inline_and_display_wrappers() {
+        let html = render_markdown_safe(
+            "See $x < y & z$.\n\n$$a^2 + b^2$$\n\n$<script>x</script>$\n\n$$<img onerror=bad>$$",
+        );
+        assert!(html.contains(r#"<span class="md-math-inline">x &lt; y &amp; z</span>"#));
+        assert!(html.contains(r#"<div class="md-math-display">a^2 + b^2</div>"#));
+        assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(html.contains("&lt;img onerror=bad&gt;"));
+        assert!(!html.contains("<script") && !html.contains("<img"));
+    }
+
+    #[test]
+    fn mermaid_fence_keeps_escaped_fallback_and_preview_line() {
+        let md = "\n```MeRmAiD extra\ngraph TD\nA-->B\n</code><script>bad</script>\n```";
+        let html = render_markdown_for_export(md);
+        assert!(html.contains("<div class=\"md-mermaid\"><pre><code>graph TD\nA--&gt;B\n"));
+        assert!(html.contains("&lt;/code&gt;&lt;script&gt;bad&lt;/script&gt;\n</code></pre></div>"));
+        assert!(!html.contains("<script"));
+        assert!(render_markdown_preview_safe(md)
+            .contains(r#"<div class="md-mermaid" data-source-line="2">"#));
+        assert!(!render_markdown_safe("```mermaidish\nx\n```").contains("md-mermaid"));
+    }
 
     #[test]
     fn renders_gfm_tables_strikethrough_tasklists_and_code() {

@@ -104,6 +104,16 @@ import {
   handlePrintDocument,
   bindExportEvents,
 } from "./modules/export.js";
+import { enhancePreview } from "./modules/preview-enhance.js";
+
+function enhanceCurrentPreview(seq) {
+  enhancePreview(dom.preview, {
+    isDark: state.theme === "dark",
+    renderToken: () => seq === state.renderSeq,
+  }).catch((err) => {
+    if (seq === state.renderSeq) setStatusMessage(t("status.renderFailed", { err }), true);
+  });
+}
 
 function isActiveTabMarkdown() {
   return isMarkdownFilePath(state.workspace.activeTab?.path);
@@ -126,6 +136,7 @@ async function refreshPreview(markdown) {
       const outline = Array.isArray(result?.outline) ? result.outline : [];
       // Output is strictly sanitized by Rust ammonia::Builder
       dom.preview.innerHTML = html;
+      enhanceCurrentPreview(seq);
       renderOutline(outline);
       if (state.displayPrefs.scrollSync && state.viewMode === "split") {
         requestAnimationFrame(() => {
@@ -1667,6 +1678,9 @@ function wireModuleHooks() {
     updateCursorAndCounts,
   });
   initThemes({
+    onThemeChange() {
+      if (dom.preview.querySelector(".md-mermaid")) enhanceCurrentPreview(state.renderSeq);
+    },
     closeDisplayModal,
     closeExportModal,
     focusEditor,
