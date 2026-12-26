@@ -4,6 +4,7 @@
 
 use crate::core::assets::{detect_image_format, resolve_safe_local_image, MAX_IMAGE_BYTES};
 use crate::core::export::{validate_export_style, ExportStyle};
+use crate::core::markdown::{extract_yaml_frontmatter, match_alert_blockquote, AlertKind};
 use crate::core::storage::atomic_write_bytes;
 use crate::core::syntax::{tokenize_code, HighlightToken, TokenKind};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -355,7 +356,13 @@ struct DocxBuilder<'a> {
 
     heading_level: Option<u8>,
     blockquote_depth: usize,
+    blockquote_alert_stack: Vec<Option<AlertKind>>,
     list_stack: Vec<ListState>,
+
+    // Footnote state
+    footnote_numbers: HashMap<String, usize>,
+    footnote_defs: Vec<String>, // one slot per number, in output order
+    footnote_save_stack: Vec<(usize, String)>,
 
     // Code block state
     in_code_block: bool,
@@ -416,7 +423,11 @@ impl<'a> DocxBuilder<'a> {
             pending_task_prefix: None,
             heading_level: None,
             blockquote_depth: 0,
+            blockquote_alert_stack: Vec::new(),
             list_stack: Vec::new(),
+            footnote_numbers: HashMap::new(),
+            footnote_defs: Vec::new(),
+            footnote_save_stack: Vec::new(),
             in_code_block: false,
             code_lang: String::new(),
             code_buf: String::new(),
@@ -503,10 +514,46 @@ impl<'a> DocxBuilder<'a> {
         opts.insert(Options::ENABLE_TABLES);
         opts.insert(Options::ENABLE_STRIKETHROUGH);
         opts.insert(Options::ENABLE_TASKLISTS);
+        opts.insert(Options::ENABLE_FOOTNOTES);
 
-        let parser = Parser::new_ext(markdown, opts);
-        for event in parser {
-            self.handle_event(event);
+        let body_md = if let Some((yaml, fm_end)) = extract_yaml_frontmatter(markdown) {
+            self.emit_frontmatter_box(yaml);
+            &markdown[fm_end..]
+        } else {
+            markdown
+        };
+
+        let events: Vec<Event<'_>> = Parser::new_ext(body_md, opts).collect();
+        // Reserve referenced slots before rendering any definitions, even those
+        // preceding their first reference. Unreferenced notes follow in source order.
+        for event in &events {
+            if let Event::FootnoteReference(label) = event {
+                self.assign_footnote_number(label);
+            }
+        }
+        let mut i = 0usize;
+
+        while i < events.len() {
+            if let Event::Start(Tag::BlockQuote(_)) = &events[i] {
+                if let Some((kind, skip_count, drop_empty_para)) =
+                    match_alert_blockquote(events[i + 1..].iter())
+                {
+                    if self.in_paragraph {
+                        self.flush_paragraph();
+                    }
+                    self.blockquote_depth += 1;
+                    self.blockquote_alert_stack.push(Some(kind));
+                    self.emit_alert_title(kind);
+                    if !drop_empty_para {
+                        self.begin_paragraph(None, None, None);
+                    }
+                    i += 1 + skip_count;
+                    continue;
+                }
+            }
+
+            self.handle_event(events[i].clone());
+            i += 1;
         }
 
         if self.in_paragraph {
@@ -518,6 +565,115 @@ impl<'a> DocxBuilder<'a> {
         if self.in_table {
             self.flush_table();
         }
+        self.flush_footnotes();
+    }
+
+    fn assign_footnote_number(&mut self, label: &str) -> usize {
+        if let Some(&n) = self.footnote_numbers.get(label) {
+            return n;
+        }
+        self.footnote_defs.push(String::new());
+        let n = self.footnote_defs.len();
+        self.footnote_numbers.insert(label.to_string(), n);
+        n
+    }
+
+    fn emit_footnote_reference(&mut self, label: &str) {
+        let num = self.assign_footnote_number(label);
+        let color = if self.style.grayscale_print {
+            "000000".to_string()
+        } else {
+            strip_hex(&self.style.link_color)
+        };
+        let sz = pt_to_half_points((self.style.font_size_pt * 0.85).max(8.0));
+        let xml = format!(
+            r#"<w:r><w:rPr><w:b/><w:color w:val="{color}"/><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/><w:vertAlign w:val="superscript"/></w:rPr><w:t xml:space="preserve">[{num}]</w:t></w:r>"#
+        );
+        self.push_inline_xml(&xml);
+    }
+
+    fn flush_footnotes(&mut self) {
+        if self.footnote_defs.iter().all(String::is_empty) {
+            return;
+        }
+        self.emit_horizontal_rule();
+        for definition in &self.footnote_defs {
+            self.body.push_str(definition);
+        }
+    }
+
+    fn begin_footnote(&mut self, label: &str) {
+        if self.in_paragraph {
+            self.flush_paragraph();
+        }
+        let num = self.assign_footnote_number(label);
+        self.footnote_save_stack.push((num, std::mem::take(&mut self.body)));
+
+        // A following paragraph continues this run; other blocks flush the
+        // label as a separate paragraph before starting their own structure.
+        self.begin_paragraph(None, None, None);
+        let label_color = if self.style.grayscale_print {
+            "000000".to_string()
+        } else {
+            strip_hex(&self.style.link_color)
+        };
+        let sz = pt_to_half_points((self.style.font_size_pt * 0.9).max(8.0));
+
+        self.para_buf.push_str(&format!(
+            r#"<w:r><w:rPr><w:b/><w:color w:val="{label_color}"/><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/></w:rPr><w:t xml:space="preserve">[{num}] </w:t></w:r>"#
+        ));
+    }
+
+    fn emit_frontmatter_box(&mut self, yaml: &str) {
+        let gray = self.style.grayscale_print;
+        let border = if gray {
+            "444444".to_string()
+        } else {
+            strip_hex(&self.style.code_border)
+        };
+        let bg = if gray { "F5F5F5" } else { "F6F8FA" };
+        let title_color = if gray {
+            "000000".to_string()
+        } else {
+            strip_hex(&self.style.blockquote_text)
+        };
+        let body_color = if gray {
+            "000000".to_string()
+        } else {
+            strip_hex(&self.style.code_text)
+        };
+        let f = escape_xml(self.code_font);
+        let sz = pt_to_half_points((self.style.font_size_pt * 0.85).max(8.0));
+
+        let mut cell_paras = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="40"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="{title_color}"/><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/></w:rPr><w:t xml:space="preserve">Frontmatter</w:t></w:r></w:p>"#
+        );
+        for line in yaml.lines() {
+            let clean = line.strip_suffix('\r').unwrap_or(line);
+            let esc = escape_xml(clean);
+            cell_paras.push_str(&format!(
+                r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:eastAsia="{f}" w:cs="{f}"/><w:color w:val="{body_color}"/><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/></w:rPr><w:t xml:space="preserve">{esc}</w:t></w:r></w:p>"#
+            ));
+        }
+
+        let w = self.content_width_twips;
+        self.body.push_str(&format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="{w}" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="{border}"/><w:left w:val="single" w:sz="4" w:space="0" w:color="{border}"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="{border}"/><w:right w:val="single" w:sz="4" w:space="0" w:color="{border}"/></w:tblBorders><w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="{w}"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="{bg}"/></w:tcPr>{cell_paras}</w:tc></w:tr></w:tbl>"#
+        ));
+    }
+
+    fn emit_alert_title(&mut self, kind: AlertKind) {
+        let color = if self.style.grayscale_print {
+            "000000"
+        } else {
+            kind.border_hex()
+        };
+        let label = kind.label();
+        self.begin_paragraph(None, None, None);
+        self.para_buf.push_str(&format!(
+            r#"<w:r><w:rPr><w:b/><w:color w:val="{color}"/></w:rPr><w:t xml:space="preserve">{label}</w:t></w:r>"#
+        ));
+        self.flush_paragraph();
     }
 
     fn handle_event(&mut self, event: Event<'_>) {
@@ -551,7 +707,10 @@ impl<'a> DocxBuilder<'a> {
                 }
                 self.emit_horizontal_rule();
             }
-            Event::Html(_) | Event::InlineHtml(_) | Event::FootnoteReference(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
+            Event::FootnoteReference(label) => {
+                self.emit_footnote_reference(&label);
+            }
+            Event::Html(_) | Event::InlineHtml(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
                 // Intentionally ignore raw HTML and unsupported extensions for safety/strictness.
             }
         }
@@ -595,7 +754,9 @@ impl<'a> DocxBuilder<'a> {
                     self.flush_paragraph();
                 }
                 self.blockquote_depth += 1;
+                self.blockquote_alert_stack.push(None);
             }
+            Tag::FootnoteDefinition(label) => self.begin_footnote(&label),
             Tag::List(first_num) => {
                 if self.in_paragraph {
                     self.flush_paragraph();
@@ -693,6 +854,15 @@ impl<'a> DocxBuilder<'a> {
                     self.flush_paragraph();
                 }
                 self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
+                self.blockquote_alert_stack.pop();
+            }
+            TagEnd::FootnoteDefinition => {
+                if self.in_paragraph {
+                    self.flush_paragraph();
+                }
+                if let Some((num, saved_body)) = self.footnote_save_stack.pop() {
+                    self.footnote_defs[num - 1] = std::mem::replace(&mut self.body, saved_body);
+                }
             }
             TagEnd::List(_) => {
                 if self.in_paragraph {
@@ -947,15 +1117,13 @@ impl<'a> DocxBuilder<'a> {
             ));
         }
         if self.blockquote_depth > 0 {
-            let border_color = if self.style.grayscale_print {
-                "444444"
+            let active_alert = self.blockquote_alert_stack.last().copied().flatten();
+            let (border_color, fill) = if self.style.grayscale_print {
+                ("444444", "FFFFFF")
+            } else if let Some(kind) = active_alert {
+                (kind.border_hex(), kind.bg_hex())
             } else {
-                "3B82F6"
-            };
-            let fill = if self.style.grayscale_print {
-                "FFFFFF"
-            } else {
-                "F8FAFC"
+                ("3B82F6", "F8FAFC")
             };
             ppr.push_str(&format!(
                 r#"<w:pBdr><w:left w:val="single" w:sz="18" w:space="10" w:color="{border_color}"/></w:pBdr>"#
@@ -1641,5 +1809,115 @@ mod tests {
         assert!(doc_xml.contains(r#"<w:color w:val="065F46"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr><w:t xml:space="preserve">r#&quot;&lt;tag&gt;&amp;amp;&quot;#</w:t>"#));
         // Nested comment kept as single italic comment run (6B7280)
         assert!(doc_xml.contains(r#"<w:i/><w:color w:val="6B7280"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr><w:t xml:space="preserve">/* outer /* inner */ end */</w:t>"#));
+    }
+
+    #[test]
+    fn footnotes_follow_first_reference_then_unreferenced_source_order() {
+        let md = concat!(
+            "[^zulu]: Unused Z\n\n",
+            "[^beta]: Second\n\n",
+            "See[^alpha] again[^alpha] then[^beta].\n\n",
+            "[^alpha]: First\n\n",
+            "[^apple]: Unused A\n\n",
+            "[^mid]: Unused M\n",
+        );
+        let style = default_screen_color_style();
+        let mut doc = DocxBuilder::new(&style, "Mono", None);
+        doc.render_markdown(md);
+        let texts: Vec<_> = doc.body.split("<w:t xml:space=\"preserve\">")
+            .skip(1)
+            .map(|s| s.split_once("</w:t>").unwrap().0)
+            .collect();
+        assert_eq!(texts, [
+            "See", "[1]", " again", "[1]", " then", "[2]", ".",
+            "[1] ", "First", "[2] ", "Second", "[3] ", "Unused Z",
+            "[4] ", "Unused A", "[5] ", "Unused M",
+        ]);
+    }
+
+    #[test]
+    fn footnote_labels_precede_code_and_table_outside_cells() {
+        let md = concat!(
+            "See[^code] and [^table].\n\n",
+            "[^code]:\n    ```\n    example\n    ```\n\n",
+            "[^table]:\n    | Head |\n    | ---- |\n    | Cell |\n",
+        );
+        let style = default_screen_color_style();
+        let mut doc = DocxBuilder::new(&style, "Mono", None);
+        doc.render_markdown(md);
+        for (n, content) in [(1, "example"), (2, "Cell")] {
+            let prefix = format!(">[{n}] </w:t></w:r></w:p><w:tbl>");
+            let (_, table) = doc.body.split_once(&prefix).expect("label before table");
+            assert!(table.split_once("</w:tbl>").unwrap().0.contains(content));
+        }
+    }
+
+    #[test]
+    fn escapes_xml_in_frontmatter_and_footnotes() {
+        let md = "---\ntitle: <&> \"' \n---\nSee[^a&b].\n\n[^a&b]: `a<&>\"'`";
+        let style = default_screen_color_style();
+        let mut doc = DocxBuilder::new(&style, "Mono", None);
+        doc.render_markdown(md);
+        assert!(doc.body.contains("title: &lt;&amp;&gt; &quot;&apos;"));
+        assert!(doc.body.contains(">a&lt;&amp;&gt;&quot;&apos;</w:t>"));
+        assert!(doc.body.contains(">[1] </w:t>"));
+        assert!(!doc.body.contains("a&b"));
+    }
+
+    #[test]
+    fn docx_renders_footnotes_frontmatter_and_gfm_alerts() {
+        let md = concat!(
+            "---\n",
+            "title: Report\n",
+            "author: Coder\n",
+            "---\n\n",
+            "See note[^1] and second[^two].\n\n",
+            "> [!NOTE]\n",
+            "> Note body text.\n\n",
+            "> [!WARNING]\n",
+            "> Warning body text.\n\n",
+            "> [!TIP]\n> Hint.\n\n",
+            "> [!IMPORTANT]\n> Key point.\n\n",
+            "> [!CAUTION]\n> Danger.\n\n",
+            "[^1]: First footnote body.\n",
+            "[^two]: Second footnote body.\n",
+        );
+
+        let style = default_screen_color_style();
+        let bytes = build_docx_bytes(md, &style, None).expect("build docx");
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("open zip");
+        let doc_xml = read_zip_text(&mut archive, "word/document.xml");
+
+        // Frontmatter metadata box
+        assert!(doc_xml.contains("Frontmatter"), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("title: Report"), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("author: Coder"), "doc_xml:\n{doc_xml}");
+
+        // Alerts: semantic titles & colors, no literal [!NOTE] / [!WARNING]
+        assert!(!doc_xml.contains("[!NOTE]"), "doc_xml:\n{doc_xml}");
+        assert!(!doc_xml.contains("[!WARNING]"), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains(">Note<"), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("Note body text."), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains(">Warning<"), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("Warning body text."), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("0969DA"), "expected NOTE blue border in doc_xml");
+        assert!(doc_xml.contains("9A6700"), "expected WARNING amber border in doc_xml");
+        for (title, color, body) in [
+            ("Tip", "1A7F37", "Hint."),
+            ("Important", "8250DF", "Key point."),
+            ("Caution", "CF222E", "Danger."),
+        ] {
+            assert!(doc_xml.contains(&format!(">{title}</w:t>")));
+            assert!(doc_xml.contains(&format!("w:color=\"{color}\"")));
+            assert!(doc_xml.contains(body));
+        }
+        assert!(!doc_xml.contains("[!"));
+
+        // Footnotes: superscript refs and end-of-document definitions
+        assert!(doc_xml.contains(r#"<w:vertAlign w:val="superscript"/>"#), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("[1]"), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("[2]"), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("First footnote body."), "doc_xml:\n{doc_xml}");
+        assert!(doc_xml.contains("Second footnote body."), "doc_xml:\n{doc_xml}");
     }
 }
