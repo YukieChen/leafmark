@@ -320,10 +320,7 @@ export async function jumpToMatch(index, shouldFocusEditor = true) {
   const match = matches[wrapped];
 
   if (match.tabId !== state.workspace.activeTabId) {
-    await hooks.flushPendingEdit();
-    const seq = hooks.beginWorkspaceMutation();
-    const snapshot = await invoke("set_active_tab", { tabId: match.tabId });
-    if (!hooks.applyWorkspace(snapshot, { seq })) return;
+    if (!(await hooks.handleSelectTab(match.tabId, { fromSearch: true }))) return;
   }
 
   if (state.viewMode === "preview") {

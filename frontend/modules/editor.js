@@ -55,6 +55,7 @@ let editorView = null;
 let measureRafId = null;
 let currentTabId = null;
 const tabStates = new Map();
+const pendingPasteRanges = new Set();
 const tabScrollPositions = new Map();
 const tabCompartmentConfigs = new Map();
 const lineWrapCompartment = new Compartment();
@@ -309,6 +310,14 @@ function createEditorExtensions(config) {
     leafmarkEditorTheme,
     lineWrapCompartment.of(state.displayPrefs.wordWrap ? EditorView.lineWrapping : []),
     EditorView.updateListener.of((update) => {
+      if (update.docChanged && currentTabId !== null) {
+        tabStates.set(currentTabId, update.state);
+        for (const range of pendingPasteRanges) {
+          if (range.originTabId !== currentTabId) continue;
+          range.from = update.changes.mapPos(range.from, 1);
+          range.to = Math.max(range.from, update.changes.mapPos(range.to, -1));
+        }
+      }
       if (update.docChanged && !suppressEditorChange) {
         hooks.handleEditorInput();
       } else if (update.selectionSet && !suppressEditorChange) {
@@ -453,12 +462,11 @@ export function switchEditorTab(
       readOnly: wantReadOnly,
       disableSyntax: wantDisableSyntax,
     };
-    const shouldCreateFresh = resetState || !tabStates.has(tabId);
-    const nextState = shouldCreateFresh
-      ? createTabState(content, nextConfig)
-      : tabStates.get(tabId);
-
-    editorView.setState(nextState);
+    const useLiveState = tabId === currentTabId && !resetState;
+    const shouldCreateFresh = resetState || (!useLiveState && !tabStates.has(tabId));
+    if (!useLiveState) {
+      editorView.setState(shouldCreateFresh ? createTabState(content, nextConfig) : tabStates.get(tabId));
+    }
     currentTabId = tabId;
     state.editorReadOnly = wantReadOnly;
     state.editorSyntaxDisabled = wantDisableSyntax;
@@ -500,9 +508,11 @@ export function switchEditorTab(
 
     tabCompartmentConfigs.set(tabId, nextConfig);
 
-    const savedScroll = !resetState && !resetScroll ? tabScrollPositions.get(tabId) : null;
-    editorView.scrollDOM.scrollTop = savedScroll ? savedScroll.top : 0;
-    editorView.scrollDOM.scrollLeft = savedScroll ? savedScroll.left : 0;
+    if (!useLiveState || resetScroll) {
+      const savedScroll = !resetState && !resetScroll ? tabScrollPositions.get(tabId) : null;
+      editorView.scrollDOM.scrollTop = savedScroll ? savedScroll.top : 0;
+      editorView.scrollDOM.scrollLeft = savedScroll ? savedScroll.left : 0;
+    }
     tabStates.set(tabId, editorView.state);
   } finally {
     suppressEditorChange = false;
@@ -815,19 +825,29 @@ function readFileAsBase64(file) {
   });
 }
 
-function insertTextAtCursor(view, text) {
-  if (!view || !text) return;
-  const { from, to } = view.state.selection.main;
-  view.dispatch({
+function imageTarget() {
+  const { from, to } = editorView.state.selection.main;
+  return { originTabId: currentTabId, from, to };
+}
+
+function imageTabChanged({ originTabId }) {
+  return currentTabId !== originTabId || state.workspace.activeTabId !== originTabId;
+}
+
+function insertImageText(savedRange, text) {
+  const length = editorView.state.doc.length;
+  const from = Math.max(0, Math.min(savedRange.from, length));
+  const to = Math.max(from, Math.min(savedRange.to, length));
+  editorView.dispatch({
     changes: { from, to, insert: text },
     selection: { anchor: from + text.length },
     scrollIntoView: true,
   });
-  view.focus();
+  editorView.focus();
 }
 
 async function handleImagePaste(file, view) {
-  if (state.workspace.activeTab?.readOnly) {
+  if (state.workspace.activeTab?.readOnly || view.state.readOnly) {
     setStatusMessage(t("image.readOnlyPaste"), true);
     return;
   }
@@ -844,6 +864,9 @@ async function handleImagePaste(file, view) {
     setStatusMessage(t("image.tooLarge"), true);
     return;
   }
+  const target = imageTarget();
+  if (imageTabChanged(target)) return;
+  pendingPasteRanges.add(target);
   try {
     const dataBase64 = await readFileAsBase64(file);
     const relPath = await invoke("save_clipboard_image", {
@@ -851,11 +874,15 @@ async function handleImagePaste(file, view) {
       dataBase64,
       originalName: file.name || null,
     });
-    if (state.workspace.activeTabId !== tabId) {
+    if (imageTabChanged(target)) {
       setStatusMessage(t("image.savedTabSwitched", { path: relPath }));
       return;
     }
-    insertTextAtCursor(view, formatMarkdownImage(relPath));
+    if (editorView.state.readOnly || state.workspace.activeTab?.readOnly) {
+      setStatusMessage(t("image.readOnlyPaste"), true);
+      return;
+    }
+    insertImageText(target, formatMarkdownImage(relPath));
     setStatusMessage(t("image.saved", { path: relPath }));
   } catch (err) {
     const msg = String(err);
@@ -866,12 +893,14 @@ async function handleImagePaste(file, view) {
     } else {
       setStatusMessage(t("image.pasteFailed", { err: msg }), true);
     }
+  } finally {
+    pendingPasteRanges.delete(target);
   }
 }
 
 export async function handleDroppedImages(imagePaths) {
-  if (!imagePaths || imagePaths.length === 0) return;
-  if (state.workspace.activeTab?.readOnly) {
+  if (!editorView || !imagePaths || imagePaths.length === 0) return;
+  if (state.workspace.activeTab?.readOnly || editorView.state.readOnly) {
     setStatusMessage(t("image.readOnlyDrop"), true);
     return;
   }
@@ -884,12 +913,23 @@ export async function handleDroppedImages(imagePaths) {
     setStatusMessage(t("image.saveFirstDrop"), true);
     return;
   }
+  const target = imageTarget();
+  if (imageTabChanged(target)) return;
+  pendingPasteRanges.add(target);
+  try {
+    await importDroppedImages(imagePaths, target);
+  } finally {
+    pendingPasteRanges.delete(target);
+  }
+}
+
+async function importDroppedImages(imagePaths, target) {
   const inserted = [];
   const errors = [];
   for (const sourcePath of imagePaths) {
     try {
       const relPath = await invoke("import_dropped_image", {
-        tabId,
+        tabId: target.originTabId,
         sourcePath,
       });
       inserted.push(formatMarkdownImage(relPath));
@@ -906,9 +946,13 @@ export async function handleDroppedImages(imagePaths) {
       errors.push(msg);
     }
   }
-  const tabSwitched = state.workspace.activeTabId !== tabId;
+  const tabSwitched = imageTabChanged(target);
   if (inserted.length > 0 && !tabSwitched) {
-    insertTextAtCursor(editorView, inserted.join("\n"));
+    if (editorView.state.readOnly || state.workspace.activeTab?.readOnly) {
+      setStatusMessage(t("image.readOnlyDrop"), true);
+      return;
+    }
+    insertImageText(target, inserted.join("\n"));
   }
   if (errors.length > 0) {
     setStatusMessage(t("image.dropPartialError", { err: errors[0] }), true);

@@ -71,7 +71,10 @@ export function openQuickOpen() {
 export function handleQuickKey(event) {
   if (event.isComposing) return;
   switch (event.key) {
-    case "Escape": dom.quickOpen.close(); break;
+    case "Escape":
+      event.stopImmediatePropagation();
+      dom.quickOpen.close();
+      break;
     case "ArrowDown": select(current + 1); break;
     case "ArrowUp": select(current - 1); break;
     case "Enter": choose(matches[current]); break;

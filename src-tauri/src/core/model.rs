@@ -337,12 +337,12 @@ impl DocumentTab {
             return false;
         };
         let current_fp = read_disk_fingerprint(path);
-        if self.disk_deleted_dismissed {
-            return current_fp.is_some();
-        }
-        match (self.disk_fingerprint, current_fp) {
-            (Some(recorded_fp), Some(current)) => current != recorded_fp,
-            _ => false,
+        // Dismissing the notification never authorizes a write.
+        match current_fp {
+            None => self.disk_fingerprint.is_some(),
+            Some(current) => {
+                self.disk_deleted_dismissed || self.disk_fingerprint.is_some_and(|fp| fp != current)
+            }
         }
     }
 
@@ -1290,6 +1290,7 @@ mod tests {
         let del_change = changes.iter().find(|c| c.tab_id == del_id).unwrap();
         assert_eq!(del_change.status, "deleted");
         assert!(!del_change.is_dirty);
+        assert!(ws.tab(del_id).unwrap().has_external_conflict());
 
         // Local edit marks dirty; reload replaces content and clears dirty.
         ws.update_tab_content(mod_id, "local draft".to_string()).unwrap();
@@ -1311,7 +1312,7 @@ mod tests {
         assert!(ws.tab(del_id).unwrap().disk_fingerprint.is_some());
         let remaining = ws.check_external_changes();
         assert!(remaining.is_empty());
-        assert!(!ws.tab(del_id).unwrap().has_external_conflict());
+        assert!(ws.tab(del_id).unwrap().has_external_conflict());
 
         // Recreating the dismissed deleted file must report `modified` and trigger conflict protection.
         std::fs::write(&del_path, "recreated externally").unwrap();

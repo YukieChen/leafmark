@@ -3,7 +3,8 @@ import { setLanguage, t } from "../frontend/i18n.js";
 import { EditorState, history, undo } from "../frontend/vendor/codemirror-bundle.js";
 
 // state.js resolves browser references at import time. The commands use real CM states.
-globalThis.window = {};
+const core = { async invoke(command) { throw new Error(`Unexpected command: ${command}`); } };
+globalThis.window = { __TAURI__: { core } };
 globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
 const editor = await import("../frontend/modules/editor.js");
 const { dom, state } = await import("../frontend/modules/state.js");
@@ -93,11 +94,19 @@ test("unquoted blanks separate independent quoted lists", () => {
 
 // Substitute only the DOM-backed view constructor, keeping real compartments and transactions.
 const cm = { ...await import("../frontend/vendor/codemirror-bundle.js") };
+let paste;
 const view = {
   scrollDOM: {},
+  focus() {},
   requestMeasure() {},
   setState(next) { this.state = next; },
-  dispatch(spec) { this.state = this.state.update(spec).state; },
+  dispatch(spec) {
+    const transaction = this.state.update(spec);
+    this.state = transaction.state;
+    if (transaction.docChanged) {
+      for (const listener of this.state.facet(cm.EditorView.updateListener)) listener(transaction);
+    }
+  },
 };
 dom.editorHost = {};
 dom.statusCursor = {};
@@ -105,6 +114,13 @@ dom.statusCounts = {};
 mock.module("../frontend/vendor/codemirror-bundle.js", () => ({
   ...cm,
   EditorView: new Proxy(cm.EditorView, {
+    get(target, key) {
+      if (key !== "domEventHandlers") return target[key];
+      return handlers => {
+        if (handlers.paste) paste = handlers.paste;
+        return target.domEventHandlers(handlers);
+      };
+    },
     construct(_, [config]) {
       view.setState(config.state);
       return view;
@@ -117,11 +133,11 @@ try {
   mock.module("../frontend/vendor/codemirror-bundle.js", () => cm);
 }
 
-function withTab(run) {
+async function withTab(run) {
   globalThis.requestAnimationFrame = () => null;
   try {
     editor.switchEditorTab(0, "a", { resetState: true });
-    run();
+    await run();
   } finally {
     editor.deleteEditorTabState(0);
     editor.deleteEditorTabState(1);
@@ -132,6 +148,83 @@ function withTab(run) {
     setLanguage("en");
   }
 }
+
+test("Replace All undoes to the live edit, not the cached tab", () => withTab(() => {
+  editor.switchEditorTab(0, "A", { resetState: true });
+  view.dispatch({ changes: { from: 0, to: 1, insert: "B" }, userEvent: "input.type" });
+  expect(editor.getEditorText()).toBe("B");
+  editor.switchEditorTab(0, "C");
+  expect(editor.getEditorText()).toBe("C");
+  expect(editor.undoEditor()).toBe(true);
+  expect(editor.getEditorText()).toBe("B");
+}));
+
+function withImageTab(run) {
+  return withTab(async () => {
+    const { workspace } = state;
+    const { statusMessage } = dom;
+    const { invoke } = core;
+    state.workspace = { activeTabId: 0, activeTab: { id: 0, path: "a.md" }, tabs: [] };
+    dom.statusMessage = { classList: { toggle() {} } };
+    try {
+      await run();
+    } finally {
+      clearTimeout(state.statusClearTimer);
+      state.statusClearTimer = null;
+      state.workspace = workspace;
+      dom.statusMessage = statusMessage;
+      core.invoke = invoke;
+    }
+  });
+}
+
+async function pasteImage() {
+  const { FileReader } = globalThis;
+  globalThis.FileReader = class {
+    readAsDataURL() { this.result = "data:image/png;base64,AA=="; this.onload(); }
+  };
+  const finished = new Promise(resolve => {
+    Object.defineProperty(dom.statusMessage, "textContent", { set: resolve });
+  });
+  try {
+    const item = { kind: "file", type: "image/png", getAsFile: () => ({ size: 1 }) };
+    expect(paste({ clipboardData: { items: [item] }, preventDefault() {} }, view)).toBe(true);
+    return await finished;
+  } finally {
+    if (FileReader === undefined) delete globalThis.FileReader;
+    else globalThis.FileReader = FileReader;
+  }
+}
+
+test("clipboard image cannot modify a tab that became read-only while saving", () => withImageTab(async () => {
+  core.invoke = async () => {
+    editor.applyEditorPerformanceMode({ readOnly: true });
+    return "pic.png";
+  };
+  const status = await pasteImage();
+  expect(view.state.readOnly).toBe(true);
+  expect(editor.getEditorText()).toBe("a");
+  expect(status).toBe(t("image.readOnlyPaste"));
+}));
+
+test("clipboard image follows the selected text through edits while saving", () => withImageTab(async () => {
+  editor.switchEditorTab(0, "abc", { resetState: true });
+  view.dispatch({ selection: { anchor: 1, head: 2 } });
+  core.invoke = async () => {
+    view.dispatch({ changes: { from: 0, insert: "X" }, selection: { anchor: 0 } });
+    return "pic.png";
+  };
+  await pasteImage();
+  expect(editor.getEditorText()).toBe("Xa![](pic.png)c");
+}));
+
+test("image drop uses the original range even after selection moves", () => withImageTab(async () => {
+  core.invoke = async () => "pic.png";
+  const pending = editor.handleDroppedImages(["pic.png"]);
+  view.dispatch({ selection: { anchor: 0, head: 1 } });
+  await pending;
+  expect(editor.getEditorText()).toBe("![](pic.png)a");
+}));
 
 test("drafts and Markdown extensions use Markdown regardless of case", () => {
   for (const path of [null, undefined, "", "a.MD", "a.MarkDown", "a.mdown", "a.mkd", "a.MDX"]) {
@@ -178,7 +271,7 @@ test("Save As and large-file transitions update the cached language", () => with
   expect(cm.markdownLanguage.isActiveAt(view.state, 0)).toBe(true);
 }));
 
-function withWorkspace(run) {
+async function withWorkspace(run) {
   const before = { ...state };
   const previousDom = { ...dom };
   const element = () => ({
@@ -191,13 +284,76 @@ function withWorkspace(run) {
       "statusPath", "statusEol", "preview", "previewPane", "outlineList", "outlinePane",
       "btnOutline", "miOutline"]) dom[key] = element();
     state.displayPrefs = { ...state.displayPrefs, outlineOpen: true };
-    run();
+    const pending = run();
+    if (pending) await pending;
   } finally {
     Object.assign(dom, previousDom);
     Object.assign(state, before);
     delete globalThis.document;
   }
 }
+
+test("switching tabs flushes the outgoing live text and updates only its summary", () => withTab(() =>
+  withWorkspace(async () => {
+    const old = { id: 0, path: "a.txt", dirty: false, revision: 0 };
+    const next = { id: 1, path: "b.txt", content: "next", dirty: false };
+    state.workspace = { activeTabId: 0, activeTab: { ...old, content: "a" }, tabs: [old] };
+    view.dispatch({ changes: { from: 1, insert: "!" } });
+    const timer = state.editDebounceTimer = setTimeout(() => {}, 1000);
+    const invoke = core.invoke;
+    const calls = [];
+    core.invoke = async (command, args) => {
+      calls.push([command, args]);
+      return { tabId: args.tabId, dirty: true, revision: 1 };
+    };
+    try {
+      applyWorkspace({ activeTabId: 1, activeTab: next, tabs: [{ ...old }, next] });
+      await state.editFlushPromise;
+      expect(calls).toEqual([["update_tab_content", { tabId: 0, content: "a!" }]]);
+      expect(state.editDebounceTimer).toBeNull();
+      expect(state.workspace.tabs[0]).toEqual({ ...old, dirty: true, revision: 1 });
+      expect(state.workspace.activeTab.dirty).toBe(false);
+      expect(editor.getEditorText()).toBe("next");
+    } finally {
+      clearTimeout(timer);
+      core.invoke = invoke;
+    }
+  })
+));
+
+test("opening a file restores typing from a replaced blank tab into a fresh draft", () => withTab(() =>
+  withWorkspace(async () => {
+    state.preferredViewMode = "edit";
+    const old = { id: 0, path: null, content: "", dirty: false };
+    const file = { id: 1, path: "file.txt", content: "disk", dirty: false };
+    const draft = { ...old, id: 2, revision: 0 };
+    state.workspace = { activeTabId: 0, activeTab: old, tabs: [old] };
+    editor.switchEditorTab(0, "", { resetState: true });
+    view.dispatch({ changes: { from: 0, insert: "途中輸入" } });
+    const timer = state.editDebounceTimer = setTimeout(() => {}, 1000);
+    const invoke = core.invoke;
+    const writes = [];
+    core.invoke = async (command, args) => {
+      if (command === "new_tab") return { activeTabId: 2, activeTab: draft, tabs: [file, { ...draft }] };
+      if (command === "render_markdown") return "";
+      if (command !== "update_tab_content") throw new Error(command);
+      writes.push(args);
+      return { tabId: args.tabId, dirty: true, revision: 1 };
+    };
+    try {
+      applyWorkspace({ activeTabId: 1, activeTab: file, tabs: [file] });
+      await state.editFlushPromise;
+      expect(writes).toEqual([{ tabId: 2, content: "途中輸入" }]);
+      expect(editor.getEditorText()).toBe("途中輸入");
+      expect(state.workspace.tabs[1].dirty).toBe(true);
+      expect(file.content).toBe("disk");
+    } finally {
+      clearTimeout(timer);
+      core.invoke = invoke;
+      editor.deleteEditorTabState(2);
+    }
+  })
+));
 
 test("Save As switches Markdown to Python without losing pending edits or continuing lists", () => withTab(() =>
   withWorkspace(() => {

@@ -240,6 +240,12 @@ fn mutation_file(root: &Path, target: &Path) -> Result<PathBuf, String> {
     resolve_regular_file_inside_root(root, target)
 }
 
+fn case_only_rename(file: &Path, new_name: &str) -> bool {
+    file.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name != new_name && name.eq_ignore_ascii_case(new_name))
+}
+
 pub(crate) fn rename_paths(
     root: &Path,
     target_path: &Path,
@@ -248,7 +254,14 @@ pub(crate) fn rename_paths(
     validate_name(new_name)?;
     let file = mutation_file(root, target_path)?;
     let destination = file.with_file_name(new_name);
+    let case_only = case_only_rename(&file, new_name);
     match destination.symlink_metadata() {
+        // Case-insensitive volumes resolve both spellings to the same entry.
+        Ok(meta) if case_only && !is_link(&meta) => {
+            if destination.canonicalize().map_err(|e| e.to_string())? != file {
+                return Err("Destination already exists".into());
+            }
+        }
         Ok(_) => return Err("Destination already exists".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
@@ -262,10 +275,41 @@ pub fn rename_file_in_folder(
     new_name: &str,
 ) -> Result<PathBuf, String> {
     let (file, destination) = rename_paths(root, target_path, new_name)?;
-    // Unlike fs::rename, linking cannot replace a concurrently created file.
-    fs::hard_link(&file, &destination).map_err(|e| e.to_string())?;
-    fs::remove_file(&file).map_err(|e| format!("Both names remain: {e}"))?;
+    if case_only_rename(&file, new_name) {
+        // Reserve a private staging name without replacing another directory entry.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = file.with_file_name(format!(".leafmark-rename-{}-{id}", std::process::id()));
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let staged = dir.join("original");
+        let result = fs::rename(&file, &staged).and_then(|()| {
+            fs::rename(&staged, &destination).map_err(|err| {
+                if let Err(rollback) = fs::rename(&staged, &file) {
+                    return std::io::Error::other(format!(
+                        "{err}; rollback failed: {rollback}; original at {}",
+                        staged.display()
+                    ));
+                }
+                err
+            })
+        });
+        let _ = fs::remove_dir(&dir);
+        result.map_err(|e| e.to_string())?;
+    } else {
+        // Linking cannot replace a destination created after rename_paths checked it.
+        fs::hard_link(&file, &destination).map_err(|e| e.to_string())?;
+        fs::remove_file(&file).map_err(|e| rollback_rename(&destination, e))?;
+    }
     Ok(destination)
+}
+
+fn rollback_rename(destination: &Path, e: std::io::Error) -> String {
+    match fs::remove_file(destination) {
+        Ok(()) => format!("Failed to remove original file: {e}"),
+        Err(rb) => format!(
+            "Failed to remove original file ({e}) and failed to rollback destination ({rb}); both names may remain"
+        ),
+    }
 }
 
 pub fn delete_file_in_folder(root: &Path, target_path: &Path) -> Result<(), String> {
@@ -360,6 +404,57 @@ mod tests {
             entries.iter().map(|e| 1 + count(&e.children)).sum()
         }
         assert_eq!(count(&tree.entries), 2000);
+    }
+
+    #[test]
+    fn case_only_rename_leaves_one_entry_with_requested_spelling() {
+        let root = Temp::new();
+        fs::write(root.0.join("foo.md"), "original").unwrap();
+        let renamed = rename_file_in_folder(&root.0, Path::new("foo.md"), "Foo.md").unwrap();
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "original");
+        let names: Vec<_> = fs::read_dir(&root.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("Foo.md")]);
+    }
+
+    #[test]
+    fn case_only_rename_rejects_a_distinct_existing_file() {
+        let root = Temp::new();
+        fs::write(root.0.join("foo.md"), "original").unwrap();
+        let other = root.0.join("Foo.md");
+        if other.exists() {
+            return; // This volume cannot hold both spellings.
+        }
+        fs::write(&other, "other").unwrap();
+        assert!(rename_file_in_folder(&root.0, Path::new("foo.md"), "Foo.md").is_err());
+        assert_eq!(fs::read_to_string(other).unwrap(), "other");
+        assert_eq!(
+            fs::read_to_string(root.0.join("foo.md")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn rename_rollback_reports_whether_destination_was_removed() {
+        let root = Temp::new();
+        let destination = root.0.join("new.md");
+        fs::write(&destination, "original").unwrap();
+        let error = || std::io::Error::other("original locked");
+        assert_eq!(
+            rollback_rename(&destination, error()),
+            "Failed to remove original file: original locked"
+        );
+        assert!(!destination.exists());
+
+        fs::create_dir(&destination).unwrap();
+        let rb = fs::remove_file(&destination).unwrap_err();
+        assert_eq!(
+            rollback_rename(&destination, error()),
+            format!("Failed to remove original file (original locked) and failed to rollback destination ({rb}); both names may remain")
+        );
+        assert!(destination.is_dir());
     }
 
     #[test]

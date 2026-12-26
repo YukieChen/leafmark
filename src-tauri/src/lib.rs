@@ -28,9 +28,9 @@ use crate::core::search::{
     replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
 };
 use crate::core::storage::{
-    open_file_into_workspace, read_file_chunk, read_utf8_file,
-    save_all_tabs as storage_save_all_tabs, save_tab as storage_save_tab,
-    save_tab_as as storage_save_tab_as, FailedSaveEntry, SavedTabEntry, UntitledTabEntry,
+    open_file_into_workspace, read_file_chunk, read_utf8_file, save_all_tabs as storage_save_all_tabs,
+    save_tab_as as storage_save_tab_as, save_tab_with_mode, FailedSaveEntry, SaveMode, SavedTabEntry,
+    UntitledTabEntry,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -726,18 +726,18 @@ fn close_tab(
 fn save_tab(
     tab_id: u64,
     force_overwrite: Option<bool>,
+    allow_recreate_deleted: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SaveTabResult, String> {
     let mut ws = lock_workspace(&state)?;
-    if let Some(tab) = ws.tab(tab_id) {
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
-        if !force_overwrite.unwrap_or(false) && tab.has_external_conflict() {
-            return Err("EXTERNAL_CONFLICT: File was modified externally".to_string());
-        }
-    }
-    let saved_path = storage_save_tab(&mut ws, tab_id)?;
+    let mode = if allow_recreate_deleted.unwrap_or(false) {
+        SaveMode::RecreateDeleted
+    } else if force_overwrite.unwrap_or(false) {
+        SaveMode::Overwrite
+    } else {
+        SaveMode::Checked
+    };
+    let saved_path = save_tab_with_mode(&mut ws, tab_id, mode)?;
     Ok(SaveTabResult {
         tab_id,
         path: saved_path.to_string_lossy().into_owned(),
@@ -994,7 +994,10 @@ fn rename_folder_file(
     let target = Path::new(&target_path);
     let (old, destination) = folder::rename_paths(&root, target, &new_name)?;
     let id = ws.find_tab_by_path(&old);
-    if ws.find_tab_by_path(&destination).is_some() {
+    if ws
+        .find_tab_by_path(&destination)
+        .is_some_and(|other| Some(other) != id)
+    {
         return Err("Destination already open".into());
     }
     let path = folder::rename_file_in_folder(&root, target, &new_name)?;
@@ -1656,16 +1659,10 @@ pub fn run() {
                     persist_exit_state(&state);
                     return;
                 }
-                let dirty_titles = state
-                    .workspace
-                    .lock()
-                    .map(|ws| ws.dirty_tab_titles())
-                    .unwrap_or_default();
-                if !dirty_titles.is_empty() {
-                    api.prevent_close();
-                    let _ = window.emit("leafmark://close-requested", dirty_titles);
-                } else {
-                    persist_exit_state(&state);
+                // The editor may still have a pending edit not visible to Rust.
+                api.prevent_close();
+                if let Err(error) = window.emit("leafmark://close-requested", ()) {
+                    eprintln!("Failed to request window close: {error}");
                 }
             }
             WindowEvent::Destroyed => {
