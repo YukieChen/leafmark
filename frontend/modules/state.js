@@ -81,6 +81,7 @@ const state = {
   externalChanges: new Map(),
   lastExternalCheckAt: 0,
   activeMenu: null,
+  contextTabId: null,
   recentMenuOpen: false,
   recentMenuSeq: 0,
   languageMenuOpen: false,
@@ -144,6 +145,7 @@ const dom = {
   modeButtons: Array.from(document.querySelectorAll(".seg-btn[data-mode]")),
 
   tabList: document.getElementById("tab-list"),
+  tabContextMenu: document.getElementById("tab-context-menu"),
   btnAddTab: document.getElementById("btn-add-tab"),
 
   searchDialog: document.getElementById("search-dialog"),

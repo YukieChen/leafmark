@@ -584,11 +584,12 @@ export async function handleToggleLineEnding() {
   await hooks.flushPendingEdit();
   const nextEol = active.lineEnding === "CRLF" ? "LF" : "CRLF";
   try {
+    const seq = hooks.beginWorkspaceMutation();
     const snapshot = await invoke("set_tab_line_ending", {
       tabId: active.id,
       lineEnding: nextEol,
     });
-    hooks.applyWorkspace(snapshot, { preserveEditorFocus: true });
+    hooks.applyWorkspace(snapshot, { seq, preserveEditorFocus: true });
     hooks.scheduleRecoverySnapshot?.(300);
     setStatusMessage(t("status.eolChanged", { eol: nextEol }));
   } catch (err) {

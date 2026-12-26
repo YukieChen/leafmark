@@ -144,6 +144,15 @@
       <button id="btn-add-tab" class="tab-add-btn" type="button" title="New Tab (Ctrl+N)" data-i18n-title="tab.addTitle" aria-label="New Tab" data-i18n-aria-label="tab.addAria">＋</button>
     </nav>
 
+    <div id="tab-context-menu" class="menubar-dropdown tab-context-menu hidden" role="menu" aria-label="Tab actions" data-i18n-aria-label="tab.actions">
+      <button type="button" class="menu-item" role="menuitem" data-action="close" data-i18n="tab.close">Close</button>
+      <button type="button" class="menu-item" role="menuitem" data-action="others" data-i18n="tab.closeOthers">Close Others</button>
+      <button type="button" class="menu-item" role="menuitem" data-action="right" data-i18n="tab.closeRight">Close Tabs to the Right</button>
+      <div class="menu-sep" role="separator"></div>
+      <button type="button" class="menu-item" role="menuitem" data-action="copy" data-i18n="tab.copyPath">Copy File Path</button>
+      <button type="button" class="menu-item" role="menuitem" data-action="reveal" data-i18n="tab.reveal">Reveal in File Explorer</button>
+    </div>
+
     <!-- Main Editor & Preview Split Area -->
     <main id="workspace" class="workspace mode-split">
       <!-- Empty Workspace State -->

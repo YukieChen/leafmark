@@ -591,6 +591,53 @@ fn set_active_tab(
 }
 
 #[tauri::command]
+fn reorder_tabs(
+    tab_id: u64,
+    to_index: usize,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let mut ws = lock_workspace(&state)?;
+    let changed = ws.reorder_tab(tab_id, to_index)?;
+    let snapshot = ws.snapshot();
+    drop(ws); // persist_session_state takes the workspace lock itself.
+    if changed {
+        persist_session_state(&state);
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn reveal_tab_in_file_manager(tab_id: u64, state: State<'_, AppState>) -> Result<(), String> {
+    let path = lock_workspace(&state)?
+        .tab(tab_id)
+        .ok_or_else(|| format!("Tab {tab_id} not found"))?
+        .path
+        .clone()
+        .ok_or_else(|| "Save the document before revealing it in the file manager.".to_string())?;
+    let path = crate::core::model::normalize_path(&path);
+    if !path.is_file() {
+        return Err(format!(
+            "File not found or inaccessible: {}",
+            path.display()
+        ));
+    }
+
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer")
+        .arg("/select,")
+        .arg(&path)
+        .spawn();
+    #[cfg(not(windows))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(path.parent().ok_or("File has no parent directory")?)
+        .spawn();
+
+    result
+        .map(|_| ())
+        .map_err(|err| format!("Failed to launch the file manager: {err}"))
+}
+
+#[tauri::command]
 fn set_tab_line_ending(
     tab_id: u64,
     line_ending: String,
@@ -1514,6 +1561,8 @@ pub fn run() {
             new_tab,
             open_files,
             set_active_tab,
+            reorder_tabs,
+            reveal_tab_in_file_manager,
             set_tab_line_ending,
             update_tab_content,
             close_tab,

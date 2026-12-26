@@ -673,6 +673,22 @@ impl WorkspaceState {
         (target_id, true)
     }
 
+    /// `to_index` is the final position, not a gap in the original order.
+    pub fn reorder_tab(&mut self, tab_id: u64, to_index: usize) -> Result<bool, String> {
+        let from = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        let to = to_index.min(self.tabs.len() - 1);
+        if from == to {
+            return Ok(false);
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        Ok(true)
+    }
+
     pub fn set_active_tab(&mut self, tab_id: u64) -> Result<(), String> {
         if self.tabs.iter().any(|t| t.id == tab_id) {
             self.active_tab_id = Some(tab_id);
@@ -928,6 +944,63 @@ impl WorkspaceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn three_tabs() -> (WorkspaceState, [u64; 3]) {
+        let mut ws = WorkspaceState::empty();
+        let ids = [ws.new_tab().id, ws.new_tab().id, ws.new_tab().id];
+        (ws, ids)
+    }
+
+    fn tab_ids(ws: &WorkspaceState) -> Vec<u64> {
+        ws.tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    #[test]
+    fn reorder_tab_moves_left() {
+        let (mut ws, [a, b, c]) = three_tabs();
+        assert_eq!(ws.reorder_tab(c, 0), Ok(true));
+        assert_eq!(tab_ids(&ws), [c, a, b]);
+    }
+
+    #[test]
+    fn reorder_tab_moves_right_to_final_index() {
+        let (mut ws, [a, b, c]) = three_tabs();
+        assert_eq!(ws.reorder_tab(a, 1), Ok(true));
+        assert_eq!(tab_ids(&ws), [b, a, c]);
+    }
+
+    #[test]
+    fn reorder_tab_same_position_is_noop() {
+        let (mut ws, ids) = three_tabs();
+        assert_eq!(ws.reorder_tab(ids[1], 1), Ok(false));
+        assert_eq!(tab_ids(&ws), ids);
+    }
+
+    #[test]
+    fn reorder_tab_clamps_to_last_index() {
+        let (mut ws, [a, b, c]) = three_tabs();
+        assert_eq!(ws.reorder_tab(b, usize::MAX), Ok(true));
+        assert_eq!(tab_ids(&ws), [a, c, b]);
+        assert_eq!(ws.reorder_tab(b, 3), Ok(false));
+    }
+
+    #[test]
+    fn reorder_tab_rejects_missing_id() {
+        let (mut ws, ids) = three_tabs();
+        assert!(ws.reorder_tab(ws.next_id, 0).is_err());
+        assert_eq!(tab_ids(&ws), ids);
+        assert!(WorkspaceState::empty().reorder_tab(1, 0).is_err());
+    }
+
+    #[test]
+    fn reorder_tab_preserves_active_id() -> Result<(), String> {
+        let (mut ws, [a, _, c]) = three_tabs();
+        ws.reorder_tab(a, 2)?;
+        assert_eq!(ws.active_tab_id, Some(c));
+        ws.reorder_tab(c, 0)?;
+        assert_eq!(ws.active_tab_id, Some(c));
+        Ok(())
+    }
 
     #[test]
     fn new_workspace_has_pristine_untitled_tab_and_increments_titles() {
