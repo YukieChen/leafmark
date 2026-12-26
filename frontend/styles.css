@@ -419,6 +419,26 @@ body {
 }
 
 /* Tab Bar */
+.tab-context-menu {
+  position: fixed;
+  min-width: 0;
+  width: max-content;
+  max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
+  overflow: auto;
+  z-index: 90;
+}
+
+.tab-context-menu .menu-item {
+  padding: 6px 16px;
+}
+
+.tab-context-menu .menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .tab-bar {
   display: flex;
   align-items: stretch;
@@ -460,6 +480,19 @@ body {
   cursor: pointer;
   position: relative;
   flex-shrink: 0;
+}
+
+.tab-item.dragging {
+  opacity: 0.55;
+  cursor: grabbing;
+}
+
+.tab-item.insert-left {
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.tab-item.insert-right {
+  box-shadow: inset -3px 0 var(--accent);
 }
 
 .tab-item:hover {

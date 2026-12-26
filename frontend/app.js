@@ -148,6 +148,199 @@ function updateWindowTitle() {
   }
 }
 
+const TAB_MIME = "application/x-leafmark-tab";
+
+function clearTabDrag() {
+  for (const el of dom.tabList.children) {
+    el.classList.remove("dragging", "insert-left", "insert-right");
+  }
+}
+
+function afterMidpoint(item, x) {
+  const rect = item.getBoundingClientRect();
+  return x >= rect.left + rect.width / 2;
+}
+
+async function dropTab(item, x, transfer) {
+  if (!transfer.types.includes(TAB_MIME)) return;
+  clearTabDrag();
+  const tabId = Number(transfer.getData(TAB_MIME));
+  const { tabs } = state.workspace;
+  const from = tabs.findIndex((tab) => tab.id === tabId);
+  const target = tabs.findIndex((tab) => tab.id === Number(item.dataset.tabId));
+  if (from < 0 || target < 0) return;
+  const gap = target + Number(afterMidpoint(item, x));
+  const toIndex = gap > from ? gap - 1 : gap;
+  if (toIndex === from) return;
+  try {
+    const seq = ++workspaceMutationSeq;
+    const snapshot = await invoke("reorder_tabs", { tabId, toIndex });
+    if (!applyWorkspace(snapshot, { seq })) return;
+    if (state.searchOpen) runSearch();
+  } catch (err) {
+    setStatusMessage(t("status.reorderFailed", { err }), true);
+  }
+}
+
+function markTabGap(item, x) {
+  const right = afterMidpoint(item, x);
+  item.classList.toggle("insert-left", !right);
+  item.classList.toggle("insert-right", right);
+}
+
+function bindTabDrag(item) {
+  item.draggable = true;
+  item.addEventListener("dragstart", (e) => {
+    e.dataTransfer.setData(TAB_MIME, item.dataset.tabId);
+    e.dataTransfer.effectAllowed = "move";
+    item.classList.add("dragging");
+  });
+  item.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer.types.includes(TAB_MIME)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    markTabGap(item, e.clientX);
+  });
+  item.addEventListener("dragleave", (e) => {
+    if (e.dataTransfer.types.includes(TAB_MIME) && !item.contains(e.relatedTarget)) {
+      item.classList.remove("insert-left", "insert-right");
+    }
+  });
+  item.addEventListener("drop", (e) => {
+    if (!e.dataTransfer.types.includes(TAB_MIME)) return;
+    e.preventDefault();
+    dropTab(item, e.clientX, e.dataTransfer);
+  });
+  item.addEventListener("dragend", clearTabDrag);
+
+  // Wry replaces WebView2's native drop target to receive external files.
+  // Keep internal drags in the page without disabling Tauri's file drops.
+  if (!tauriApi || !navigator.userAgent.includes("Windows")) return;
+  let startX;
+  let transfer;
+  let target;
+  item.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    e.preventDefault();
+    startX = e.clientX;
+    item.setPointerCapture(e.pointerId);
+  });
+  item.addEventListener("pointermove", (e) => {
+    if (!item.hasPointerCapture(e.pointerId)) return;
+    if (!transfer) {
+      if (Math.abs(e.clientX - startX) < 5) return;
+      transfer = new DataTransfer();
+      transfer.setData(TAB_MIME, item.dataset.tabId);
+      item.classList.add("dragging");
+    }
+    target?.classList.remove("insert-left", "insert-right");
+    target = document.elementFromPoint(e.clientX, e.clientY)?.closest(".tab-item");
+    if (target) markTabGap(target, e.clientX);
+  });
+  item.addEventListener("pointerup", (e) => {
+    if (!transfer || !item.hasPointerCapture(e.pointerId)) return;
+    item.addEventListener("click", (event) => event.stopImmediatePropagation(),
+      { capture: true, once: true });
+    if (target) dropTab(target, e.clientX, transfer);
+  });
+  item.addEventListener("lostpointercapture", () => {
+    transfer = target = null;
+    clearTabDrag();
+  });
+}
+
+function closeTabMenu() {
+  state.contextTabId = null;
+  dom.tabContextMenu.classList.add("hidden");
+}
+
+function openTabMenu(e, tab) {
+  e.preventDefault();
+  closeMenubar();
+  state.contextTabId = tab.id;
+  const menu = dom.tabContextMenu;
+  const { tabs } = state.workspace;
+  menu.querySelector('[data-action="others"]').disabled = tabs.length === 1;
+  menu.querySelector('[data-action="right"]').disabled = tabs.at(-1).id === tab.id;
+  menu.querySelector('[data-action="copy"]').disabled = !tab.path;
+  menu.querySelector('[data-action="reveal"]').disabled = !tab.path;
+  menu.classList.remove("hidden");
+  menu.style.left = `${Math.max(4, Math.min(e.clientX, innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(e.clientY, innerHeight - menu.offsetHeight - 4))}px`;
+  menu.querySelector("button").focus({ preventScroll: true });
+}
+
+let batchClosingTabs = false;
+
+function bindTabMenu() {
+  const menu = dom.tabContextMenu;
+  menu.addEventListener("click", async (e) => {
+    const button = e.target.closest("button:enabled");
+    if (!button) return;
+    const { tabs } = state.workspace;
+    const index = tabs.findIndex((tab) => tab.id === state.contextTabId);
+    closeTabMenu();
+    if (index < 0) return;
+    const { id, path } = tabs[index];
+    const action = button.dataset.action;
+    switch (action) {
+      case "close":
+        await handleCloseTab(id);
+        break;
+      case "others":
+      case "right": {
+        if (batchClosingTabs) return;
+        const targets = action === "others" ? tabs.filter((tab) => tab.id !== id) : tabs.slice(index + 1);
+        batchClosingTabs = true;
+        try {
+          await flushPendingEdit();
+          for (const tab of targets) {
+            if (!(await handleCloseTab(tab.id, { skipFocus: true }))) break;
+          }
+        } finally {
+          batchClosingTabs = false;
+          focusEditor();
+        }
+        break;
+      }
+      case "copy":
+        if (!path) return;
+        try {
+          await navigator.clipboard.writeText(path);
+          setStatusMessage(t("status.pathCopied"));
+        } catch (err) {
+          setStatusMessage(t("status.copyPathFailed", { err }), true);
+        }
+        break;
+      case "reveal":
+        try {
+          await invoke("reveal_tab_in_file_manager", { tabId: id });
+        } catch (err) {
+          setStatusMessage(t("status.revealFailed", { err }), true);
+        }
+        break;
+    }
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (state.contextTabId != null && !menu.contains(e.target)) closeTabMenu();
+  }, true);
+  window.addEventListener("blur", closeTabMenu);
+  window.addEventListener("resize", closeTabMenu);
+  menu.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      closeTabMenu();
+      focusEditor();
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const buttons = [...menu.querySelectorAll("button:enabled")];
+      const next = buttons.indexOf(document.activeElement) + (e.key === "ArrowUp" ? -1 : 1);
+      buttons[(next + buttons.length) % buttons.length].focus();
+    }
+  });
+}
+
 function renderTabs() {
   const { tabs, activeTabId } = state.workspace;
   dom.tabList.textContent = "";
@@ -159,6 +352,8 @@ function renderTabs() {
     item.setAttribute("aria-selected", String(tab.id === activeTabId));
     item.dataset.tabId = String(tab.id);
     item.title = tab.path || tab.title;
+    bindTabDrag(item);
+    item.addEventListener("contextmenu", (e) => openTabMenu(e, tab));
 
     if (tab.dirty) {
       const dot = document.createElement("span");
@@ -276,12 +471,13 @@ async function loadTabChunk(chunkIndex) {
   const clamped = Math.max(0, Math.min(maxIndex, Math.floor(Number(chunkIndex) || 0)));
   const seq = ++state.chunkLoadSeq;
   try {
+    const workspaceSeq = ++workspaceMutationSeq;
     const snapshot = await invoke("load_tab_chunk", {
       tabId,
       chunkIndex: clamped,
     });
     if (seq !== state.chunkLoadSeq || state.workspace.activeTabId !== tabId) return;
-    applyWorkspace(snapshot, { preserveEditorFocus: true, resetScroll: true, resetHistory: true });
+    if (!applyWorkspace(snapshot, { seq: workspaceSeq, preserveEditorFocus: true, resetScroll: true, resetHistory: true })) return;
     const loadedActive = snapshot.activeTab;
     const loadedPage = (Number(loadedActive?.chunkIndex) || 0) + 1;
     const loadedCount = Math.max(1, Number(loadedActive?.chunkCount) || 1);
@@ -377,18 +573,56 @@ function renderLargeFileBanner(active) {
   dom.largeFileBanner.classList.remove("hidden");
 }
 
+// Pending IPC replies must only acknowledge edits from their original editor state.
+let editSeq = { localEditSeq: 0, syncedEditSeq: 0 };
+const tabRevisions = new Map();
+let workspaceMutationSeq = 0;
+let appliedWorkspaceSeq = 0;
+
+function rememberRevision(tabId, revision) {
+  if (typeof revision === "number") {
+    tabRevisions.set(tabId, Math.max(tabRevisions.get(tabId) ?? -1, revision));
+  }
+}
+
 function applyWorkspace(
   snapshot,
-  { preserveEditorFocus = false, resetScroll = false, resetHistory = false } = {}
+  { seq = ++workspaceMutationSeq, preserveEditorFocus = false, resetScroll = false, resetHistory = false } = {}
 ) {
+  if (seq < appliedWorkspaceSeq) return false;
+  appliedWorkspaceSeq = Math.max(appliedWorkspaceSeq, seq);
   const prevActiveId = state.workspace.activeTabId;
-  state.workspace = snapshot;
+  const active = snapshot.activeTab;
+  const sameActiveTab = active && prevActiveId === active.id;
+  const pendingEdit = sameActiveTab && (
+    state.editDebounceTimer !== null ||
+    state.editFlushPromise !== null ||
+    editSeq.localEditSeq > editSeq.syncedEditSeq
+  );
+  const staleRevision = active && active.revision < (tabRevisions.get(active.id) ?? -1);
+  if (active) rememberRevision(active.id, active.revision);
+  const keepActive = !resetHistory && (staleRevision || pendingEdit);
+  const previous = new Map(state.workspace.tabs.map(tab => [tab.id, tab]));
+  const tabs = snapshot.tabs.map(tab => {
+    rememberRevision(tab.id, tab.revision);
+    const known = previous.get(tab.id);
+    if (known && (known.revision > tab.revision || (keepActive && tab.id === prevActiveId))) return known;
+    return tab;
+  });
+
+  // Keep the last acknowledged content for the close check, not just the editor text.
+  if (keepActive) {
+    state.workspace.tabs = tabs;
+    renderTabs();
+    return false;
+  }
+
+  state.workspace = { ...snapshot, tabs };
   renderTabs();
   updateWindowTitle();
 
-  const active = snapshot.activeTab;
-
   if (!active) {
+    editSeq = { localEditSeq: 0, syncedEditSeq: 0 };
     if (state.editDebounceTimer) {
       clearTimeout(state.editDebounceTimer);
       state.editDebounceTimer = null;
@@ -407,12 +641,12 @@ function applyWorkspace(
     renderLargeFileBanner(null);
     state.externalChanges.clear();
     renderExternalChangeBanner();
-    return;
+    return true;
   }
 
   dom.emptyState.classList.add("hidden");
 
-  const tabChanged = prevActiveId !== active.id;
+  const tabChanged = !sameActiveTab;
   if (tabChanged) {
     if (active.readOnly || active.isLargeFile) {
       if (state.viewMode !== "edit") {
@@ -424,6 +658,7 @@ function applyWorkspace(
   }
 
   if (tabChanged || resetHistory || resetScroll || getEditorText() !== active.content) {
+    editSeq = { localEditSeq: 0, syncedEditSeq: 0 };
     if (state.editDebounceTimer) {
       clearTimeout(state.editDebounceTimer);
       state.editDebounceTimer = null;
@@ -483,18 +718,19 @@ function applyWorkspace(
   if (preserveEditorFocus) {
     focusEditor();
   }
+  return true;
 }
 
 function syncLocalTabMeta(tabId, dirty, revision, content) {
   let dirtyChanged = false;
   const summary = state.workspace.tabs.find((t) => t.id === tabId);
-  if (summary) {
-    if (summary.dirty !== dirty) {
-      summary.dirty = dirty;
-      dirtyChanged = true;
-    }
-    if (typeof revision === "number") summary.revision = revision;
+  if (!summary || revision < (tabRevisions.get(tabId) ?? -1)) return;
+  rememberRevision(tabId, revision);
+  if (summary.dirty !== dirty) {
+    summary.dirty = dirty;
+    dirtyChanged = true;
   }
+  if (typeof revision === "number") summary.revision = revision;
   if (state.workspace.activeTab && state.workspace.activeTab.id === tabId) {
     if (state.workspace.activeTab.dirty !== dirty) {
       state.workspace.activeTab.dirty = dirty;
@@ -512,11 +748,14 @@ function syncLocalTabMeta(tabId, dirty, revision, content) {
 }
 
 async function syncEditorContentNow(tabId, content) {
+  const seq = editSeq;
+  const sentSeq = seq.localEditSeq;
   const prev = state.editFlushPromise || Promise.resolve();
   const p = prev
     .catch(() => {})
     .then(async () => {
       const res = await invoke("update_tab_content", { tabId, content });
+      seq.syncedEditSeq = Math.max(seq.syncedEditSeq, sentSeq);
       syncLocalTabMeta(res.tabId, res.dirty, res.revision, content);
       return res;
     });
@@ -577,8 +816,9 @@ function handleRedo() {
 async function handleNewTab() {
   await flushPendingEdit();
   try {
+    const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("new_tab");
-    applyWorkspace(snapshot, { preserveEditorFocus: true });
+    if (!applyWorkspace(snapshot, { seq, preserveEditorFocus: true })) return;
     setStatusMessage(t("status.newTabCreated"));
     if (state.searchOpen) {
       runSearch();
@@ -592,8 +832,9 @@ async function openFilePaths(paths) {
   if (!paths || paths.length === 0) return;
   await flushPendingEdit();
   try {
+    const seq = ++workspaceMutationSeq;
     const res = await invoke("open_files", { paths });
-    applyWorkspace(res.workspace, { preserveEditorFocus: true });
+    if (!applyWorkspace(res.workspace, { seq, preserveEditorFocus: true })) return;
     if (res.errors.length > 0) {
       const firstErr = res.errors[0];
       setStatusMessage(
@@ -627,8 +868,9 @@ async function handleSelectTab(tabId) {
   if (tabId === state.workspace.activeTabId) return;
   await flushPendingEdit();
   try {
+    const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("set_active_tab", { tabId });
-    applyWorkspace(snapshot, { preserveEditorFocus: true });
+    if (!applyWorkspace(snapshot, { seq, preserveEditorFocus: true })) return;
     if (state.searchOpen && state.searchOptions.scope === "currentTab") {
       runSearch();
     }
@@ -663,9 +905,10 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
 
   try {
     if (!forceSaveAs && tabSummary.path) {
+      const seq = ++workspaceMutationSeq;
       const res = await invoke("save_tab", { tabId, forceOverwrite });
       state.externalChanges.delete(tabId);
-      applyWorkspace(res.workspace);
+      applyWorkspace(res.workspace, { seq });
       setStatusMessage(t("status.saved", { path: res.path }));
       scheduleRecoverySnapshot(300);
       return true;
@@ -680,9 +923,10 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
       return false;
     }
 
+    const seq = ++workspaceMutationSeq;
     const res = await invoke("save_tab_as", { tabId, path: chosenPath });
     state.externalChanges.delete(tabId);
-    applyWorkspace(res.workspace);
+    applyWorkspace(res.workspace, { seq });
     setStatusMessage(t("status.savedAs", { path: res.path }));
     scheduleRecoverySnapshot(300);
     return true;
@@ -723,9 +967,10 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
 async function handleReloadTabFromDisk(tabId) {
   await flushPendingEdit();
   try {
+    const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("reload_tab_from_disk", { tabId });
     state.externalChanges.delete(tabId);
-    applyWorkspace(snapshot, { preserveEditorFocus: true, resetHistory: true });
+    if (!applyWorkspace(snapshot, { seq, preserveEditorFocus: true, resetHistory: true })) return;
     scheduleRecoverySnapshot(300);
     setStatusMessage(t("status.reloadedFromDisk"));
     if (state.searchOpen) {
@@ -860,11 +1105,12 @@ async function handleSaveAsActive() {
 async function handleSaveAll() {
   await flushPendingEdit();
   try {
+    const seq = ++workspaceMutationSeq;
     const res = await invoke("save_all_tabs");
     for (const entry of res.saved || []) {
       state.externalChanges.delete(entry.tabId);
     }
-    applyWorkspace(res.workspace);
+    if (!applyWorkspace(res.workspace, { seq })) return res;
     renderExternalChangeBanner();
     scheduleRecoverySnapshot(300);
 
@@ -933,21 +1179,17 @@ async function handleSaveAll() {
   }
 }
 
-async function handleCloseTab(tabId) {
+async function handleCloseTab(tabId, { skipFocus = false } = {}) {
+  if (batchClosingTabs && !skipFocus) return false;
   await flushPendingEdit();
+  // A failed sync leaves the backend unable to prompt for the latest changes.
+  const active = state.workspace.activeTab;
+  if (active && !active.readOnly && active.content !== getEditorText()) return false;
   try {
-    const res = await invoke("close_tab", { tabId, force: false });
-    if (res.closed) {
-      deleteEditorTabState(tabId);
-      state.externalChanges.delete(tabId);
-      applyWorkspace(res.workspace, { preserveEditorFocus: true });
-      renderExternalChangeBanner();
-      scheduleRecoverySnapshot(300);
-      if (state.searchOpen) runSearch();
-      return;
-    }
-
+    let seq = ++workspaceMutationSeq;
+    let res = await invoke("close_tab", { tabId, force: false });
     if (res.needsConfirmation) {
+      if (seq < appliedWorkspaceSeq) return false;
       const choice = await showModal({
         title: t("modal.closeDirtyTitle"),
         body: t("modal.closeDirtyBody", { title: res.tabTitle }),
@@ -958,29 +1200,22 @@ async function handleCloseTab(tabId) {
         ],
       });
 
-      if (choice === "discard") {
-        const forced = await invoke("close_tab", { tabId, force: true });
-        deleteEditorTabState(tabId);
-        state.externalChanges.delete(tabId);
-        applyWorkspace(forced.workspace, { preserveEditorFocus: true });
-        renderExternalChangeBanner();
-        scheduleRecoverySnapshot(300);
-        if (state.searchOpen) runSearch();
-      } else if (choice === "save") {
-        const ok = await saveTabById(tabId, false);
-        if (ok) {
-          const closed = await invoke("close_tab", { tabId, force: false });
-          deleteEditorTabState(tabId);
-          state.externalChanges.delete(tabId);
-          applyWorkspace(closed.workspace, { preserveEditorFocus: true });
-          renderExternalChangeBanner();
-          scheduleRecoverySnapshot(300);
-          if (state.searchOpen) runSearch();
-        }
-      }
+      if (choice !== "discard" && choice !== "save") return false;
+      if (choice === "save" && !(await saveTabById(tabId))) return false;
+      seq = ++workspaceMutationSeq;
+      res = await invoke("close_tab", { tabId, force: choice === "discard" });
     }
+    if (!res.closed) return false;
+    tabRevisions.delete(tabId);
+    deleteEditorTabState(tabId);
+    state.externalChanges.delete(tabId);
+    applyWorkspace(res.workspace, { seq, preserveEditorFocus: !skipFocus && tabId === state.workspace.activeTabId });
+    scheduleRecoverySnapshot(300);
+    if (state.searchOpen) runSearch();
+    return true;
   } catch (err) {
     setStatusMessage(t("status.closeTabFailed", { err }), true);
+    return false;
   }
 }
 
@@ -992,6 +1227,7 @@ function handleEditorInput() {
   const activeId = state.workspace.activeTabId;
   if (activeId == null || active?.readOnly) return;
 
+  editSeq.localEditSeq++;
   const isLarge = Boolean(active?.isLargeFile);
   updateCursorAndCounts();
 
@@ -1031,6 +1267,11 @@ function handleEditorInput() {
 
 function setupShortcuts() {
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.contextTabId !== null) {
+      closeTabMenu();
+      e.preventDefault();
+      return;
+    }
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
     const anyModalOpen =
@@ -1179,11 +1420,14 @@ async function setupTauriEvents() {
   // Single-instance secondary launch updates workspace live (Issue #17)
   await listen("leafmark://workspace-updated", async (event) => {
     if (!event?.payload) return;
+    let seq = ++workspaceMutationSeq;
     let snapshot = event.payload;
     if (state.editDebounceTimer || state.editFlushPromise) {
       await flushPendingEdit();
       try {
+        const refreshSeq = ++workspaceMutationSeq;
         snapshot = await invoke("get_workspace");
+        seq = refreshSeq;
       } catch {
         // fall back to event payload if refresh fails
       }
@@ -1194,7 +1438,7 @@ async function setupTauriEvents() {
       state.exportModalOpen ||
       state.themeModalOpen ||
       state.displayModalOpen;
-    applyWorkspace(snapshot, { preserveEditorFocus: !anyModalOpen });
+    applyWorkspace(snapshot, { seq, preserveEditorFocus: !anyModalOpen });
     checkExternalChanges({ force: true });
   });
 
@@ -1208,9 +1452,10 @@ async function setupTauriEvents() {
       await flushPendingEdit();
       let dirtyTitles = Array.isArray(event?.payload) ? event.payload : [];
       try {
+        const seq = ++workspaceMutationSeq;
         const latest = await invoke("get_workspace");
-        applyWorkspace(latest);
-        dirtyTitles = latest.tabs.filter((t) => t.dirty).map((t) => t.title);
+        if (!applyWorkspace(latest, { seq })) return;
+        dirtyTitles = state.workspace.tabs.filter((t) => t.dirty).map((t) => t.title);
         if (dirtyTitles.length === 0) {
           cancelRecoverySnapshot();
           await invoke("confirm_close_window");
@@ -1253,6 +1498,7 @@ async function setupTauriEvents() {
 
 
 function bindUI() {
+  bindTabMenu();
   bindMenubar();
 
   dom.btnNew.addEventListener("click", handleNewTab);
@@ -1343,10 +1589,12 @@ function wireModuleHooks() {
     closeThemeModal,
     focusEditor,
   });
+  const beginWorkspaceMutation = () => ++workspaceMutationSeq;
   initSearch({
     getEditorView,
     focusEditor,
     flushPendingEdit,
+    beginWorkspaceMutation,
     applyWorkspace,
     updateCursorAndCounts,
     setViewMode,
@@ -1367,6 +1615,7 @@ function wireModuleHooks() {
     renderInstalledThemes,
     updateToolbarForActiveTab,
     updateCursorAndCounts,
+    beginWorkspaceMutation,
     applyWorkspace,
     flushPendingEdit,
     closeExportModal,
@@ -1430,8 +1679,9 @@ async function bootstrap() {
   await setupTauriEvents();
 
   try {
+    const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("get_workspace");
-    applyWorkspace(snapshot, { preserveEditorFocus: true });
+    applyWorkspace(snapshot, { seq, preserveEditorFocus: true });
     const recovered = await invoke("consume_recovered_count");
     if (recovered > 0) {
       setStatusMessage(t("status.recoveredDrafts", { count: recovered }), false, 7000);

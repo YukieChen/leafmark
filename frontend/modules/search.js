@@ -321,8 +321,9 @@ export async function jumpToMatch(index, shouldFocusEditor = true) {
 
   if (match.tabId !== state.workspace.activeTabId) {
     await hooks.flushPendingEdit();
+    const seq = hooks.beginWorkspaceMutation();
     const snapshot = await invoke("set_active_tab", { tabId: match.tabId });
-    hooks.applyWorkspace(snapshot);
+    if (!hooks.applyWorkspace(snapshot, { seq })) return;
   }
 
   if (state.viewMode === "preview") {
@@ -378,6 +379,7 @@ export async function handleReplaceOne() {
       if (!match) return;
     }
 
+    const seq = hooks.beginWorkspaceMutation();
     const res = await invoke("replace_single", {
       tabId: match.tabId,
       expectedRevision: match.tabRevision,
@@ -386,7 +388,7 @@ export async function handleReplaceOne() {
       options: { ...state.searchOptions },
       replacement: dom.replaceInput.value,
     });
-    hooks.applyWorkspace(res.workspace);
+    if (!hooks.applyWorkspace(res.workspace, { seq })) return;
     hooks.scheduleRecoverySnapshot?.(300);
     setStatusMessage(t("search.replacedOne", { title: match.tabTitle, line: match.line }));
     await runSearch();
@@ -415,13 +417,14 @@ export async function handleReplaceAll() {
     state.searchOptions.query = dom.searchInput.value;
     if (!state.searchOptions.query) return;
 
+    const seq = hooks.beginWorkspaceMutation();
     const res = await invoke("replace_all_documents", {
       options: { ...state.searchOptions },
       replacement: dom.replaceInput.value,
     });
     dom.searchError.classList.add("hidden");
     dom.searchError.textContent = "";
-    hooks.applyWorkspace(res.workspace);
+    if (!hooks.applyWorkspace(res.workspace, { seq })) return;
     hooks.scheduleRecoverySnapshot?.(300);
     if (res.totalReplacements === 0) {
       setStatusMessage(t("search.replaceAllNone"));
