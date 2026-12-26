@@ -52,6 +52,89 @@ fn byte_offset_to_line(line_starts: &[usize], offset: usize) -> usize {
     line_starts.partition_point(|&s| s <= offset).max(1)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineHeading {
+    pub level: u8,
+    pub text: String,
+    pub line: usize, // 1-based source line
+}
+
+fn yaml_frontmatter_end_offset(markdown: &str) -> usize {
+    let bytes = markdown.as_bytes();
+    let Some(first_nl) = bytes.iter().position(|&b| b == b'\n') else {
+        return 0;
+    };
+    let first_line = markdown[..first_nl].trim_end_matches('\r');
+    if first_line != "---" {
+        return 0;
+    }
+
+    let mut pos = first_nl + 1;
+    while pos <= bytes.len() {
+        let next_nl = bytes[pos..].iter().position(|&b| b == b'\n');
+        let line_end = next_nl.map_or(bytes.len(), |rel| pos + rel);
+        let line = markdown[pos..line_end].trim_end_matches('\r');
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if trimmed == "---" || trimmed == "..." {
+            return next_nl.map_or(bytes.len(), |rel| pos + rel + 1);
+        }
+        let Some(rel) = next_nl else {
+            break;
+        };
+        pos += rel + 1;
+    }
+
+    0
+}
+
+/// Extract document outline headings using `pulldown-cmark` as the single source of truth.
+/// Supports ATX (`#`) and Setext (`===`/`---`) headings, ignores fenced/indented code blocks,
+/// skips leading YAML frontmatter (`---\n...\n---`), and returns exact 1-based source line numbers.
+pub fn extract_outline(markdown: &str) -> Vec<OutlineHeading> {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+
+    let line_starts = compute_line_starts(markdown);
+    let fm_end = yaml_frontmatter_end_offset(markdown);
+    let body = &markdown[fm_end..];
+
+    let mut headings = Vec::new();
+    let mut current: Option<(u8, usize, String)> = None;
+
+    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                let line = byte_offset_to_line(&line_starts, fm_end + range.start);
+                current = Some((heading_level_num(level), line, String::new()));
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, _, ref mut buf)) = current {
+                    buf.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, _, ref mut buf)) = current {
+                    buf.push(' ');
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some((level, line, buf)) = current.take() {
+                    let text = buf.trim().to_string();
+                    if !text.is_empty() {
+                        headings.push(OutlineHeading { level, text, line });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    headings
+}
+
 struct CodeBlockState {
     lang: Option<String>,
     start_line: usize,
@@ -459,5 +542,64 @@ fn main() {}
         assert!(html.contains(r#"<div class="md-table-wrap" data-source-line="10">ok-div-class</div>"#), "html:\n{html}");
         assert!(!lower.contains("<script"));
         assert!(!lower.contains("javascript:"));
+    }
+
+    #[test]
+    fn extract_outline_handles_atx_setext_code_blocks_and_yaml_frontmatter() {
+        let md = concat!(
+            "---\n",
+            "title: Frontmatter\n",
+            "# Not a heading\n",
+            "---\n",
+            "\n",
+            "# Main **Title** with `code`\n",
+            "\n",
+            "Setext H1\n",
+            "=========\n",
+            "\n",
+            "Setext H2\n",
+            "---------\n",
+            "\n",
+            "```markdown\n",
+            "# Fake Heading Inside Fence\n",
+            "```\n",
+            "\n",
+            "### [Link Text](https://example.com) Section ###\n",
+            "\n",
+            "    # Indented code heading\n",
+            "\n",
+            "###### Deepest\n",
+        );
+        let outline = extract_outline(md);
+        assert_eq!(
+            outline,
+            vec![
+                OutlineHeading {
+                    level: 1,
+                    text: "Main Title with code".to_string(),
+                    line: 6,
+                },
+                OutlineHeading {
+                    level: 1,
+                    text: "Setext H1".to_string(),
+                    line: 8,
+                },
+                OutlineHeading {
+                    level: 2,
+                    text: "Setext H2".to_string(),
+                    line: 11,
+                },
+                OutlineHeading {
+                    level: 3,
+                    text: "Link Text Section".to_string(),
+                    line: 18,
+                },
+                OutlineHeading {
+                    level: 6,
+                    text: "Deepest".to_string(),
+                    line: 22,
+                },
+            ]
+        );
     }
 }

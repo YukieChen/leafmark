@@ -5,6 +5,7 @@
 use crate::core::storage::atomic_write_bytes;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -14,8 +15,175 @@ pub const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 pub const MAX_IMAGE_BASE64_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 pub const MAX_TOTAL_INLINE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_GLOBAL_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const PREVIEW_ASSET_SCHEME: &str = "leafmark-asset";
+pub const MAX_PREVIEW_ASSET_ENTRIES: usize = 512;
 const MAX_STEM_CHARS: usize = 48;
 const ASSETS_DIR_NAME: &str = "assets";
+
+/// Build the cross-platform custom protocol URL for a registered preview image token.
+/// Tauri v2 maps custom schemes to `http://<scheme>.localhost/` on Windows WebView2
+/// and `<scheme>://localhost/` on Linux WebKitGTK.
+pub fn preview_asset_url(token: u64, version_ns: Option<u128>) -> String {
+    let base = if cfg!(windows) {
+        format!("http://{PREVIEW_ASSET_SCHEME}.localhost/{token}")
+    } else {
+        format!("{PREVIEW_ASSET_SCHEME}://localhost/{token}")
+    };
+    match version_ns {
+        Some(v) => format!("{base}?v={v}"),
+        None => base,
+    }
+}
+
+/// Strictly parse a positive numeric token from a custom protocol URI path (e.g. `"/42"`).
+/// Rejects zero, traversal segments, nested paths, and non-digit characters.
+pub fn parse_preview_asset_token(uri_path: &str) -> Option<u64> {
+    let trimmed = uri_path.strip_prefix('/').unwrap_or(uri_path);
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let token = trimmed.parse::<u64>().ok()?;
+    if token == 0 {
+        return None;
+    }
+    Some(token)
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewAssetEntry {
+    pub path: PathBuf,
+    pub mime: &'static str,
+    pub len: u64,
+    pub modified_ns: Option<u128>,
+}
+
+/// Bounded LRU token-to-canonical-image registry for the custom preview URI protocol.
+/// Only paths validated by `resolve_safe_local_image` and `detect_image_format` can be
+/// registered, completely eliminating arbitrary file reads and URL encoding issues.
+pub struct PreviewAssetRegistry {
+    next_token: u64,
+    max_entries: usize,
+    entries: HashMap<u64, PreviewAssetEntry>,
+    path_to_token: HashMap<PathBuf, u64>,
+    order: VecDeque<u64>,
+}
+
+impl Default for PreviewAssetRegistry {
+    fn default() -> Self {
+        Self::new(MAX_PREVIEW_ASSET_ENTRIES)
+    }
+}
+
+impl PreviewAssetRegistry {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            next_token: 1,
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            path_to_token: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.path_to_token.clear();
+        self.order.clear();
+    }
+
+    fn touch(&mut self, token: u64) {
+        if let Some(pos) = self.order.iter().position(|&t| t == token) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(token);
+    }
+
+    fn read_header_mime(path: &Path) -> Option<&'static str> {
+        let mut file = fs::File::open(path).ok()?;
+        let mut header = [0u8; 16];
+        let n = file.read(&mut header).ok()?;
+        let (_ext, mime) = detect_image_format(&header[..n])?;
+        Some(mime)
+    }
+
+    /// Validate a relative image reference inside `base_dir` and register its canonical path.
+    /// Reads only the first 16 bytes for magic-byte verification during preview rendering.
+    pub fn register(&mut self, base_dir: &Path, raw_src: &str) -> Option<(u64, Option<u128>)> {
+        let canon_path = resolve_safe_local_image(base_dir, raw_src)?;
+        let meta = fs::metadata(&canon_path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+            return None;
+        }
+        let mime = Self::read_header_mime(&canon_path)?;
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        let len = meta.len();
+
+        if let Some(&existing_token) = self.path_to_token.get(&canon_path) {
+            if let Some(entry) = self.entries.get_mut(&existing_token) {
+                entry.mime = mime;
+                entry.len = len;
+                entry.modified_ns = modified_ns;
+                self.touch(existing_token);
+                return Some((existing_token, modified_ns));
+            }
+            self.path_to_token.remove(&canon_path);
+        }
+
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.path_to_token.remove(&removed.path);
+            }
+        }
+
+        let token = self.next_token;
+        self.next_token = self.next_token.checked_add(1).unwrap_or(1);
+        self.entries.insert(
+            token,
+            PreviewAssetEntry {
+                path: canon_path.clone(),
+                mime,
+                len,
+                modified_ns,
+            },
+        );
+        self.path_to_token.insert(canon_path, token);
+        self.order.push_back(token);
+        Some((token, modified_ns))
+    }
+
+    /// Look up a registered token, re-validate the backing file on disk (size + magic bytes),
+    /// and return `(mime, bytes)`. Returns `None` for unknown, evicted, or invalidated tokens.
+    pub fn read_asset_bytes(&mut self, token: u64) -> Option<(&'static str, Vec<u8>)> {
+        let path = self.entries.get(&token)?.path.clone();
+        self.touch(token);
+
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let (_ext, mime) = detect_image_format(&bytes)?;
+        Some((mime, bytes))
+    }
+}
 
 static FALLBACK_IMAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_IMAGE_CACHE: OnceLock<Mutex<ImageDataUriCache>> = OnceLock::new();
@@ -238,7 +406,7 @@ fn doc_parent_dir(doc_path: &Path) -> Result<&Path, String> {
     doc_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "無法取得文件所在目錄".to_string())
+        .ok_or_else(|| "Unable to determine document directory".to_string())
 }
 
 /// Validate and atomically save image bytes into `<doc_dir>/assets/`.
@@ -249,22 +417,24 @@ pub fn save_image_bytes_to_assets(
     original_name: Option<&str>,
 ) -> Result<String, String> {
     if bytes.is_empty() {
-        return Err("圖片資料為空".to_string());
+        return Err("Image data is empty".to_string());
     }
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(format!(
-            "圖片大小超過上限（最大 {} MB）",
+            "Image size exceeds limit (max {} MB)",
             MAX_IMAGE_BYTES / (1024 * 1024)
         ));
     }
 
-    let (ext, _mime) = detect_image_format(bytes)
-        .ok_or_else(|| "不支援的圖片格式（僅允許 PNG、JPEG、GIF、WebP，且不接受 SVG）".to_string())?;
+    let (ext, _mime) = detect_image_format(bytes).ok_or_else(|| {
+        "Unsupported image format (only PNG, JPEG, GIF, and WebP are allowed; SVG is rejected)"
+            .to_string()
+    })?;
 
     let doc_dir = doc_parent_dir(doc_path)?;
     let assets_dir = doc_dir.join(ASSETS_DIR_NAME);
     fs::create_dir_all(&assets_dir)
-        .map_err(|e| format!("無法建立圖片資料夾 '{}'：{e}", assets_dir.display()))?;
+        .map_err(|e| format!("Failed to create assets directory '{}': {e}", assets_dir.display()))?;
 
     let stem = sanitize_image_stem(original_name);
     let (file_name, target_path) = allocate_unique_asset_path(&assets_dir, &stem, ext);
@@ -281,25 +451,28 @@ pub fn import_image_file_to_assets(doc_path: &Path, source_path: &Path) -> Resul
     let assets_dir = doc_dir.join(ASSETS_DIR_NAME);
 
     let meta = fs::metadata(source_path)
-        .map_err(|e| format!("無法讀取圖片檔案 '{}'：{e}", source_path.display()))?;
+        .map_err(|e| format!("Failed to inspect image file '{}': {e}", source_path.display()))?;
     if !meta.is_file() {
-        return Err(format!("來源路徑不是一般檔案：'{}'", source_path.display()));
+        return Err(format!(
+            "Source path is not a regular file: '{}'",
+            source_path.display()
+        ));
     }
     if meta.len() == 0 {
-        return Err("圖片檔案為空".to_string());
+        return Err("Image file is empty".to_string());
     }
     if meta.len() > MAX_IMAGE_BYTES as u64 {
         return Err(format!(
-            "圖片大小超過上限（最大 {} MB）",
+            "Image size exceeds limit (max {} MB)",
             MAX_IMAGE_BYTES / (1024 * 1024)
         ));
     }
 
     let bytes = fs::read(source_path)
-        .map_err(|e| format!("讀取圖片檔案 '{}' 失敗：{e}", source_path.display()))?;
+        .map_err(|e| format!("Failed to read image file '{}': {e}", source_path.display()))?;
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(format!(
-            "圖片大小超過上限（最大 {} MB）",
+            "Image size exceeds limit (max {} MB)",
             MAX_IMAGE_BYTES / (1024 * 1024)
         ));
     }
@@ -309,12 +482,13 @@ pub fn import_image_file_to_assets(doc_path: &Path, source_path: &Path) -> Resul
     {
         if canon_src.parent() == Some(canon_assets.as_path()) {
             detect_image_format(&bytes).ok_or_else(|| {
-                "不支援的圖片格式（僅允許 PNG、JPEG、GIF、WebP，且不接受 SVG）".to_string()
+                "Unsupported image format (only PNG, JPEG, GIF, and WebP are allowed; SVG is rejected)"
+                    .to_string()
             })?;
             let file_name = canon_src
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| "無法取得圖片檔名".to_string())?;
+                .ok_or_else(|| "Unable to determine image filename".to_string())?;
             let encoded_name = encode_asset_filename_for_markdown(file_name);
             return Ok(format!("{ASSETS_DIR_NAME}/{encoded_name}"));
         }
@@ -484,7 +658,7 @@ fn base64_val(b: u8) -> Option<u8> {
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     if input.len() > MAX_IMAGE_BASE64_LEN {
         return Err(format!(
-            "圖片大小超過上限（最大 {} MB）",
+            "Image size exceeds limit (max {} MB)",
             MAX_IMAGE_BYTES / (1024 * 1024)
         ));
     }
@@ -493,34 +667,38 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         return Ok(Vec::new());
     }
     if bytes.len() % 4 != 0 {
-        return Err("Base64 資料長度無效".to_string());
+        return Err("Invalid Base64 data length".to_string());
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     let chunks_len = bytes.len() / 4;
     for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
         let is_last = idx + 1 == chunks_len;
-        let v0 = base64_val(chunk[0]).ok_or_else(|| "Base64 包含非法字元".to_string())?;
-        let v1 = base64_val(chunk[1]).ok_or_else(|| "Base64 包含非法字元".to_string())?;
+        let v0 = base64_val(chunk[0])
+            .ok_or_else(|| "Base64 data contains invalid characters".to_string())?;
+        let v1 = base64_val(chunk[1])
+            .ok_or_else(|| "Base64 data contains invalid characters".to_string())?;
         let p2 = chunk[2] == b'=';
         let p3 = chunk[3] == b'=';
         if (p2 || p3) && !is_last {
-            return Err("Base64 padding 位置無效".to_string());
+            return Err("Invalid Base64 padding position".to_string());
         }
         if p2 && !p3 {
-            return Err("Base64 padding 格式無效".to_string());
+            return Err("Invalid Base64 padding format".to_string());
         }
         out.push((v0 << 2) | (v1 >> 4));
         if !p2 {
-            let v2 = base64_val(chunk[2]).ok_or_else(|| "Base64 包含非法字元".to_string())?;
+            let v2 = base64_val(chunk[2])
+                .ok_or_else(|| "Base64 data contains invalid characters".to_string())?;
             out.push((v1 << 4) | (v2 >> 2));
             if !p3 {
-                let v3 = base64_val(chunk[3]).ok_or_else(|| "Base64 包含非法字元".to_string())?;
+                let v3 = base64_val(chunk[3])
+                    .ok_or_else(|| "Base64 data contains invalid characters".to_string())?;
                 out.push((v2 << 6) | v3);
             }
         }
         if out.len() > MAX_IMAGE_BYTES {
             return Err(format!(
-                "圖片大小超過上限（最大 {} MB）",
+                "Image size exceeds limit (max {} MB)",
                 MAX_IMAGE_BYTES / (1024 * 1024)
             ));
         }
@@ -532,13 +710,10 @@ fn unescape_src_attr(raw: &str) -> String {
     raw.replace("&amp;", "&")
 }
 
-fn rewrite_img_tag(
-    tag: &str,
-    base_dir: &Path,
-    cache: &mut HashMap<PathBuf, Option<String>>,
-    total_inlined_bytes: &mut usize,
-    max_total_bytes: usize,
-) -> Option<String> {
+fn rewrite_img_tag_src<F>(tag: &str, mut rewrite_src: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let bytes = tag.as_bytes();
     let mut i = 4; // skip "<img"
     while i < bytes.len() {
@@ -599,39 +774,10 @@ fn rewrite_img_tag(
 
         if attr_name.eq_ignore_ascii_case("src") {
             let raw_src = unescape_src_attr(&tag[val_start..val_end]);
-            let img_path = resolve_safe_local_image(base_dir, &raw_src)?;
-            let data_uri = if let Some(cached) = cache.get(&img_path) {
-                cached.as_ref()?
-            } else {
-                let encoded = (|| {
-                    let meta = fs::metadata(&img_path).ok()?;
-                    let key = ImageCacheKey::from_metadata(img_path.clone(), &meta);
-                    if let Some(hit) = cache_lookup(&key) {
-                        return Some(hit);
-                    }
-                    let img_bytes = fs::read(&img_path).ok()?;
-                    if img_bytes.is_empty() || img_bytes.len() > MAX_IMAGE_BYTES {
-                        return None;
-                    }
-                    let (_ext, mime) = detect_image_format(&img_bytes)?;
-                    let uri = format!("data:{mime};base64,{}", base64_encode(&img_bytes));
-                    if img_bytes.len() as u64 == key.len {
-                        cache_store(key, uri.clone());
-                    }
-                    Some(uri)
-                })();
-                cache.insert(img_path.clone(), encoded);
-                cache.get(&img_path)?.as_ref()?
-            };
-
-            if total_inlined_bytes.saturating_add(data_uri.len()) > max_total_bytes {
-                return None;
-            }
-            *total_inlined_bytes += data_uri.len();
-
-            let mut replaced = String::with_capacity(tag.len() + data_uri.len());
+            let new_src = rewrite_src(&raw_src)?;
+            let mut replaced = String::with_capacity(tag.len() + new_src.len());
             replaced.push_str(&tag[..val_start]);
-            replaced.push_str(data_uri);
+            replaced.push_str(&new_src);
             replaced.push_str(&tag[val_end..]);
             return Some(replaced);
         }
@@ -660,14 +806,11 @@ fn find_tag_end(html: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn inline_local_images_in_html_with_limit(
-    html: &str,
-    base_dir: &Path,
-    max_total_bytes: usize,
-) -> String {
+fn rewrite_img_tags<F>(html: &str, mut rewrite_src: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let mut out = String::with_capacity(html.len());
-    let mut cache: HashMap<PathBuf, Option<String>> = HashMap::new();
-    let mut total_inlined_bytes: usize = 0;
     let mut pos = 0;
 
     while let Some(rel_lt) = html[pos..].find('<') {
@@ -685,13 +828,7 @@ fn inline_local_images_in_html_with_limit(
         if is_img {
             if let Some(gt) = find_tag_end(html, lt + 4) {
                 let tag = &html[lt..=gt];
-                if let Some(rewritten) = rewrite_img_tag(
-                    tag,
-                    base_dir,
-                    &mut cache,
-                    &mut total_inlined_bytes,
-                    max_total_bytes,
-                ) {
+                if let Some(rewritten) = rewrite_img_tag_src(tag, &mut rewrite_src) {
                     out.push_str(&rewritten);
                 } else {
                     out.push_str(tag);
@@ -707,6 +844,62 @@ fn inline_local_images_in_html_with_limit(
 
     out.push_str(&html[pos..]);
     out
+}
+
+/// Rewrite safe local `<img src="...">` tags in ammonia-sanitized HTML to short
+/// custom-protocol URLs backed by `PreviewAssetRegistry`.
+/// External URLs, invalid paths, fake/SVG images, and non-`<img>` tags are untouched.
+pub fn rewrite_local_images_to_protocol(
+    html: &str,
+    base_dir: &Path,
+    registry: &mut PreviewAssetRegistry,
+) -> String {
+    rewrite_img_tags(html, |raw_src| {
+        let (token, version_ns) = registry.register(base_dir, raw_src)?;
+        Some(preview_asset_url(token, version_ns))
+    })
+}
+
+fn inline_local_images_in_html_with_limit(
+    html: &str,
+    base_dir: &Path,
+    max_total_bytes: usize,
+) -> String {
+    let mut cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut total_inlined_bytes: usize = 0;
+
+    rewrite_img_tags(html, |raw_src| {
+        let img_path = resolve_safe_local_image(base_dir, raw_src)?;
+        let data_uri = if let Some(cached) = cache.get(&img_path) {
+            cached.as_ref()?
+        } else {
+            let encoded = (|| {
+                let meta = fs::metadata(&img_path).ok()?;
+                let key = ImageCacheKey::from_metadata(img_path.clone(), &meta);
+                if let Some(hit) = cache_lookup(&key) {
+                    return Some(hit);
+                }
+                let img_bytes = fs::read(&img_path).ok()?;
+                if img_bytes.is_empty() || img_bytes.len() > MAX_IMAGE_BYTES {
+                    return None;
+                }
+                let (_ext, mime) = detect_image_format(&img_bytes)?;
+                let uri = format!("data:{mime};base64,{}", base64_encode(&img_bytes));
+                if img_bytes.len() as u64 == key.len {
+                    cache_store(key, uri.clone());
+                }
+                Some(uri)
+            })();
+            cache.insert(img_path.clone(), encoded);
+            cache.get(&img_path)?.as_ref()?
+        };
+
+        if total_inlined_bytes.saturating_add(data_uri.len()) > max_total_bytes {
+            return None;
+        }
+        total_inlined_bytes += data_uri.len();
+        Some(data_uri.clone())
+    })
 }
 
 /// Inline safe local `<img src="...">` tags in ammonia-sanitized HTML as `data:<mime>;base64,...`.
@@ -1144,5 +1337,111 @@ mod tests {
         assert_eq!(cache.total_bytes(), 6);
         assert_eq!(cache.get(&k2), Some("bb"));
         assert_eq!(cache.get(&k3), Some("cccc"));
+    }
+
+    #[test]
+    fn preview_asset_url_and_token_parsing() {
+        let url = preview_asset_url(42, Some(12345));
+        #[cfg(windows)]
+        assert_eq!(url, "http://leafmark-asset.localhost/42?v=12345");
+        #[cfg(not(windows))]
+        assert_eq!(url, "leafmark-asset://localhost/42?v=12345");
+
+        let url_no_v = preview_asset_url(7, None);
+        #[cfg(windows)]
+        assert_eq!(url_no_v, "http://leafmark-asset.localhost/7");
+        #[cfg(not(windows))]
+        assert_eq!(url_no_v, "leafmark-asset://localhost/7");
+
+        assert_eq!(parse_preview_asset_token("/42"), Some(42));
+        assert_eq!(parse_preview_asset_token("42"), Some(42));
+        assert_eq!(parse_preview_asset_token("/0"), None);
+        assert_eq!(parse_preview_asset_token("/"), None);
+        assert_eq!(parse_preview_asset_token("/../etc/passwd"), None);
+        assert_eq!(parse_preview_asset_token("/42/extra"), None);
+        assert_eq!(parse_preview_asset_token("/abc"), None);
+    }
+
+    #[test]
+    fn preview_asset_registry_registers_reuses_and_rejects_unknown_tokens() {
+        let dir = TempDir::new("registry-basic");
+        let assets = dir.path.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("a.png"), MIN_PNG).unwrap();
+        fs::write(assets.join("fake.png"), b"<svg>bad</svg>").unwrap();
+
+        let mut reg = PreviewAssetRegistry::new(4);
+        assert_eq!(reg.len(), 0);
+        assert!(reg.read_asset_bytes(999).is_none());
+
+        let (tok1, _v1) = reg.register(&dir.path, "assets/a.png").unwrap();
+        let (tok2, _v2) = reg.register(&dir.path, "assets/a.png").unwrap();
+        assert_eq!(tok1, tok2, "re-registering same path reuses token");
+        assert_eq!(reg.len(), 1);
+
+        let (mime, bytes) = reg.read_asset_bytes(tok1).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, MIN_PNG);
+
+        // Traversal, SVG/fake image, external URLs are rejected
+        assert!(reg.register(&dir.path, "../secret.png").is_none());
+        assert!(reg.register(&dir.path, "assets/fake.png").is_none());
+        assert!(reg.register(&dir.path, "https://example.com/x.png").is_none());
+        assert_eq!(reg.len(), 1);
+
+        reg.clear();
+        assert_eq!(reg.len(), 0);
+        assert!(reg.read_asset_bytes(tok1).is_none());
+    }
+
+    #[test]
+    fn preview_asset_registry_enforces_capacity_limit_lru() {
+        let dir = TempDir::new("registry-lru");
+        let assets = dir.path.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        for name in ["1.png", "2.png", "3.png"] {
+            fs::write(assets.join(name), MIN_PNG).unwrap();
+        }
+
+        let mut reg = PreviewAssetRegistry::new(2);
+        let (t1, _) = reg.register(&dir.path, "assets/1.png").unwrap();
+        let (t2, _) = reg.register(&dir.path, "assets/2.png").unwrap();
+        assert_eq!(reg.len(), 2);
+
+        // Touch t1 so t2 becomes least-recently-used
+        assert!(reg.read_asset_bytes(t1).is_some());
+
+        let (t3, _) = reg.register(&dir.path, "assets/3.png").unwrap();
+        assert_eq!(reg.len(), 2);
+        assert!(reg.read_asset_bytes(t1).is_some());
+        assert!(reg.read_asset_bytes(t3).is_some());
+        assert!(reg.read_asset_bytes(t2).is_none(), "LRU entry should be evicted");
+    }
+
+    #[test]
+    fn rewrite_local_images_to_protocol_rewrites_safe_imgs_without_base64() {
+        let dir = TempDir::new("rewrite-proto");
+        let assets = dir.path.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("pic.png"), MIN_PNG).unwrap();
+        fs::write(assets.join("fake.png"), b"<svg></svg>").unwrap();
+
+        let html = concat!(
+            r#"<img src="assets/pic.png" alt="local" />"#,
+            r#"<img src="https://example.com/ext.png" alt="ext" />"#,
+            r#"<img src="assets/fake.png" alt="fake" />"#,
+            r#"<img src="../secret.png" alt="bad" />"#,
+        );
+
+        let mut reg = PreviewAssetRegistry::default();
+        let out = rewrite_local_images_to_protocol(html, &dir.path, &mut reg);
+        assert!(!out.contains("data:image/"), "must not inline base64 in preview");
+        #[cfg(windows)]
+        assert!(out.contains(r#"src="http://leafmark-asset.localhost/1"#), "out: {out}");
+        #[cfg(not(windows))]
+        assert!(out.contains(r#"src="leafmark-asset://localhost/1"#), "out: {out}");
+        assert!(out.contains(r#"src="https://example.com/ext.png""#));
+        assert!(out.contains(r#"src="assets/fake.png""#));
+        assert!(out.contains(r#"src="../secret.png""#));
     }
 }

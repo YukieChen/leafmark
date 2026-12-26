@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' https: http: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'"
+      "csp": "default-src 'self'; img-src 'self' leafmark-asset: http://leafmark-asset.localhost https://leafmark-asset.localhost https: http: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

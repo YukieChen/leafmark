@@ -748,7 +748,7 @@ impl ThemeStore {
     pub fn set_active_theme(&mut self, theme_id: &str) -> Result<LeafmarkTheme, String> {
         let theme = self
             .find_theme(theme_id)
-            .ok_or_else(|| format!("找不到主題：{theme_id}"))?;
+            .ok_or_else(|| format!("Theme not found: {theme_id}"))?;
         self.active_theme_id = theme.id.clone();
         self.persist()?;
         Ok(theme)
@@ -760,7 +760,7 @@ impl ThemeStore {
         activate_first: bool,
     ) -> Result<InstallThemeResult, String> {
         if themes.is_empty() {
-            return Err("沒有可安裝的主題".to_string());
+            return Err("No themes available to install".to_string());
         }
         let first_id = themes[0].id.clone();
         for theme in &themes {
@@ -784,12 +784,12 @@ impl ThemeStore {
 
     pub fn install_theme_from_file(&mut self, path: &Path) -> Result<InstallThemeResult, String> {
         let meta = fs::metadata(path)
-            .map_err(|e| format!("無法讀取檔案資訊（{}）：{e}", path.display()))?;
+            .map_err(|e| format!("Failed to inspect file '{}': {e}", path.display()))?;
         if meta.len() > MAX_THEME_FILE_BYTES {
-            return Err("主題檔案超過上限（15 MB）".to_string());
+            return Err("Theme file exceeds limit (15 MB)".to_string());
         }
         let bytes = fs::read(path)
-            .map_err(|e| format!("無法讀取主題檔案（{}）：{e}", path.display()))?;
+            .map_err(|e| format!("Failed to read theme file '{}': {e}", path.display()))?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -805,7 +805,7 @@ impl ThemeStore {
                 .unwrap_or("Imported Theme");
             vec![load_theme_from_json_bytes(&bytes, stem, "file", None)?]
         } else {
-            return Err("不支援的主題格式，請選擇 .vsix 或 .json 檔案".to_string());
+            return Err("Unsupported theme format; please select a .vsix or .json file".to_string());
         };
 
         self.install_themes(themes, true)
@@ -813,12 +813,12 @@ impl ThemeStore {
 
     pub fn delete_theme(&mut self, theme_id: &str) -> Result<LeafmarkTheme, String> {
         if matches!(theme_id, "builtin-light" | "builtin-dark" | "builtin-bear") {
-            return Err("內建主題無法刪除".to_string());
+            return Err("Built-in themes cannot be deleted".to_string());
         }
         let before = self.installed.len();
         self.installed.retain(|t| t.id != theme_id);
         if self.installed.len() == before {
-            return Err(format!("找不到要刪除的主題：{theme_id}"));
+            return Err(format!("Theme not found for deletion: {theme_id}"));
         }
         if self.active_theme_id == theme_id {
             self.active_theme_id = "builtin-light".to_string();

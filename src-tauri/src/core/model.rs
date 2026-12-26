@@ -12,7 +12,7 @@ pub const READONLY_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Standard error message returned when a write operation targets a read-only large file.
 pub const READ_ONLY_ERROR_MSG: &str =
-    "READ_ONLY_LARGE_FILE: 此檔案超過 20 MB，僅供唯讀分段檢視，不可編輯或存檔";
+    "READ_ONLY_LARGE_FILE: This file exceeds 20 MB and is open in read-only chunk viewer mode (editing and saving are disabled)";
 
 /// Deterministic 64-bit FNV-1a hash (mixed with byte length) for exact dirty detection.
 pub fn hash_content(content: &str) -> u64 {
@@ -742,7 +742,7 @@ impl WorkspaceState {
             .tab_mut(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
         if !tab.read_only {
-            return Err("此頁籤並非唯讀分段檢視模式".to_string());
+            return Err("This tab is not in read-only chunk viewer mode".to_string());
         }
         let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
         let changed = normalized != tab.content

@@ -363,44 +363,44 @@ fn is_windows_reserved_name(id: &str) -> bool {
 /// and Windows reserved device names.
 pub fn validate_style_id(raw: &str) -> Result<String, String> {
     if raw != raw.trim() {
-        return Err(format!("樣式檔名 ID 不可包含前後空白：{raw:?}"));
+        return Err(format!("Style profile ID must not have leading or trailing whitespace: {raw:?}"));
     }
     if raw.is_empty() {
-        return Err("樣式檔名 ID 不可為空白".to_string());
+        return Err("Style profile ID cannot be empty".to_string());
     }
     if raw.len() > MAX_STYLE_ID_LEN {
-        return Err(format!("樣式檔名 ID 不可超過 {MAX_STYLE_ID_LEN} 個字元"));
+        return Err(format!("Style profile ID must not exceed {MAX_STYLE_ID_LEN} characters"));
     }
     if raw.contains("..")
         || raw.contains('/')
         || raw.contains('\\')
         || raw.chars().any(|c| c.is_control())
     {
-        return Err(format!("樣式檔名 ID 含有不安全的路徑字元：{raw}"));
+        return Err(format!("Style profile ID contains unsafe path characters: {raw}"));
     }
     if !raw
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(format!(
-            "樣式檔名 ID 僅允許英數字、連字號 (-) 與底線 (_)：{raw}"
+            "Style profile ID may only contain ASCII letters, digits, hyphens (-), and underscores (_): {raw}"
         ));
     }
     if is_windows_reserved_name(raw) {
-        return Err(format!("樣式檔名 ID 不可使用系統保留名稱：{raw}"));
+        return Err(format!("Style profile ID cannot use a reserved system name: {raw}"));
     }
     Ok(raw.to_string())
 }
 
 fn require_hex(field: &str, raw: &str) -> Result<String, String> {
     validate_css_hex(raw)
-        .ok_or_else(|| format!("匯出樣式欄位 '{field}' 不是合法的 CSS hex 顏色：{raw}"))
+        .ok_or_else(|| format!("Export style field '{field}' is not a valid CSS hex color: {raw}"))
 }
 
 fn require_range(field: &str, value: f32, min: f32, max: f32) -> Result<f32, String> {
     if !value.is_finite() || value < min || value > max {
         return Err(format!(
-            "匯出樣式欄位 '{field}' 超出安全範圍（{min}..={max}）：{value}"
+            "Export style field '{field}' is out of safe range ({min}..={max}): {value}"
         ));
     }
     Ok(value)
@@ -434,10 +434,10 @@ fn validate_heading_levels(levels: &HeadingLevels) -> Result<HeadingLevels, Stri
 pub fn validate_css_font_family(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("字體欄位不可為空白".to_string());
+        return Err("Font family field cannot be empty".to_string());
     }
     if trimmed.len() > MAX_FONT_FAMILY_LEN {
-        return Err(format!("字體欄位長度不可超過 {MAX_FONT_FAMILY_LEN} 字元"));
+        return Err(format!("Font family field must not exceed {MAX_FONT_FAMILY_LEN} characters"));
     }
     let mut open_quote: Option<char> = None;
     for ch in trimmed.chars() {
@@ -447,23 +447,23 @@ pub fn validate_css_font_family(raw: &str) -> Result<String, String> {
                 '\\' | '(' | ')' | '@' | '!' | ';' | '{' | '}' | '<' | '>'
             )
         {
-            return Err(format!("字體欄位含有不安全的 CSS 字元：{trimmed}"));
+            return Err(format!("Font family field contains unsafe CSS characters: {trimmed}"));
         }
         if ch == '\'' || ch == '"' {
             match open_quote {
                 None => open_quote = Some(ch),
                 Some(q) if q == ch => open_quote = None,
                 Some(_) => {
-                    return Err(format!("字體欄位的引號不可互相嵌套：{trimmed}"));
+                    return Err(format!("Font family field must not nest different quote types: {trimmed}"));
                 }
             }
         }
     }
     if open_quote.is_some() {
-        return Err(format!("字體欄位的引號未成對閉合：{trimmed}"));
+        return Err(format!("Font family field has unclosed quotes: {trimmed}"));
     }
     if trimmed.contains("/*") || trimmed.contains("*/") {
-        return Err(format!("字體欄位不允許使用 CSS 註解標記：{trimmed}"));
+        return Err(format!("Font family field must not contain CSS comments: {trimmed}"));
     }
     Ok(trimmed.to_string())
 }
@@ -472,7 +472,7 @@ pub fn validate_css_font_family(raw: &str) -> Result<String, String> {
 pub fn validate_export_style(style: &ExportStyle) -> Result<ExportStyle, String> {
     let name = style.name.trim();
     if name.is_empty() {
-        return Err("匯出樣式名稱不可為空白".to_string());
+        return Err("Export style name cannot be empty".to_string());
     }
     let id = style.id.trim().to_string();
     let font_family = if style.font_family.trim().is_empty() {
@@ -565,7 +565,7 @@ impl ExportStyleStore {
     fn ensure_default_files(&mut self) {
         if let Err(e) = fs::create_dir_all(&self.styles_dir) {
             self.warnings.push(format!(
-                "無法建立匯出樣式資料夾 '{}'：{e}",
+                "Failed to create export styles directory '{}': {e}",
                 self.styles_dir.display()
             ));
             return;
@@ -586,12 +586,12 @@ impl ExportStyleStore {
                 Ok(bytes) => {
                     if let Err(e) = atomic_write_bytes(&path, &bytes) {
                         self.warnings
-                            .push(format!("寫入預設樣式檔 '{id}.json' 失敗：{e}"));
+                            .push(format!("Failed to write default style file '{id}.json': {e}"));
                     }
                 }
                 Err(e) => {
                     self.warnings
-                        .push(format!("序列化預設樣式 '{id}.json' 失敗：{e}"));
+                        .push(format!("Failed to serialize default style '{id}.json': {e}"));
                 }
             }
         }
@@ -607,7 +607,7 @@ impl ExportStyleStore {
             Ok(rd) => rd,
             Err(e) => {
                 self.warnings.push(format!(
-                    "讀取匯出樣式資料夾 '{}' 失敗：{e}",
+                    "Failed to read export styles directory '{}': {e}",
                     self.styles_dir.display()
                 ));
                 self.apply_fallback_if_empty(&mut loaded);
@@ -621,7 +621,7 @@ impl ExportStyleStore {
             let entry = match entry_res {
                 Ok(e) => e,
                 Err(e) => {
-                    self.warnings.push(format!("讀取資料夾項目失敗：{e}"));
+                    self.warnings.push(format!("Failed to read directory entry: {e}"));
                     continue;
                 }
             };
@@ -647,7 +647,7 @@ impl ExportStyleStore {
                 Some(stem) => stem,
                 None => {
                     self.warnings
-                        .push(format!("跳過無效檔名：'{file_name}'"));
+                        .push(format!("Skipped invalid filename: '{file_name}'"));
                     continue;
                 }
             };
@@ -656,14 +656,14 @@ impl ExportStyleStore {
                 Ok(valid) => valid,
                 Err(reason) => {
                     self.warnings
-                        .push(format!("跳過樣式檔 '{file_name}'：{reason}"));
+                        .push(format!("Skipped style file '{file_name}': {reason}"));
                     continue;
                 }
             };
 
             if let Some(existing) = loaded.iter().find(|s| s.id.eq_ignore_ascii_case(&id)) {
                 self.warnings.push(format!(
-                    "跳過樣式檔 '{file_name}'：與已載入的樣式 '{}' 發生大小寫名稱衝突",
+                    "Skipped style file '{file_name}': case-insensitive name conflict with already loaded style '{}'",
                     existing.file_name
                 ));
                 continue;
@@ -673,7 +673,7 @@ impl ExportStyleStore {
                 Ok(c) => c,
                 Err(e) => {
                     self.warnings
-                        .push(format!("讀取樣式檔 '{file_name}' 失敗：{e}"));
+                        .push(format!("Failed to read style file '{file_name}': {e}"));
                     continue;
                 }
             };
@@ -684,7 +684,7 @@ impl ExportStyleStore {
                 Ok(p) => p,
                 Err(e) => {
                     self.warnings
-                        .push(format!("樣式檔 '{file_name}' JSON 解析失敗：{e}"));
+                        .push(format!("Failed to parse JSON in style file '{file_name}': {e}"));
                     continue;
                 }
             };
@@ -694,7 +694,7 @@ impl ExportStyleStore {
                 Ok(valid) => loaded.push(valid),
                 Err(reason) => {
                     self.warnings
-                        .push(format!("樣式檔 '{file_name}' 驗證失敗：{reason}"));
+                        .push(format!("Validation failed for style file '{file_name}': {reason}"));
                 }
             }
         }
@@ -708,7 +708,7 @@ impl ExportStyleStore {
     fn apply_fallback_if_empty(&mut self, loaded: &mut Vec<ExportStyle>) {
         if loaded.is_empty() {
             self.warnings.push(
-                "未載入任何有效樣式檔，暫時使用內建預設值（不覆寫現有檔案）".to_string(),
+                "No valid style files were loaded; using built-in defaults temporarily (existing files left untouched)".to_string(),
             );
             loaded.push(ExportStyle::from_file(
                 DEFAULT_STYLE_ID.to_string(),
@@ -858,7 +858,7 @@ impl ExportStyleStore {
         if !allow_overwrite && existing_idx.is_some() {
             let existing_id = &self.styles[existing_idx.unwrap()].id;
             return Err(format!(
-                "設定檔 '{existing_id}.json' 已存在，請更換不同的檔名 ID"
+                "Profile '{existing_id}.json' already exists; please choose a different file ID"
             ));
         }
 
@@ -873,7 +873,7 @@ impl ExportStyleStore {
         let saved = ExportStyle::from_file(canonical_id.clone(), &target_path, validated.to_file());
 
         let bytes = serde_json::to_vec_pretty(&saved.to_file())
-            .map_err(|e| format!("序列化匯出樣式失敗：{e}"))?;
+            .map_err(|e| format!("Failed to serialize export style: {e}"))?;
         atomic_write_bytes(&target_path, &bytes)?;
 
         if let Some(idx) = existing_idx {
@@ -891,7 +891,7 @@ impl ExportStyleStore {
     pub fn delete_style_file(&mut self, id: &str) -> Result<ExportStylesSnapshot, String> {
         let valid_id = validate_style_id(id)?;
         if is_default_preset_id(&valid_id) {
-            return Err("預設設定檔（default.json / print-bw.json）無法刪除，但可直接編輯或手改內容".to_string());
+            return Err("Built-in default profiles (default.json / print-bw.json) cannot be deleted, but can be edited directly".to_string());
         }
 
         let canonical_id = self
@@ -908,12 +908,12 @@ impl ExportStyleStore {
             .any(|s| s.id.eq_ignore_ascii_case(&canonical_id));
         let existed_on_disk = target_path.exists();
         if !existed_in_mem && !existed_on_disk {
-            return Err(format!("找不到要刪除的匯出樣式：{valid_id}"));
+            return Err(format!("Export style not found for deletion: {valid_id}"));
         }
 
         if existed_on_disk {
             fs::remove_file(&target_path)
-                .map_err(|e| format!("刪除樣式檔 '{canonical_id}.json' 失敗：{e}"))?;
+                .map_err(|e| format!("Failed to delete style file '{canonical_id}.json': {e}"))?;
         }
         self.styles
             .retain(|s| !s.id.eq_ignore_ascii_case(&canonical_id));
@@ -938,7 +938,7 @@ impl ExportStyleStore {
     pub fn set_active_style(&mut self, id: &str) -> Result<ExportStyle, String> {
         let style = self
             .get_style(id)
-            .ok_or_else(|| format!("找不到匯出樣式：{id}"))?;
+            .ok_or_else(|| format!("Export style not found: {id}"))?;
         self.active_style_id = style.id.clone();
         self.persist_state()?;
         Ok(style)
@@ -1461,7 +1461,7 @@ pub fn export_markdown_to_pdf_with_base_dir(
     output_path: &Path,
 ) -> Result<(), String> {
     let browser = discover_browser_binary().ok_or_else(|| {
-        "BROWSER_NOT_FOUND: 找不到系統內建的 Microsoft Edge 或 Chrome/Chromium。請改用「列印 (Ctrl+P)」並選擇「另存為 PDF」（已套用白底匯出樣式）。".to_string()
+        "BROWSER_NOT_FOUND: Microsoft Edge or Chrome/Chromium was not found. Use Print (Ctrl+P) and choose Save as PDF instead (white-background export style is applied).".to_string()
     })?;
 
     let html = build_export_html_with_base_dir(title, markdown, style, base_dir)?;
@@ -1504,7 +1504,7 @@ pub fn export_markdown_to_pdf_with_base_dir(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("啟動無頭瀏覽器失敗（{}）：{e}", browser.display()))?;
+        .map_err(|e| format!("Failed to launch headless browser ({}): {e}", browser.display()))?;
 
     let stderr_handle = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || drain_stderr_capped(stderr, MAX_STDERR_CAPTURE_BYTES))
@@ -1517,10 +1517,10 @@ pub fn export_markdown_to_pdf_with_base_dir(
                 let stderr_msg = join_stderr(stderr_handle);
                 if !status.success() {
                     if stderr_msg.is_empty() {
-                        return Err(format!("匯出 PDF 失敗（瀏覽器結束代碼：{status}）"));
+                        return Err(format!("PDF export failed (browser exit status: {status})"));
                     }
                     return Err(format!(
-                        "匯出 PDF 失敗（瀏覽器結束代碼：{status}）：{stderr_msg}"
+                        "PDF export failed (browser exit status: {status}): {stderr_msg}"
                     ));
                 }
                 break;
@@ -1530,7 +1530,7 @@ pub fn export_markdown_to_pdf_with_base_dir(
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = join_stderr(stderr_handle);
-                    return Err("匯出 PDF 逾時（超過 30 秒），已終止子程序".to_string());
+                    return Err("PDF export timed out (exceeded 30 seconds); child process terminated".to_string());
                 }
                 std::thread::sleep(PDF_POLL_INTERVAL);
             }
@@ -1538,15 +1538,15 @@ pub fn export_markdown_to_pdf_with_base_dir(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = join_stderr(stderr_handle);
-                return Err(format!("等候無頭瀏覽器時發生錯誤：{e}"));
+                return Err(format!("Error waiting for headless browser: {e}"));
             }
         }
     }
 
     let pdf_bytes = fs::read(&guard.pdf_path)
-        .map_err(|e| format!("讀取產生的暫存 PDF 失敗：{e}"))?;
+        .map_err(|e| format!("Failed to read generated temporary PDF: {e}"))?;
     if pdf_bytes.is_empty() || !pdf_bytes.starts_with(b"%PDF-") {
-        return Err("產生的 PDF 檔案無效或為空白".to_string());
+        return Err("Generated PDF file is invalid or empty".to_string());
     }
 
     atomic_write_bytes(output_path, &pdf_bytes)
@@ -2075,7 +2075,7 @@ mod tests {
         );
         #[cfg(not(windows))]
         assert!(
-            snap.warnings.iter().any(|w| w.contains("大小寫名稱衝突")),
+            snap.warnings.iter().any(|w| w.contains("case-insensitive name conflict")),
             "expected warning for case collision, got {:?}",
             snap.warnings
         );
