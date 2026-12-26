@@ -15,7 +15,7 @@ use crate::core::marketplace::{
 };
 use crate::core::model::{
     read_disk_fingerprint, CloseTabOutcome, ExternalChange, LineEnding, WorkspaceSnapshot,
-    WorkspaceState,
+    WorkspaceState, READONLY_CHUNK_BYTES, READONLY_FILE_THRESHOLD_BYTES, READ_ONLY_ERROR_MSG,
 };
 use crate::core::paths::{parse_cli_file_args, resolve_app_data_dir};
 use crate::core::prefs::{
@@ -26,9 +26,9 @@ use crate::core::search::{
     replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
 };
 use crate::core::storage::{
-    open_file_into_workspace, read_utf8_file, save_all_tabs as storage_save_all_tabs,
-    save_tab as storage_save_tab, save_tab_as as storage_save_tab_as, FailedSaveEntry,
-    SavedTabEntry, UntitledTabEntry,
+    open_file_into_workspace, read_file_chunk, read_utf8_file,
+    save_all_tabs as storage_save_all_tabs, save_tab as storage_save_tab,
+    save_tab_as as storage_save_tab_as, FailedSaveEntry, SavedTabEntry, UntitledTabEntry,
 };
 use crate::core::theme::{load_themes_from_vsix_bytes, LeafmarkTheme};
 use serde::Serialize;
@@ -457,8 +457,9 @@ fn check_external_changes(state: State<'_, AppState>) -> Result<Vec<ExternalChan
 }
 
 #[tauri::command]
-fn reload_tab_from_disk(
+fn load_tab_chunk(
     tab_id: u64,
+    chunk_index: u64,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceSnapshot, String> {
     let path = {
@@ -466,10 +467,57 @@ fn reload_tab_from_disk(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if !tab.read_only {
+            return Err("此頁籤並非唯讀分段檢視模式".to_string());
+        }
         tab.path
             .clone()
-            .ok_or_else(|| "未命名頁籤沒有對應的磁碟檔案".to_string())?
+            .ok_or_else(|| "此頁籤沒有對應的磁碟檔案".to_string())?
     };
+
+    let chunk = read_file_chunk(&path, chunk_index, READONLY_CHUNK_BYTES)?;
+    let mut ws = lock_workspace(&state)?;
+    ws.set_tab_chunk(
+        tab_id,
+        chunk.content,
+        chunk.line_ending,
+        chunk.file_size_bytes,
+        chunk.chunk_index,
+        chunk.chunk_count,
+    )
+}
+
+#[tauri::command]
+fn reload_tab_from_disk(
+    tab_id: u64,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let (path, is_read_only, chunk_index) = {
+        let ws = lock_workspace(&state)?;
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        let path = tab
+            .path
+            .clone()
+            .ok_or_else(|| "未命名頁籤沒有對應的磁碟檔案".to_string())?;
+        (path, tab.read_only, tab.chunk_index)
+    };
+    let disk_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if is_read_only || disk_size > READONLY_FILE_THRESHOLD_BYTES {
+        let chunk = read_file_chunk(&path, chunk_index, READONLY_CHUNK_BYTES)?;
+        let fp = read_disk_fingerprint(&path);
+        let mut ws = lock_workspace(&state)?;
+        return ws.reload_tab_chunk(
+            tab_id,
+            chunk.content,
+            chunk.line_ending,
+            chunk.file_size_bytes,
+            chunk.chunk_index,
+            chunk.chunk_count,
+            fp,
+        );
+    }
     let loaded = read_utf8_file(&path)?;
     let fp = read_disk_fingerprint(&loaded.path);
     let mut ws = lock_workspace(&state)?;
@@ -631,11 +679,12 @@ fn save_tab(
     state: State<'_, AppState>,
 ) -> Result<SaveTabResult, String> {
     let mut ws = lock_workspace(&state)?;
-    if !force_overwrite.unwrap_or(false) {
-        if let Some(tab) = ws.tab(tab_id) {
-            if tab.has_external_conflict() {
-                return Err("EXTERNAL_CONFLICT: 檔案已在外部被修改".to_string());
-            }
+    if let Some(tab) = ws.tab(tab_id) {
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
+        if !force_overwrite.unwrap_or(false) && tab.has_external_conflict() {
+            return Err("EXTERNAL_CONFLICT: 檔案已在外部被修改".to_string());
         }
     }
     let saved_path = storage_save_tab(&mut ws, tab_id)?;
@@ -770,6 +819,9 @@ fn save_clipboard_image(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         tab.path.clone().ok_or_else(|| {
             "UNTITLED_TAB: 請先存檔後再貼上圖片，以決定 assets/ 相對路徑".to_string()
         })?
@@ -789,6 +841,9 @@ fn import_dropped_image(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         tab.path.clone().ok_or_else(|| {
             "UNTITLED_TAB: 請先存檔後再拖放圖片，以決定 assets/ 相對路徑".to_string()
         })?
@@ -1027,6 +1082,9 @@ fn build_print_document(
         let tab = target_id
             .and_then(|id| ws.tab(id))
             .ok_or_else(|| "沒有可列印的文件頁籤".to_string())?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         let doc_dir = tab
             .path
             .as_deref()
@@ -1097,6 +1155,9 @@ async fn export_tab_to_pdf(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         let doc_dir = tab
             .path
             .as_deref()
@@ -1210,6 +1271,7 @@ pub fn run() {
             save_tab_as,
             save_all_tabs,
             check_external_changes,
+            load_tab_chunk,
             reload_tab_from_disk,
             dismiss_external_change,
             get_recent_files,

@@ -1,12 +1,24 @@
 pub use crate::core::model::{read_disk_fingerprint, DiskFingerprint};
-use crate::core::model::{normalize_path, LineEnding, WorkspaceState};
+use crate::core::model::{
+    normalize_path, LineEnding, WorkspaceState, READONLY_CHUNK_BYTES,
+    READONLY_FILE_THRESHOLD_BYTES, READ_ONLY_ERROR_MSG,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+pub struct FileChunk {
+    pub content: String,
+    pub line_ending: LineEnding,
+    pub file_size_bytes: u64,
+    pub chunk_index: u64,
+    pub chunk_count: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedFile {
@@ -232,14 +244,133 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
     Ok(())
 }
 
+/// Read a single chunk from a file without loading the entire file into memory.
+/// Adjusts chunk boundaries across UTF-8 continuation bytes so neighboring chunks
+/// do not split multi-byte characters into replacement characters (`\u{FFFD}`).
+pub fn read_file_chunk(
+    path: &Path,
+    chunk_index: u64,
+    chunk_bytes: u64,
+) -> Result<FileChunk, String> {
+    let clean_path = normalize_path(path);
+    let mut file = fs::File::open(&clean_path)
+        .map_err(|e| format!("Failed to open '{}': {e}", clean_path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat '{}': {e}", clean_path.display()))?;
+    let file_size_bytes = meta.len();
+    let effective_chunk_bytes = chunk_bytes.max(1);
+    let chunk_count = file_size_bytes.max(1).div_ceil(effective_chunk_bytes);
+    let clamped_index = chunk_index.min(chunk_count - 1);
+
+    if file_size_bytes == 0 {
+        return Ok(FileChunk {
+            content: String::new(),
+            line_ending: LineEnding::Lf,
+            file_size_bytes: 0,
+            chunk_index: 0,
+            chunk_count: 1,
+        });
+    }
+
+    let raw_start = clamped_index * effective_chunk_bytes;
+    let raw_end = raw_start
+        .saturating_add(effective_chunk_bytes)
+        .min(file_size_bytes);
+    let read_start = if raw_start > 0 { raw_start - 1 } else { 0 };
+    let read_end = if raw_end < file_size_bytes {
+        raw_end.saturating_add(3).min(file_size_bytes)
+    } else {
+        raw_end
+    };
+    let read_len = (read_end - read_start) as usize;
+
+    file.seek(SeekFrom::Start(read_start))
+        .map_err(|e| format!("Failed to seek '{}': {e}", clean_path.display()))?;
+
+    let mut buf = vec![0u8; read_len];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("Failed to read chunk from '{}': {e}", clean_path.display()))?;
+
+    let rel_start = (raw_start - read_start) as usize;
+    let mut start_off = rel_start;
+    if raw_start > 0 {
+        while start_off < buf.len() && start_off < rel_start + 3 && (buf[start_off] & 0xC0) == 0x80
+        {
+            start_off += 1;
+        }
+        // If a CRLF sequence was split right at raw_start, its `\r` belongs to the previous chunk.
+        if start_off == rel_start && buf[0] == b'\r' && buf.get(start_off) == Some(&b'\n') {
+            start_off += 1;
+        }
+    }
+
+    let rel_end = (raw_end - read_start) as usize;
+    let mut end_off = rel_end.min(buf.len());
+    if raw_end < file_size_bytes {
+        let max_end = rel_end.saturating_add(3).min(buf.len());
+        while end_off < max_end && (buf[end_off] & 0xC0) == 0x80 {
+            end_off += 1;
+        }
+        // Keep a CRLF sequence together in the chunk that owns `\r`.
+        if end_off == rel_end
+            && end_off > start_off
+            && buf[end_off - 1] == b'\r'
+            && buf.get(end_off) == Some(&b'\n')
+        {
+            end_off += 1;
+        }
+    }
+
+    let slice = if start_off <= end_off {
+        &buf[start_off..end_off]
+    } else {
+        &[]
+    };
+
+    let raw_text = String::from_utf8_lossy(slice);
+    let (content, line_ending) = if clamped_index == 0 {
+        normalize_line_endings(&raw_text)
+    } else {
+        let le = detect_line_ending(&raw_text);
+        let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+        (normalized, le)
+    };
+
+    Ok(FileChunk {
+        content,
+        line_ending,
+        file_size_bytes,
+        chunk_index: clamped_index,
+        chunk_count,
+    })
+}
+
 /// Open a file into the workspace, deduplicating by normalized path before reading disk.
+/// Files strictly larger than `READONLY_FILE_THRESHOLD_BYTES` (20 MiB) open directly
+/// in read-only chunked viewer mode without reading the entire file into memory.
 pub fn open_file_into_workspace(ws: &mut WorkspaceState, path: &Path) -> Result<u64, String> {
     if let Some(existing_id) = ws.find_tab_by_path(path) {
         ws.active_tab_id = Some(existing_id);
         return Ok(existing_id);
     }
 
-    let loaded = read_utf8_file(path)?;
+    let clean_path = normalize_path(path);
+    let meta = fs::metadata(&clean_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
+    if meta.len() > READONLY_FILE_THRESHOLD_BYTES {
+        let chunk = read_file_chunk(&clean_path, 0, READONLY_CHUNK_BYTES)?;
+        return Ok(ws.open_loaded_document_chunk(
+            clean_path,
+            chunk.content,
+            chunk.line_ending,
+            chunk.file_size_bytes,
+            chunk.chunk_index,
+            chunk.chunk_count,
+        ));
+    }
+
+    let loaded = read_utf8_file(&clean_path)?;
     Ok(ws.open_loaded_document(loaded.path, loaded.content, loaded.line_ending))
 }
 
@@ -249,6 +380,9 @@ pub fn save_tab(ws: &mut WorkspaceState, tab_id: u64) -> Result<PathBuf, String>
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         let path = tab.path.clone().ok_or_else(|| {
             format!(
                 "Tab '{}' has no file path yet; use Save As",
@@ -286,6 +420,9 @@ pub fn save_tab_as(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         (tab.content.clone(), tab.line_ending)
     };
 
@@ -301,13 +438,14 @@ pub fn save_tab_as(
 /// Save all dirty tabs in the workspace.
 /// - Dirty tabs with a path are atomically saved and reported in `saved` or `failed`.
 /// - Dirty untitled tabs (without a path) are explicitly reported in `needs_save_as`.
+/// - Read-only chunked tabs are safely skipped.
 pub fn save_all_tabs(ws: &mut WorkspaceState) -> SaveAllSummary {
     let mut summary = SaveAllSummary::default();
 
     let candidates: Vec<(u64, String, Option<PathBuf>, String, LineEnding, bool)> = ws
         .tabs
         .iter()
-        .filter(|tab| tab.is_dirty())
+        .filter(|tab| tab.is_dirty() && !tab.read_only)
         .map(|tab| {
             (
                 tab.id,
@@ -560,5 +698,75 @@ mod tests {
         assert!(rec_fail.error.starts_with("EXTERNAL_CONFLICT:"));
         assert_eq!(fs::read_to_string(&recreated_file).unwrap(), "rec external");
         assert!(ws.tab(rec_id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn read_file_chunk_reads_utf8_boundaries_cleanly() {
+        let dir = TestDir::new("utf8-chunk");
+        let path = dir.path.join("traditional_chinese.md");
+        // Each Traditional Chinese character is 3 UTF-8 bytes; use a small chunk size
+        // that cuts right through multi-byte character boundaries.
+        let original = "繁體中文測試內容😀邊界保護\r\n第二行資料繼續測試一二三四五六七八九十\r\n";
+        fs::write(&path, original).unwrap();
+
+        let chunk_bytes = 10u64;
+        let first = read_file_chunk(&path, 0, chunk_bytes).unwrap();
+        let expected_count = (original.len() as u64).div_ceil(chunk_bytes);
+        assert_eq!(first.file_size_bytes, original.len() as u64);
+        assert_eq!(first.chunk_count, expected_count);
+        assert_eq!(first.chunk_index, 0);
+
+        let mut combined = String::new();
+        for idx in 0..expected_count {
+            let chunk = read_file_chunk(&path, idx, chunk_bytes).unwrap();
+            assert_eq!(chunk.chunk_index, idx);
+            assert!(
+                !chunk.content.contains('\u{FFFD}'),
+                "chunk {idx} contained replacement character: {:?}",
+                chunk.content
+            );
+            combined.push_str(&chunk.content);
+        }
+
+        assert_eq!(combined, original.replace("\r\n", "\n"));
+
+        // Out-of-bounds chunk_index clamps to the last chunk.
+        let clamped = read_file_chunk(&path, expected_count + 50, chunk_bytes).unwrap();
+        assert_eq!(clamped.chunk_index, expected_count - 1);
+    }
+
+    #[test]
+    fn save_all_skips_read_only_tabs_and_save_rejects_them() {
+        let dir = TestDir::new("readonly-save");
+        let ro_path = dir.path.join("huge.log");
+        let ok_path = dir.path.join("ok.md");
+        fs::write(&ro_path, "original huge log").unwrap();
+        fs::write(&ok_path, "old ok").unwrap();
+
+        let mut ws = WorkspaceState::empty();
+        let ro_id = ws.open_loaded_document_chunk(
+            ro_path.clone(),
+            "chunk preview".to_string(),
+            LineEnding::Lf,
+            READONLY_FILE_THRESHOLD_BYTES + 1,
+            0,
+            11,
+        );
+        let ok_id = open_file_into_workspace(&mut ws, &ok_path).unwrap();
+        ws.update_tab_content(ok_id, "new ok".to_string()).unwrap();
+
+        assert!(save_tab(&mut ws, ro_id)
+            .unwrap_err()
+            .starts_with("READ_ONLY_LARGE_FILE:"));
+        assert!(save_tab_as(&mut ws, ro_id, dir.path.join("copy.log"))
+            .unwrap_err()
+            .starts_with("READ_ONLY_LARGE_FILE:"));
+
+        let summary = save_all_tabs(&mut ws);
+        assert_eq!(summary.saved.len(), 1);
+        assert_eq!(summary.saved[0].tab_id, ok_id);
+        assert!(summary.failed.is_empty());
+        assert_eq!(fs::read_to_string(&ro_path).unwrap(), "original huge log");
+        assert_eq!(fs::read_to_string(&ok_path).unwrap(), "new ok");
     }
 }

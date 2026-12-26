@@ -5,6 +5,22 @@ use std::path::{Component, Path, PathBuf};
 /// Maximum number of snapshots retained per tab in the undo/redo stacks.
 pub const MAX_UNDO_HISTORY: usize = 100;
 
+/// Maximum total byte size retained per tab in the undo stack (50 MiB).
+pub const MAX_UNDO_BYTES: usize = 50 * 1024 * 1024;
+
+/// File size threshold above which an editable file enters large-file mode (2 MiB).
+pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// File size threshold above which a file opens in read-only chunked mode (20 MiB).
+pub const READONLY_FILE_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Chunk size used when reading files in read-only chunked mode (2 MiB).
+pub const READONLY_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Standard error message returned when a write operation targets a read-only large file.
+pub const READ_ONLY_ERROR_MSG: &str =
+    "READ_ONLY_LARGE_FILE: 此檔案超過 20 MB，僅供唯讀分段檢視，不可編輯或存檔";
+
 /// Deterministic 64-bit FNV-1a hash (mixed with byte length) for exact dirty detection.
 pub fn hash_content(content: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -176,8 +192,13 @@ pub struct DocumentTab {
     pub saved_line_ending: LineEnding,
     pub disk_fingerprint: Option<DiskFingerprint>,
     pub disk_deleted_dismissed: bool,
+    pub read_only: bool,
+    pub file_size_bytes: u64,
+    pub chunk_index: u64,
+    pub chunk_count: u64,
     pub revision: u64,
     undo_stack: VecDeque<String>,
+    undo_bytes: usize,
     redo_stack: VecDeque<String>,
 }
 
@@ -195,8 +216,13 @@ impl DocumentTab {
             saved_line_ending: LineEnding::Lf,
             disk_fingerprint: None,
             disk_deleted_dismissed: false,
+            read_only: false,
+            file_size_bytes: 0,
+            chunk_index: 0,
+            chunk_count: 1,
             revision: 0,
             undo_stack: VecDeque::new(),
+            undo_bytes: 0,
             redo_stack: VecDeque::new(),
         }
     }
@@ -206,6 +232,44 @@ impl DocumentTab {
         path: PathBuf,
         content: String,
         line_ending: LineEnding,
+    ) -> Self {
+        let clean_path = normalize_path(&path);
+        let normalized_content = content.replace("\r\n", "\n").replace('\r', "\n");
+        let saved_content_hash = hash_content(&normalized_content);
+        let title = extract_title(&clean_path);
+        let disk_fingerprint = read_disk_fingerprint(&clean_path);
+        let file_size_bytes = disk_fingerprint
+            .map(|fp| fp.len)
+            .unwrap_or(normalized_content.len() as u64);
+        Self {
+            id,
+            path: Some(clean_path),
+            title,
+            content: normalized_content,
+            saved_content_hash,
+            line_ending,
+            saved_line_ending: line_ending,
+            disk_fingerprint,
+            disk_deleted_dismissed: false,
+            read_only: false,
+            file_size_bytes,
+            chunk_index: 0,
+            chunk_count: 1,
+            revision: 0,
+            undo_stack: VecDeque::new(),
+            undo_bytes: 0,
+            redo_stack: VecDeque::new(),
+        }
+    }
+
+    pub fn from_loaded_chunk(
+        id: u64,
+        path: PathBuf,
+        content: String,
+        line_ending: LineEnding,
+        file_size_bytes: u64,
+        chunk_index: u64,
+        chunk_count: u64,
     ) -> Self {
         let clean_path = normalize_path(&path);
         let normalized_content = content.replace("\r\n", "\n").replace('\r', "\n");
@@ -222,13 +286,27 @@ impl DocumentTab {
             saved_line_ending: line_ending,
             disk_fingerprint,
             disk_deleted_dismissed: false,
+            read_only: true,
+            file_size_bytes,
+            chunk_index,
+            chunk_count: chunk_count.max(1),
             revision: 0,
             undo_stack: VecDeque::new(),
+            undo_bytes: 0,
             redo_stack: VecDeque::new(),
         }
     }
 
+    pub fn is_large_file(&self) -> bool {
+        !self.read_only
+            && (self.file_size_bytes > LARGE_FILE_THRESHOLD_BYTES
+                || self.content.len() as u64 > LARGE_FILE_THRESHOLD_BYTES)
+    }
+
     pub fn is_dirty(&self) -> bool {
+        if self.read_only {
+            return false;
+        }
         hash_content(&self.content) != self.saved_content_hash
             || self.line_ending != self.saved_line_ending
     }
@@ -241,18 +319,29 @@ impl DocumentTab {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        !self.read_only && !self.undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        !self.read_only && !self.redo_stack.is_empty()
+    }
+
+    fn push_undo_entry(&mut self, snapshot: String) {
+        self.undo_bytes = self.undo_bytes.saturating_add(snapshot.len());
+        self.undo_stack.push_back(snapshot);
+        while self.undo_stack.len() > MAX_UNDO_HISTORY
+            || (self.undo_bytes > MAX_UNDO_BYTES && self.undo_stack.len() > 1)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
     }
 
     fn push_undo_snapshot(&mut self, snapshot: String) {
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(snapshot);
+        self.push_undo_entry(snapshot);
         self.redo_stack.clear();
     }
 
@@ -284,6 +373,7 @@ impl DocumentTab {
         let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
+        self.undo_bytes = self.undo_bytes.saturating_sub(prev.len());
         let current = std::mem::replace(&mut self.content, prev);
         self.push_redo_snapshot(current);
         self.revision += 1;
@@ -295,10 +385,7 @@ impl DocumentTab {
             return false;
         };
         let current = std::mem::replace(&mut self.content, next);
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(current);
+        self.push_undo_entry(current);
         self.revision += 1;
         true
     }
@@ -312,6 +399,10 @@ impl DocumentTab {
         self.saved_content_hash = hash_content(&self.content);
         self.saved_line_ending = self.line_ending;
         self.disk_fingerprint = self.path.as_deref().and_then(read_disk_fingerprint);
+        self.file_size_bytes = self
+            .disk_fingerprint
+            .map(|fp| fp.len)
+            .unwrap_or(self.content.len() as u64);
         self.disk_deleted_dismissed = false;
     }
 
@@ -341,6 +432,11 @@ impl DocumentTab {
             revision: self.revision,
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
+            read_only: self.read_only,
+            is_large_file: self.is_large_file(),
+            file_size_bytes: self.file_size_bytes,
+            chunk_index: self.chunk_index,
+            chunk_count: self.chunk_count,
         }
     }
 
@@ -355,6 +451,11 @@ impl DocumentTab {
             revision: self.revision,
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
+            read_only: self.read_only,
+            is_large_file: self.is_large_file(),
+            file_size_bytes: self.file_size_bytes,
+            chunk_index: self.chunk_index,
+            chunk_count: self.chunk_count,
         }
     }
 }
@@ -370,6 +471,11 @@ pub struct TabSummary {
     pub revision: u64,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub read_only: bool,
+    pub is_large_file: bool,
+    pub file_size_bytes: u64,
+    pub chunk_index: u64,
+    pub chunk_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +490,11 @@ pub struct TabDetail {
     pub revision: u64,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub read_only: bool,
+    pub is_large_file: bool,
+    pub file_size_bytes: u64,
+    pub chunk_index: u64,
+    pub chunk_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,6 +616,41 @@ impl WorkspaceState {
         id
     }
 
+    pub fn open_loaded_document_chunk(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        line_ending: LineEnding,
+        file_size_bytes: u64,
+        chunk_index: u64,
+        chunk_count: u64,
+    ) -> u64 {
+        if let Some(existing_id) = self.find_tab_by_path(&path) {
+            self.active_tab_id = Some(existing_id);
+            return existing_id;
+        }
+
+        let id = self.alloc_id();
+        let loaded_tab = DocumentTab::from_loaded_chunk(
+            id,
+            path,
+            content,
+            line_ending,
+            file_size_bytes,
+            chunk_index,
+            chunk_count,
+        );
+
+        if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
+            self.tabs[0] = loaded_tab;
+        } else {
+            self.tabs.push(loaded_tab);
+        }
+
+        self.active_tab_id = Some(id);
+        id
+    }
+
     pub fn set_active_tab(&mut self, tab_id: u64) -> Result<(), String> {
         if self.tabs.iter().any(|t| t.id == tab_id) {
             self.active_tab_id = Some(tab_id);
@@ -536,6 +682,9 @@ impl WorkspaceState {
         let tab = self
             .tab_mut(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         tab.set_content(content);
         Ok(tab.is_dirty())
     }
@@ -548,6 +697,9 @@ impl WorkspaceState {
         let tab = self
             .tab_mut(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         if tab.line_ending != line_ending {
             tab.line_ending = line_ending;
             tab.revision += 1;
@@ -559,6 +711,9 @@ impl WorkspaceState {
         let tab = self
             .tab_mut(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         Ok(tab.undo())
     }
 
@@ -566,7 +721,83 @@ impl WorkspaceState {
         let tab = self
             .tab_mut(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
         Ok(tab.redo())
+    }
+
+    pub fn set_tab_chunk(
+        &mut self,
+        tab_id: u64,
+        content: String,
+        line_ending: LineEnding,
+        file_size_bytes: u64,
+        chunk_index: u64,
+        chunk_count: u64,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let tab = self
+            .tab_mut(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if !tab.read_only {
+            return Err("此頁籤並非唯讀分段檢視模式".to_string());
+        }
+        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        let changed = normalized != tab.content
+            || line_ending != tab.line_ending
+            || chunk_index != tab.chunk_index
+            || chunk_count != tab.chunk_count
+            || file_size_bytes != tab.file_size_bytes;
+        tab.content = normalized;
+        tab.saved_content_hash = hash_content(&tab.content);
+        tab.line_ending = line_ending;
+        tab.saved_line_ending = line_ending;
+        tab.file_size_bytes = file_size_bytes;
+        tab.chunk_index = chunk_index;
+        tab.chunk_count = chunk_count.max(1);
+        if changed {
+            tab.revision += 1;
+        }
+        Ok(self.snapshot())
+    }
+
+    pub fn reload_tab_chunk(
+        &mut self,
+        tab_id: u64,
+        content: String,
+        line_ending: LineEnding,
+        file_size_bytes: u64,
+        chunk_index: u64,
+        chunk_count: u64,
+        fp: Option<DiskFingerprint>,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let tab = self
+            .tab_mut(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        let changed = normalized != tab.content
+            || line_ending != tab.line_ending
+            || !tab.read_only
+            || chunk_index != tab.chunk_index
+            || chunk_count != tab.chunk_count
+            || file_size_bytes != tab.file_size_bytes;
+        tab.content = normalized;
+        tab.saved_content_hash = hash_content(&tab.content);
+        tab.line_ending = line_ending;
+        tab.saved_line_ending = line_ending;
+        tab.read_only = true;
+        tab.file_size_bytes = file_size_bytes;
+        tab.chunk_index = chunk_index;
+        tab.chunk_count = chunk_count.max(1);
+        tab.disk_fingerprint = fp;
+        tab.disk_deleted_dismissed = false;
+        tab.undo_stack.clear();
+        tab.undo_bytes = 0;
+        tab.redo_stack.clear();
+        if changed {
+            tab.revision += 1;
+        }
+        Ok(self.snapshot())
     }
 
     pub fn close_tab(&mut self, tab_id: u64, force: bool) -> Result<CloseTabOutcome, String> {
@@ -613,6 +844,9 @@ impl WorkspaceState {
     pub fn check_external_changes(&self) -> Vec<ExternalChange> {
         let mut changes = Vec::new();
         for tab in &self.tabs {
+            if tab.read_only {
+                continue;
+            }
             let Some(ref path) = tab.path else {
                 continue;
             };
@@ -663,6 +897,7 @@ impl WorkspaceState {
         tab.line_ending = line_ending;
         tab.saved_line_ending = line_ending;
         tab.disk_fingerprint = fp;
+        tab.file_size_bytes = fp.map(|f| f.len).unwrap_or(tab.content.len() as u64);
         tab.disk_deleted_dismissed = false;
         if changed {
             tab.revision += 1;
@@ -1041,6 +1276,7 @@ mod tests {
         ws.update_tab_content(mod_id, "local draft".to_string()).unwrap();
         assert!(ws.tab(mod_id).unwrap().is_dirty());
         let new_fp = read_disk_fingerprint(&mod_path);
+        let expected_size = new_fp.map(|f| f.len).unwrap();
         let snap = ws
             .reload_tab_from_disk(mod_id, "v2 external longer".to_string(), LineEnding::Crlf, new_fp)
             .unwrap();
@@ -1049,6 +1285,7 @@ mod tests {
         assert_eq!(reloaded.line_ending, LineEnding::Crlf);
         assert!(reloaded.can_undo);
         assert_eq!(ws.tab(mod_id).unwrap().content, "v2 external longer");
+        assert_eq!(ws.tab(mod_id).unwrap().file_size_bytes, expected_size);
 
         // Undo restores the pre-reload local draft!
         assert!(ws.undo_tab(mod_id).unwrap());
@@ -1072,5 +1309,89 @@ mod tests {
         assert!(ws.tab(del_id).unwrap().has_external_conflict());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_history_is_bounded_by_max_undo_bytes() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document(
+            PathBuf::from("big-undo.md"),
+            "initial".to_string(),
+            LineEnding::Lf,
+        );
+
+        // Each snapshot is 18 MiB; 4 edits push snapshots totaling > 50 MiB.
+        let chunk_size = 18 * 1024 * 1024;
+        let s1 = "a".repeat(chunk_size);
+        let s2 = "b".repeat(chunk_size);
+        let s3 = "c".repeat(chunk_size);
+        let s4 = "d".repeat(chunk_size);
+
+        ws.update_tab_content(id, s1).unwrap();
+        ws.update_tab_content(id, s2).unwrap();
+        ws.update_tab_content(id, s3).unwrap();
+        ws.update_tab_content(id, s4).unwrap();
+
+        let tab = ws.tab(id).unwrap();
+        assert!(tab.undo_bytes <= MAX_UNDO_BYTES);
+        assert!(tab.undo_stack.len() >= 1);
+        assert_eq!(tab.undo_bytes, tab.undo_stack.iter().map(String::len).sum::<usize>());
+
+        // Eviction drops oldest snapshots while keeping the most recent ones within 50 MiB.
+        assert_eq!(tab.undo_stack.len(), 2);
+
+        // Even a single snapshot larger than MAX_UNDO_BYTES is still retained (at least 1 step).
+        let huge = "z".repeat(MAX_UNDO_BYTES + 1024);
+        ws.update_tab_content(id, huge).unwrap();
+        ws.update_tab_content(id, "after-huge".to_string()).unwrap();
+        let tab_after = ws.tab(id).unwrap();
+        assert_eq!(tab_after.undo_stack.len(), 1);
+        assert_eq!(tab_after.undo_bytes, MAX_UNDO_BYTES + 1024);
+        assert!(ws.undo_tab(id).unwrap());
+        assert_eq!(ws.tab(id).unwrap().content.len(), MAX_UNDO_BYTES + 1024);
+    }
+
+    #[test]
+    fn readonly_tab_rejects_mutations_and_exposes_dto_flags() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document_chunk(
+            PathBuf::from("huge.log"),
+            "chunk 0 content".to_string(),
+            LineEnding::Lf,
+            READONLY_FILE_THRESHOLD_BYTES + 1024,
+            0,
+            11,
+        );
+
+        assert!(ws.tab(id).unwrap().read_only);
+        assert!(!ws.tab(id).unwrap().is_dirty());
+        assert!(!ws.tab(id).unwrap().is_large_file());
+
+        assert!(ws
+            .update_tab_content(id, "hack".to_string())
+            .unwrap_err()
+            .starts_with("READ_ONLY_LARGE_FILE:"));
+        assert!(ws
+            .undo_tab(id)
+            .unwrap_err()
+            .starts_with("READ_ONLY_LARGE_FILE:"));
+        assert!(ws
+            .redo_tab(id)
+            .unwrap_err()
+            .starts_with("READ_ONLY_LARGE_FILE:"));
+        assert!(ws
+            .set_tab_line_ending(id, LineEnding::Crlf)
+            .unwrap_err()
+            .starts_with("READ_ONLY_LARGE_FILE:"));
+
+        let json = serde_json::to_value(ws.snapshot()).unwrap();
+        assert_eq!(json["activeTab"]["readOnly"], true);
+        assert_eq!(json["activeTab"]["isLargeFile"], false);
+        assert_eq!(
+            json["activeTab"]["fileSizeBytes"],
+            READONLY_FILE_THRESHOLD_BYTES + 1024
+        );
+        assert_eq!(json["activeTab"]["chunkIndex"], 0);
+        assert_eq!(json["activeTab"]["chunkCount"], 11);
     }
 }

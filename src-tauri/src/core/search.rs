@@ -1,4 +1,4 @@
-use crate::core::model::{DocumentTab, WorkspaceState};
+use crate::core::model::{DocumentTab, WorkspaceState, READ_ONLY_ERROR_MSG};
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +161,10 @@ pub fn replace_one(
         .tab_mut(tab_id)
         .ok_or_else(|| format!("Tab {tab_id} not found"))?;
 
+    if tab.read_only {
+        return Err(READ_ONLY_ERROR_MSG.to_string());
+    }
+
     if tab.revision != expected_revision {
         return Err(format!(
             "Stale search match for tab {tab_id}: expected revision {expected_revision}, current revision {}",
@@ -246,6 +250,9 @@ pub fn replace_all(
         let Some(tab) = ws.tab_mut(tab_id) else {
             continue;
         };
+        if tab.read_only {
+            continue;
+        }
 
         let count = re.find_iter(&tab.content).count();
         if count == 0 {

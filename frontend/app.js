@@ -60,6 +60,8 @@ const state = {
     activeTab: null,
   },
   viewMode: "split", // "edit" | "split" | "preview"
+  preferredViewMode: "split",
+  chunkLoadSeq: 0,
   theme: "light",
   themes: [],
   activeTheme: null,
@@ -103,11 +105,15 @@ const state = {
   externalChanges: new Map(),
   lastExternalCheckAt: 0,
   recentMenuOpen: false,
+  editorReadOnly: false,
+  editorSyntaxDisabled: false,
 };
 
 let editorView = null;
 let measureRafId = null;
 const lineWrapCompartment = new Compartment();
+const readOnlyCompartment = new Compartment();
+const syntaxHighlightCompartment = new Compartment();
 let suppressEditorChange = false;
 
 const dom = {
@@ -172,12 +178,17 @@ const dom = {
   externalChangeBanner: document.getElementById("external-change-banner"),
   externalChangeText: document.getElementById("external-change-text"),
   externalChangeActions: document.getElementById("external-change-actions"),
+  largeFileBanner: document.getElementById("large-file-banner"),
+  largeFileText: document.getElementById("large-file-text"),
+  largeFileControls: document.getElementById("large-file-controls"),
   editorHost: document.getElementById("editor-host"),
   splitter: document.getElementById("splitter"),
   previewPane: document.getElementById("preview-pane"),
   preview: document.getElementById("preview"),
 
   statusPath: document.getElementById("status-path"),
+  statusReadonly: document.getElementById("status-readonly"),
+  statusFileSize: document.getElementById("status-file-size"),
   statusMessage: document.getElementById("status-message"),
   statusZoom: document.getElementById("status-zoom"),
   statusCursor: document.getElementById("status-cursor"),
@@ -983,6 +994,7 @@ function flushPreEnterEdit(currentText) {
 }
 
 function handleListEnterCommand(view) {
+  if (view.state.readOnly) return false;
   if (view.composing) return false;
   const { state: edState } = view;
   if (edState.selection.ranges.length !== 1) return false;
@@ -1043,6 +1055,7 @@ function handleListEnterCommand(view) {
 }
 
 function handleTabIndent(view) {
+  if (view.state.readOnly) return false;
   if (view.composing) return false;
   const sel = view.state.selection.main;
   const indent = "  ";
@@ -1055,6 +1068,7 @@ function handleTabIndent(view) {
 }
 
 function handleShiftTabOutdent(view) {
+  if (view.state.readOnly) return false;
   if (view.composing) return false;
   const { state: edState } = view;
   const sel = edState.selection.main;
@@ -1113,6 +1127,10 @@ function insertTextAtCursor(view, text) {
 }
 
 async function handleImagePaste(file, view) {
+  if (state.workspace.activeTab?.readOnly) {
+    setStatusMessage("唯讀大檔模式無法貼上圖片", true);
+    return;
+  }
   const tabId = state.workspace.activeTabId;
   if (tabId == null) {
     setStatusMessage("請先開啟或建立頁籤後再貼上圖片", true);
@@ -1151,6 +1169,10 @@ async function handleImagePaste(file, view) {
 
 async function handleDroppedImages(imagePaths) {
   if (!imagePaths || imagePaths.length === 0) return;
+  if (state.workspace.activeTab?.readOnly) {
+    setStatusMessage("唯讀大檔模式無法拖放圖片", true);
+    return;
+  }
   const tabId = state.workspace.activeTabId;
   if (tabId == null) {
     setStatusMessage("請先開啟或建立頁籤後再拖放圖片", true);
@@ -1246,8 +1268,11 @@ function initEditor() {
     indentUnit.of("  "),
     EditorState.tabSize.of(2),
     placeholder("在此輸入 Markdown 內容..."),
-    markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
-    syntaxHighlighting(leafmarkHighlightStyle),
+    syntaxHighlightCompartment.of([
+      markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
+      syntaxHighlighting(leafmarkHighlightStyle),
+    ]),
+    readOnlyCompartment.of([]),
     leafmarkEditorTheme,
     lineWrapCompartment.of(state.displayPrefs.wordWrap ? EditorView.lineWrapping : []),
     EditorView.updateListener.of((update) => {
@@ -1291,8 +1316,11 @@ function initEditor() {
   });
 }
 
-function setViewMode(mode) {
+function setViewMode(mode, { isUserAction = false } = {}) {
   state.viewMode = mode;
+  if (isUserAction) {
+    state.preferredViewMode = mode;
+  }
   dom.workspace.classList.remove("mode-edit", "mode-split", "mode-preview");
   dom.workspace.classList.add(`mode-${mode}`);
   for (const btn of dom.modeButtons) {
@@ -1300,6 +1328,10 @@ function setViewMode(mode) {
   }
   if (mode === "split") {
     applySplitRatio(state.splitRatio);
+  }
+  const active = state.workspace.activeTab;
+  if (active && active.isLargeFile && !active.readOnly && (mode === "split" || mode === "preview")) {
+    refreshPreview(getEditorText());
   }
   requestEditorMeasure();
 }
@@ -1820,22 +1852,210 @@ function renderTabs() {
 
 function updateUndoRedoButtons() {
   const active = state.workspace.activeTab;
+  const isReadOnly = Boolean(active?.readOnly);
   if (dom.btnUndo) {
-    dom.btnUndo.disabled = !(active && active.canUndo);
+    dom.btnUndo.disabled = isReadOnly || !(active && active.canUndo);
   }
   if (dom.btnRedo) {
-    dom.btnRedo.disabled = !(active && active.canRedo);
+    dom.btnRedo.disabled = isReadOnly || !(active && active.canRedo);
   }
 }
 
-function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) {
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (n >= 1024) {
+    return `${(n / 1024).toFixed(1)} KB`;
+  }
+  return `${n} B`;
+}
+
+function applyEditorPerformanceMode(active) {
+  if (!editorView) return;
+  const wantReadOnly = Boolean(active?.readOnly);
+  const wantDisableSyntax = Boolean(active?.readOnly || active?.isLargeFile);
+  const effects = [];
+
+  if (wantReadOnly !== state.editorReadOnly) {
+    state.editorReadOnly = wantReadOnly;
+    effects.push(
+      readOnlyCompartment.reconfigure(
+        wantReadOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : []
+      )
+    );
+  }
+
+  if (wantDisableSyntax !== state.editorSyntaxDisabled) {
+    state.editorSyntaxDisabled = wantDisableSyntax;
+    effects.push(
+      syntaxHighlightCompartment.reconfigure(
+        wantDisableSyntax
+          ? []
+          : [
+              markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
+              syntaxHighlighting(leafmarkHighlightStyle),
+            ]
+      )
+    );
+  }
+
+  if (effects.length > 0) {
+    editorView.dispatch({ effects });
+    requestEditorMeasure();
+  }
+}
+
+function updateToolbarForActiveTab(active) {
+  const isReadOnly = Boolean(active?.readOnly);
+  const roTitle = "此檔案超過 20 MB，僅供唯讀分段檢視";
+  if (dom.btnSave) {
+    dom.btnSave.disabled = isReadOnly;
+    dom.btnSave.title = isReadOnly ? roTitle : "存檔 (Ctrl+S)";
+  }
+  if (dom.btnSaveAs) {
+    dom.btnSaveAs.disabled = isReadOnly;
+    dom.btnSaveAs.title = isReadOnly ? roTitle : "另存新檔 (Ctrl+Shift+S)";
+  }
+  if (dom.btnExportPdf) {
+    dom.btnExportPdf.disabled = isReadOnly;
+    dom.btnExportPdf.title = isReadOnly ? roTitle : "匯出 PDF 與樣式設定";
+  }
+  if (dom.btnPrint) {
+    dom.btnPrint.disabled = isReadOnly;
+    dom.btnPrint.title = isReadOnly ? roTitle : "列印 (Ctrl+P)";
+  }
+  for (const btn of dom.modeButtons) {
+    if (btn.dataset.mode === "split" || btn.dataset.mode === "preview") {
+      btn.disabled = isReadOnly;
+      btn.title = isReadOnly
+        ? roTitle
+        : btn.dataset.mode === "split"
+          ? "雙欄即時預覽"
+          : "純預覽模式";
+    }
+  }
+  updateUndoRedoButtons();
+}
+
+async function loadTabChunk(chunkIndex) {
+  const active = state.workspace.activeTab;
+  if (!active || !active.readOnly) return;
+  const tabId = active.id;
+  const maxIndex = Math.max(0, (Number(active.chunkCount) || 1) - 1);
+  const clamped = Math.max(0, Math.min(maxIndex, Math.floor(Number(chunkIndex) || 0)));
+  const seq = ++state.chunkLoadSeq;
+  try {
+    const snapshot = await invoke("load_tab_chunk", {
+      tabId,
+      chunkIndex: clamped,
+    });
+    if (seq !== state.chunkLoadSeq || state.workspace.activeTabId !== tabId) return;
+    applyWorkspace(snapshot, { preserveEditorFocus: true, resetScroll: true });
+    const loadedActive = snapshot.activeTab;
+    const loadedPage = (Number(loadedActive?.chunkIndex) || 0) + 1;
+    const loadedCount = Math.max(1, Number(loadedActive?.chunkCount) || 1);
+    setStatusMessage(`已載入第 ${loadedPage} / ${loadedCount} 頁`, false, 2000);
+  } catch (err) {
+    if (seq !== state.chunkLoadSeq || state.workspace.activeTabId !== tabId) return;
+    setStatusMessage(`切換區段失敗：${err}`, true, 6000);
+  }
+}
+
+function renderLargeFileBanner(active) {
+  if (!dom.largeFileBanner || !dom.largeFileText || !dom.largeFileControls) return;
+  dom.largeFileControls.textContent = "";
+
+  if (!active || (!active.readOnly && !active.isLargeFile)) {
+    dom.largeFileBanner.classList.add("hidden");
+    dom.largeFileBanner.classList.remove("read-only");
+    dom.largeFileText.textContent = "";
+    return;
+  }
+
+  const sizeText = formatBytes(active.fileSizeBytes || active.content.length);
+
+  if (active.readOnly) {
+    const chunkIndex = Number(active.chunkIndex) || 0;
+    const chunkCount = Math.max(1, Number(active.chunkCount) || 1);
+    const currentPage = chunkIndex + 1;
+
+    dom.largeFileBanner.classList.add("read-only");
+    dom.largeFileText.textContent =
+      `唯讀分段檢視（${sizeText}）：超過 20 MB 僅供唯讀分段檢視，不可編輯或存檔（第 ${currentPage} / ${chunkCount} 頁）`;
+
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "action-btn";
+    prevBtn.textContent = "上一頁";
+    prevBtn.disabled = chunkIndex <= 0;
+    prevBtn.addEventListener("click", () => loadTabChunk(chunkIndex - 1));
+
+    const pageInput = document.createElement("input");
+    pageInput.type = "number";
+    pageInput.className = "chunk-page-input";
+    pageInput.min = "1";
+    pageInput.max = String(chunkCount);
+    pageInput.value = String(currentPage);
+    pageInput.setAttribute("aria-label", "跳轉頁碼");
+    pageInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const targetPage = Math.max(1, Math.min(chunkCount, Math.floor(Number(pageInput.value) || 1)));
+        pageInput.value = String(targetPage);
+        loadTabChunk(targetPage - 1);
+      }
+    });
+
+    const totalLabel = document.createElement("span");
+    totalLabel.className = "chunk-page-label";
+    totalLabel.textContent = `/ ${chunkCount} 頁`;
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "action-btn";
+    nextBtn.textContent = "下一頁";
+    nextBtn.disabled = chunkIndex >= chunkCount - 1;
+    nextBtn.addEventListener("click", () => loadTabChunk(chunkIndex + 1));
+
+    dom.largeFileControls.appendChild(prevBtn);
+    dom.largeFileControls.appendChild(pageInput);
+    dom.largeFileControls.appendChild(totalLabel);
+    dom.largeFileControls.appendChild(nextBtn);
+    dom.largeFileBanner.classList.remove("hidden");
+    return;
+  }
+
+  dom.largeFileBanner.classList.remove("read-only");
+  dom.largeFileText.textContent =
+    `大檔模式（${sizeText}）：已暫停即時預覽、語法高亮與自動大綱以維持流暢（保留自動折行）`;
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "action-btn";
+  refreshBtn.textContent = "手動更新預覽";
+  refreshBtn.addEventListener("click", () => {
+    if (state.viewMode === "edit") {
+      setViewMode("split");
+    } else {
+      refreshPreview(getEditorText());
+    }
+  });
+  dom.largeFileControls.appendChild(refreshBtn);
+  dom.largeFileBanner.classList.remove("hidden");
+}
+
+function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = false } = {}) {
   const prevActiveId = state.workspace.activeTabId;
   state.workspace = snapshot;
   renderTabs();
   updateWindowTitle();
-  updateUndoRedoButtons();
 
   const active = snapshot.activeTab;
+  updateToolbarForActiveTab(active);
+  applyEditorPerformanceMode(active);
+
   if (!active) {
     if (state.editDebounceTimer) {
       clearTimeout(state.editDebounceTimer);
@@ -1847,8 +2067,11 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
     dom.statusPath.textContent = "無開啟文件";
     dom.statusPath.title = "";
     dom.statusEol.textContent = "-";
+    dom.statusReadonly?.classList.add("hidden");
+    dom.statusFileSize?.classList.add("hidden");
     updateCursorAndCounts();
     renderOutline("");
+    renderLargeFileBanner(null);
     state.externalChanges.clear();
     renderExternalChangeBanner();
     return;
@@ -1856,7 +2079,19 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
 
   dom.emptyState.classList.add("hidden");
 
-  if (prevActiveId !== active.id || getEditorText() !== active.content) {
+  const tabChanged = prevActiveId !== active.id;
+  if (tabChanged) {
+    if (active.readOnly || active.isLargeFile) {
+      if (state.viewMode !== "edit") {
+        setViewMode("edit", { isUserAction: false });
+      }
+    } else if (state.viewMode !== state.preferredViewMode) {
+      setViewMode(state.preferredViewMode, { isUserAction: false });
+    }
+  }
+
+  const shouldResetScroll = tabChanged || resetScroll;
+  if (shouldResetScroll || getEditorText() !== active.content) {
     if (state.editDebounceTimer) {
       clearTimeout(state.editDebounceTimer);
       state.editDebounceTimer = null;
@@ -1865,9 +2100,8 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
       clearTimeout(state.previewDebounceTimer);
       state.previewDebounceTimer = null;
     }
-    const tabChanged = prevActiveId !== active.id;
-    setEditorContent(active.content, { resetScroll: tabChanged });
-    if (tabChanged) {
+    setEditorContent(active.content, { resetScroll: shouldResetScroll });
+    if (shouldResetScroll) {
       dom.previewPane.scrollTop = 0;
     }
   }
@@ -1875,10 +2109,36 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false } = {}) {
   dom.statusPath.textContent = active.path || `${active.title}（未儲存）`;
   dom.statusPath.title = active.path || active.title;
   dom.statusEol.textContent = active.lineEnding || "LF";
+  if (dom.statusReadonly) {
+    dom.statusReadonly.classList.toggle("hidden", !active.readOnly);
+  }
+  if (dom.statusFileSize) {
+    const showSize = Boolean(active.readOnly || active.isLargeFile);
+    dom.statusFileSize.classList.toggle("hidden", !showSize);
+    if (showSize) {
+      dom.statusFileSize.textContent = formatBytes(active.fileSizeBytes || active.content.length);
+    }
+  }
 
   updateCursorAndCounts();
-  renderOutline(active.content);
-  refreshPreview(active.content);
+  if (active.readOnly || active.isLargeFile) {
+    state.outlineHeadings = [];
+    state.activeOutlineLine = -1;
+    if (dom.outlineList) {
+      dom.outlineList.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "outline-empty";
+      empty.textContent = "大檔／唯讀模式已暫停自動大綱";
+      dom.outlineList.appendChild(empty);
+    }
+    if (active.readOnly) {
+      dom.preview.textContent = "";
+    }
+  } else {
+    renderOutline(active.content);
+    refreshPreview(active.content);
+  }
+  renderLargeFileBanner(active);
   renderExternalChangeBanner();
 
   if (preserveEditorFocus) {
@@ -1959,8 +2219,13 @@ async function flushPendingEdit() {
 
 async function handleUndo() {
   if (state.historyInFlight) return;
-  const activeId = state.workspace.activeTabId;
-  if (activeId == null) return;
+  const active = state.workspace.activeTab;
+  if (!active) return;
+  if (active.readOnly) {
+    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視", true, 3000);
+    return;
+  }
+  const activeId = active.id;
 
   state.historyInFlight = true;
   try {
@@ -1979,8 +2244,13 @@ async function handleUndo() {
 
 async function handleRedo() {
   if (state.historyInFlight) return;
-  const activeId = state.workspace.activeTabId;
-  if (activeId == null) return;
+  const active = state.workspace.activeTab;
+  if (!active) return;
+  if (active.readOnly) {
+    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視", true, 3000);
+    return;
+  }
+  const activeId = active.id;
 
   state.historyInFlight = true;
   try {
@@ -2352,13 +2622,23 @@ async function toggleRecentFilesMenu() {
 }
 
 async function handleSaveActive() {
-  if (state.workspace.activeTabId == null) return;
-  await saveTabById(state.workspace.activeTabId, false);
+  const active = state.workspace.activeTab;
+  if (!active) return;
+  if (active.readOnly) {
+    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視，不可存檔", true, 3500);
+    return;
+  }
+  await saveTabById(active.id, false);
 }
 
 async function handleSaveAsActive() {
-  if (state.workspace.activeTabId == null) return;
-  await saveTabById(state.workspace.activeTabId, true);
+  const active = state.workspace.activeTab;
+  if (!active) return;
+  if (active.readOnly) {
+    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視，不可另存", true, 3500);
+    return;
+  }
+  await saveTabById(active.id, true);
 }
 
 async function handleSaveAll() {
@@ -2594,6 +2874,10 @@ function handleGotoLineSubmit(e) {
 async function handleToggleLineEnding() {
   const active = state.workspace.activeTab;
   if (!active) return;
+  if (active.readOnly) {
+    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視，不可切換換行符", true, 3500);
+    return;
+  }
   await flushPendingEdit();
   const nextEol = active.lineEnding === "CRLF" ? "LF" : "CRLF";
   try {
@@ -3012,9 +3296,11 @@ async function handleReplaceAll() {
 // ---------- Editor Events ----------
 
 function handleEditorInput() {
+  const active = state.workspace.activeTab;
   const activeId = state.workspace.activeTabId;
-  if (activeId == null) return;
+  if (activeId == null || active?.readOnly) return;
 
+  const isLarge = Boolean(active?.isLargeFile);
   updateCursorAndCounts();
 
   if (state.editDebounceTimer) clearTimeout(state.editDebounceTimer);
@@ -3026,15 +3312,17 @@ function handleEditorInput() {
     } catch (err) {
       setStatusMessage(`更新失敗：${err}`, true);
     }
-  }, 80);
+  }, isLarge ? 500 : 80);
 
-  if (state.previewDebounceTimer) clearTimeout(state.previewDebounceTimer);
-  state.previewDebounceTimer = setTimeout(() => {
-    state.previewDebounceTimer = null;
-    const text = getEditorText();
-    refreshPreview(text);
-    renderOutline(text);
-  }, 120);
+  if (!isLarge) {
+    if (state.previewDebounceTimer) clearTimeout(state.previewDebounceTimer);
+    state.previewDebounceTimer = setTimeout(() => {
+      state.previewDebounceTimer = null;
+      const text = getEditorText();
+      refreshPreview(text);
+      renderOutline(text);
+    }, 120);
+  }
 
   if (state.searchOpen && state.searchOptions.query) {
     if (state.searchDebounceTimer) clearTimeout(state.searchDebounceTimer);
@@ -3401,6 +3689,15 @@ async function handleDeleteExportStyle() {
 }
 
 async function handlePrintDocument(styleId = null) {
+  if (state.workspace.activeTab?.readOnly) {
+    const msg = "唯讀大檔模式不支援列印";
+    if (state.exportModalOpen) {
+      setExportStatus(msg, true);
+    } else {
+      setStatusMessage(msg, true);
+    }
+    return;
+  }
   await flushPendingEdit();
   const activeId = state.workspace.activeTabId;
   if (activeId == null) {
@@ -3982,7 +4279,7 @@ function bindUI() {
   });
 
   for (const btn of dom.modeButtons) {
-    btn.addEventListener("click", () => setViewMode(btn.dataset.mode));
+    btn.addEventListener("click", () => setViewMode(btn.dataset.mode, { isUserAction: true }));
   }
 
   // Search panel controls
