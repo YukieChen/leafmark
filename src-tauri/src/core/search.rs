@@ -80,6 +80,14 @@ pub struct SearchMatch {
     pub line_text: String,
 }
 
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSearchResult {
+    pub matches: Vec<SearchMatch>,
+    pub total_matches: usize,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceAllSummary {
@@ -195,7 +203,10 @@ struct TextMatch {
     line_text: String,
 }
 
-fn text_matches<'a>(content: &'a str, re: &'a Regex) -> impl Iterator<Item = TextMatch> + 'a {
+fn text_matches<'text, I: Iterator<Item = regex::Match<'text>>>(
+    content: &'text str,
+    matches: I,
+) -> impl Iterator<Item = TextMatch> + use<'text, I> {
     let mut cursor_byte = 0usize;
     let mut cursor = SearchCursor {
         line: 1,
@@ -203,7 +214,7 @@ fn text_matches<'a>(content: &'a str, re: &'a Regex) -> impl Iterator<Item = Tex
         utf16: 0,
     };
 
-    re.find_iter(content).map(move |m| {
+    matches.map(move |m| {
         let byte_start = m.start();
         let byte_end = m.end();
         cursor.advance(&content[cursor_byte..byte_start]);
@@ -227,10 +238,11 @@ fn text_matches<'a>(content: &'a str, re: &'a Regex) -> impl Iterator<Item = Tex
     })
 }
 
-fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
-    text_matches(&tab.content, re)
-        .take(MAX_MATCHES_PER_TAB)
-        .map(|m| SearchMatch {
+fn search_tab(tab: &DocumentTab, re: &Regex, result: &mut DocumentSearchResult) {
+    let mut hits = re.find_iter(&tab.content);
+    let start = result.matches.len();
+    for m in text_matches(&tab.content, hits.by_ref().take(MAX_MATCHES_PER_TAB)) {
+        result.matches.push(SearchMatch {
             tab_id: tab.id,
             tab_revision: tab.revision,
             tab_title: tab.title.clone(),
@@ -243,8 +255,12 @@ fn search_tab(tab: &DocumentTab, re: &Regex) -> Vec<SearchMatch> {
             line_utf16_start: m.line_utf16_start,
             line_utf16_end: m.line_utf16_end,
             line_text: m.line_text,
-        })
-        .collect()
+        });
+    }
+    // Count the tail without building snippets or calculating offsets.
+    let omitted = hits.count();
+    result.truncated |= omitted != 0;
+    result.total_matches += result.matches.len() - start + omitted;
 }
 
 fn read_folder_text(root: &Path, target: &Path) -> Option<String> {
@@ -377,7 +393,7 @@ pub(crate) fn search_canonical_folder(
         };
         result.scanned_files += 1;
         let mut fingerprint = None;
-        for m in text_matches(&content, &re) {
+        for m in text_matches(&content, re.find_iter(&content)) {
             if result.total_matches == MAX_FOLDER_MATCHES {
                 result.truncated = true;
                 return Ok(result);
@@ -411,21 +427,21 @@ pub(crate) fn search_canonical_folder(
 pub fn search_workspace(
     ws: &WorkspaceState,
     options: &SearchOptions,
-) -> Result<Vec<SearchMatch>, String> {
+) -> Result<DocumentSearchResult, String> {
+    let mut results = DocumentSearchResult::default();
     let Some(re) = build_regex(options)? else {
-        return Ok(Vec::new());
+        return Ok(results);
     };
 
-    let mut results = Vec::new();
     match options.scope {
         SearchScope::CurrentTab => {
             if let Some(tab) = ws.active_tab() {
-                results.extend(search_tab(tab, &re));
+                search_tab(tab, &re, &mut results);
             }
         }
         SearchScope::AllOpenTabs => {
             for tab in &ws.tabs {
-                results.extend(search_tab(tab, &re));
+                search_tab(tab, &re, &mut results);
             }
         }
     }
@@ -752,7 +768,7 @@ mod tests {
             &opts("", false, false, false, SearchScope::CurrentTab),
         )
         .unwrap();
-        assert!(empty.is_empty());
+        assert!(empty.matches.is_empty());
 
         let invalid = search_workspace(
             &ws,
@@ -774,20 +790,21 @@ mod tests {
             &opts("leaf", false, false, false, SearchScope::CurrentTab),
         )
         .unwrap();
-        assert_eq!(insensitive.len(), 3);
+        assert_eq!(insensitive.matches.len(), 3);
 
         let sensitive = search_workspace(
             &ws,
             &opts("leaf", true, false, false, SearchScope::CurrentTab),
         )
         .unwrap();
-        assert_eq!(sensitive.len(), 2);
+        assert_eq!(sensitive.matches.len(), 2);
 
         let whole_word = search_workspace(
             &ws,
             &opts("leaf", false, true, false, SearchScope::CurrentTab),
         )
         .unwrap();
+        let whole_word = whole_word.matches;
         assert_eq!(whole_word.len(), 2);
         assert_eq!(whole_word[0].column, 1);
         assert_eq!(whole_word[1].column, 6);
@@ -797,6 +814,7 @@ mod tests {
             &opts(r"item-\d+", true, false, true, SearchScope::CurrentTab),
         )
         .unwrap();
+        let regex_hits = regex_hits.matches;
         assert_eq!(regex_hits.len(), 2);
         assert_eq!(regex_hits[0].line, 2);
         assert_eq!(regex_hits[0].column, 1);
@@ -811,7 +829,7 @@ mod tests {
         ws.update_tab_content(id, text.to_string()).unwrap();
 
         let search_opts = opts("目標", true, false, false, SearchScope::CurrentTab);
-        let hits = search_workspace(&ws, &search_opts).unwrap();
+        let hits = search_workspace(&ws, &search_opts).unwrap().matches;
         assert_eq!(hits.len(), 1);
         let m = &hits[0];
         assert_eq!(m.line, 2);
@@ -863,7 +881,7 @@ mod tests {
             &opts("beta", true, false, false, SearchScope::CurrentTab),
         )
         .unwrap();
-        assert!(cur_hits.is_empty());
+        assert!(cur_hits.matches.is_empty());
 
         // Scope AllOpenTabs finds across id1 and id2
         let all_hits = search_workspace(
@@ -871,7 +889,7 @@ mod tests {
             &opts("beta", true, false, false, SearchScope::AllOpenTabs),
         )
         .unwrap();
-        assert_eq!(all_hits.len(), 2);
+        assert_eq!(all_hits.matches.len(), 2);
 
         // Literal replacement with $1 must NOT expand capture syntax when use_regex is false
         let summary = replace_all(
@@ -932,7 +950,7 @@ mod tests {
         );
 
         let regex_opts = opts(r"foo_(\d+)", true, false, true, SearchScope::CurrentTab);
-        let hits = search_workspace(&ws, &regex_opts).unwrap();
+        let hits = search_workspace(&ws, &regex_opts).unwrap().matches;
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].tab_revision, 0);
 
@@ -958,7 +976,7 @@ mod tests {
 
         // Single literal replace preserves $1 verbatim
         let literal_opts = opts("foo_2", true, false, false, SearchScope::CurrentTab);
-        let lit_hits = search_workspace(&ws, &literal_opts).unwrap();
+        let lit_hits = search_workspace(&ws, &literal_opts).unwrap().matches;
         assert_eq!(lit_hits.len(), 1);
         assert_eq!(lit_hits[0].tab_revision, 1);
 
@@ -987,7 +1005,7 @@ mod tests {
         );
 
         let search_opts = opts("beta", true, false, false, SearchScope::CurrentTab);
-        let hits = search_workspace(&ws, &search_opts).unwrap();
+        let hits = search_workspace(&ws, &search_opts).unwrap().matches;
         assert_eq!(hits.len(), 1);
         let stale_match = &hits[0];
         assert_eq!(stale_match.tab_revision, 0);
@@ -1054,18 +1072,34 @@ mod tests {
     }
 
     #[test]
+    fn workspace_search_reports_truncation() {
+        let mut ws = WorkspaceState::new();
+        let query = opts("x", true, false, false, SearchScope::AllOpenTabs);
+        for count in [5_000, 5_050] {
+            ws.update_tab_content(ws.tabs[0].id, "x".repeat(count)).unwrap();
+            let result = search_workspace(&ws, &query).unwrap();
+            assert_eq!(result.matches.len(), 5_000);
+            assert_eq!(result.total_matches, count);
+            assert_eq!(result.truncated, count > 5_000);
+        }
+    }
+
+    #[test]
     fn search_caps_dense_single_lines_per_tab() {
         let mut ws = WorkspaceState::new();
         let first = ws.tabs[0].id;
         let query = opts("x", true, false, false, SearchScope::AllOpenTabs);
         // Check the cap before exercising a line that would otherwise allocate 10 GB.
         ws.update_tab_content(first, "x".repeat(5_001)).unwrap();
-        assert_eq!(search_workspace(&ws, &query).unwrap().len(), 5_000);
+        assert_eq!(search_workspace(&ws, &query).unwrap().matches.len(), 5_000);
 
         ws.update_tab_content(first, "x".repeat(100_000)).unwrap();
         let second = ws.new_tab().id;
         ws.update_tab_content(second, "x".into()).unwrap();
-        let hits = search_workspace(&ws, &query).unwrap();
+        let result = search_workspace(&ws, &query).unwrap();
+        assert_eq!(result.total_matches, 100_001);
+        assert!(result.truncated);
+        let hits = result.matches;
         assert_eq!(hits.len(), 5_001);
         assert_eq!(hits[5_000].tab_id, second);
         for (i, hit) in hits[..5_000].iter().enumerate() {
@@ -1082,7 +1116,7 @@ mod tests {
         let text = format!("{}目🚀\n😀目🚀\n", "😀".repeat(300));
         ws.update_tab_content(ws.tabs[0].id, text).unwrap();
         let query = opts("目🚀\n", true, false, false, SearchScope::CurrentTab);
-        let hits = search_workspace(&ws, &query).unwrap();
+        let hits = search_workspace(&ws, &query).unwrap().matches;
         assert_eq!(hits.len(), 2);
         assert_eq!((hits[0].line, hits[0].column), (1, 301));
         assert_eq!((hits[0].utf16_start, hits[0].utf16_end), (600, 604));
@@ -1108,6 +1142,7 @@ mod tests {
             &opts("foo", true, false, false, SearchScope::CurrentTab),
         )
         .unwrap();
+        let matches = matches.matches;
         assert_eq!(matches.len(), 1);
         let m = &matches[0];
         assert_eq!(m.line, 2);

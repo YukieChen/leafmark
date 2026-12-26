@@ -1,4 +1,4 @@
-use crate::core::model::{LineEnding, WorkspaceState};
+use crate::core::model::{normalized_path_key, DiskFingerprint, LineEnding, WorkspaceState};
 use crate::core::storage::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -17,8 +17,12 @@ pub const RECOVERY_FORMAT_VERSION: u32 = 1;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryEntry {
+    #[serde(default)]
+    pub recovery_id: Option<String>,
     pub title: String,
     pub path: Option<String>,
+    #[serde(default)]
+    pub disk_fingerprint: Option<DiskFingerprint>,
     pub content: String,
     pub line_ending: LineEnding,
     pub saved_at_ms: u64,
@@ -29,6 +33,24 @@ pub struct RecoveryEntry {
 pub struct RecoverySnapshot {
     pub version: u32,
     pub entries: Vec<RecoveryEntry>,
+}
+
+#[derive(Debug, Default)]
+pub struct RecoveryCollection {
+    pub entries: Vec<RecoveryEntry>,
+    pub skipped_count: usize,
+    // A path-backed tab never matches an untitled tab with the same title.
+    skipped_paths: std::collections::HashSet<String>,
+    skipped_ids: std::collections::HashSet<String>,
+    skipped_untitled_ids: std::collections::HashSet<String>,
+    skipped_titles: std::collections::HashSet<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverySaveResult {
+    pub saved_count: usize,
+    pub skipped_count: usize,
 }
 
 #[derive(Debug)]
@@ -82,7 +104,7 @@ impl RecoveryStore {
 
     /// Collect dirty, writable tabs within per-tab and total byte budgets.
     /// Pure helper so the workspace mutex can be released immediately before disk I/O.
-    pub fn collect_entries(ws: &WorkspaceState) -> Vec<RecoveryEntry> {
+    pub fn collect_entries(ws: &WorkspaceState) -> RecoveryCollection {
         Self::collect_entries_with_budget(ws, MAX_RECOVERY_TAB_BYTES, MAX_RECOVERY_TOTAL_BYTES)
     }
 
@@ -90,36 +112,43 @@ impl RecoveryStore {
         ws: &WorkspaceState,
         max_tab_bytes: usize,
         max_total_bytes: usize,
-    ) -> Vec<RecoveryEntry> {
+    ) -> RecoveryCollection {
         let now_ms = current_epoch_ms();
         let mut total_bytes: usize = 0;
-        let mut entries = Vec::new();
+        let mut collection = RecoveryCollection::default();
 
         for tab in &ws.tabs {
             if !tab.is_dirty() || tab.read_only {
                 continue;
             }
             let size = tab.content.len();
-            if size > max_tab_bytes {
-                continue;
-            }
-            if total_bytes.saturating_add(size) > max_total_bytes {
+            if size > max_tab_bytes || total_bytes.saturating_add(size) > max_total_bytes {
+                collection.skipped_count += 1;
+                collection.skipped_ids.insert(tab.recovery_id.clone());
+                if let Some(path) = &tab.path {
+                    collection.skipped_paths.insert(normalized_path_key(path));
+                } else {
+                    collection.skipped_untitled_ids.insert(tab.recovery_id.clone());
+                    collection.skipped_titles.insert(tab.title.clone());
+                }
                 continue;
             }
             total_bytes = total_bytes.saturating_add(size);
-            entries.push(RecoveryEntry {
+            collection.entries.push(RecoveryEntry {
+                recovery_id: Some(tab.recovery_id.clone()),
                 title: tab.title.clone(),
                 path: tab
                     .path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
                 content: tab.content.clone(),
+                disk_fingerprint: tab.disk_fingerprint,
                 line_ending: tab.line_ending,
                 saved_at_ms: now_ms,
             });
         }
 
-        entries
+        collection
     }
 
     /// Atomically write recovery entries for a specific snapshot generation.
@@ -127,7 +156,7 @@ impl RecoveryStore {
     pub fn write_entries_for_generation(
         &self,
         generation: u64,
-        entries: Vec<RecoveryEntry>,
+        collection: RecoveryCollection,
     ) -> Result<usize, String> {
         let _guard = self
             .inner
@@ -140,6 +169,33 @@ impl RecoveryStore {
             return Ok(0);
         }
 
+        let mut entries = collection.entries;
+        // Only newly checkpointed drafts count as saved. Merge under the I/O lock
+        // so the previous generation cannot change between reading and replacing it.
+        let count = entries.len();
+        if collection.skipped_count > 0 && self.file_path().try_exists().map_err(|e| e.to_string())? {
+            let mut prior = self.load().ok_or("Cannot safely merge previous recovery snapshot")?;
+            prior.entries.retain_mut(|entry| {
+                if let Some(id) = &entry.recovery_id {
+                    if collection.skipped_untitled_ids.contains(id) {
+                        entry.path = None;
+                        entry.disk_fingerprint = None;
+                    }
+                    return collection.skipped_ids.contains(id);
+                }
+                match &entry.path {
+                    Some(path) => collection.skipped_paths.contains(&normalized_path_key(Path::new(path))),
+                    None => collection.skipped_titles.contains(&entry.title),
+                }
+            });
+            let mut merged_bytes: usize = entries.iter().map(|e| e.content.len()).sum();
+            for retained in prior.entries {
+                if merged_bytes.saturating_add(retained.content.len()) <= MAX_RECOVERY_TOTAL_BYTES {
+                    merged_bytes += retained.content.len();
+                    entries.push(retained);
+                }
+            }
+        }
         if entries.is_empty() {
             self.clear_unlocked()?;
             return Ok(0);
@@ -152,21 +208,23 @@ impl RecoveryStore {
             )
         })?;
 
-        let count = entries.len();
         let snapshot = RecoverySnapshot {
             version: RECOVERY_FORMAT_VERSION,
             entries,
         };
         let bytes = serde_json::to_vec(&snapshot)
             .map_err(|e| format!("Failed to serialize recovery snapshot: {e}"))?;
+        if bytes.len() as u64 > MAX_RECOVERY_FILE_BYTES {
+            return Err("Recovery snapshot exceeds file limit; previous checkpoint retained".into());
+        }
 
         atomic_write_bytes(&self.file_path(), &bytes)?;
         Ok(count)
     }
 
     /// Atomically write recovery entries to `recovery/recovery.json`.
-    /// When `entries` is empty, removes any existing recovery file and returns `Ok(0)`.
-    pub fn write_entries(&self, entries: Vec<RecoveryEntry>) -> Result<usize, String> {
+    /// Clear when no new or retained checkpoints remain.
+    pub fn write_entries(&self, entries: RecoveryCollection) -> Result<usize, String> {
         let Some(generation) = self.next_generation() else {
             return Ok(0);
         };
@@ -313,7 +371,8 @@ mod tests {
         ws.update_tab_content(untitled_id, "untitled draft".to_string())
             .unwrap();
 
-        let entries = RecoveryStore::collect_entries(&ws);
+        let collection = RecoveryStore::collect_entries(&ws);
+        let entries = &collection.entries;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].content, "unsaved edit");
         assert_eq!(entries[1].content, "untitled draft");
@@ -321,10 +380,11 @@ mod tests {
 
         // Budget enforcement skips tabs exceeding per-tab or total limit
         let budgeted = RecoveryStore::collect_entries_with_budget(&ws, 13, 20);
-        assert_eq!(budgeted.len(), 1);
-        assert_eq!(budgeted[0].content, "unsaved edit");
+        assert_eq!(budgeted.entries.len(), 1);
+        assert_eq!(budgeted.entries[0].content, "unsaved edit");
+        assert_eq!(budgeted.skipped_count, 1);
 
-        let written = store.write_entries(entries).unwrap();
+        let written = store.write_entries(collection).unwrap();
         assert_eq!(written, 2);
         assert!(store.file_path().is_file());
 
@@ -339,21 +399,250 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_original_disk_baseline() {
+        use crate::core::storage::{save_tab_with_mode, SaveMode};
+
+        let dir = TestDir::new("baseline");
+        let path = dir.path.join("draft.md");
+        fs::write(&path, "A").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document(path.clone(), "A".into(), LineEnding::Lf);
+        let baseline = ws.tab(id).unwrap().disk_fingerprint.unwrap();
+        ws.update_tab_content(id, "B".into()).unwrap();
+        let store = RecoveryStore::new(dir.path.clone());
+        store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
+        fs::write(&path, "C (external)").unwrap();
+        let entry = store.load().unwrap().entries.remove(0);
+        assert_eq!(entry.disk_fingerprint, Some(baseline));
+        let mut legacy = serde_json::to_value(&entry).unwrap();
+        legacy.as_object_mut().unwrap().remove("diskFingerprint");
+
+        for draft in [entry, serde_json::from_value(legacy).unwrap()] {
+            for reopen in [false, true] {
+                let mut restored = WorkspaceState::empty();
+                if reopen {
+                    restored.open_loaded_document(path.clone(), "C (external)".into(), LineEnding::Lf);
+                }
+                let (id, _) = restored.restore_recovery_entry(&draft);
+                let tab = restored.tab(id).unwrap();
+                assert_eq!(tab.content, "B");
+                assert!(tab.has_external_conflict());
+                let err = save_tab_with_mode(&mut restored, id, SaveMode::Checked).unwrap_err();
+                assert!(err.starts_with("EXTERNAL_CONFLICT:"));
+                assert_eq!(fs::read_to_string(&path).unwrap(), "C (external)");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_draft_preserves_last_checkpoint() {
+        let dir = TestDir::new("oversized");
+        let store = RecoveryStore::new(dir.path.clone());
+        let mut ws = WorkspaceState::new();
+        let id = ws.tabs[0].id;
+        ws.update_tab_content(id, "before".into()).unwrap();
+        store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
+        let previous = store.load().unwrap().entries.remove(0);
+
+        ws.update_tab_content(id, "too large".into()).unwrap();
+        let skipped = RecoveryStore::collect_entries_with_budget(&ws, 6, 10);
+        assert_eq!(skipped.skipped_count, 1);
+        assert_eq!(store.write_entries(skipped).unwrap(), 0);
+        assert_eq!(store.load().unwrap().entries, [previous.clone()]);
+
+        let other = ws.new_tab().id;
+        ws.update_tab_content(other, "new".into()).unwrap();
+        let mixed = RecoveryStore::collect_entries_with_budget(&ws, 6, 10);
+        assert_eq!(mixed.skipped_count, 1);
+        assert_eq!(store.write_entries(mixed).unwrap(), 1);
+        let saved = store.load().unwrap().entries;
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].content, "new");
+        assert_eq!(saved[1], previous);
+    }
+
+    #[test]
+    fn retained_checkpoints_share_the_total_budget_with_new_drafts() {
+        let dir = TestDir::new("bounded-merge");
+        let store = RecoveryStore::new(dir.path.clone());
+        let mut ws = WorkspaceState::empty();
+        let first = ws.new_tab().id;
+        let second = ws.new_tab().id;
+        let keep = ws.new_tab().id;
+        let skip = ws.new_tab().id;
+        let remaining = MAX_RECOVERY_TOTAL_BYTES - 2 * MAX_RECOVERY_TAB_BYTES;
+        ws.update_tab_content(keep, "k".repeat(remaining)).unwrap();
+        // JSON escapes each control byte as six bytes: an unbounded merge exceeds 101 MiB.
+        ws.update_tab_content(skip, "\x01".repeat(remaining)).unwrap();
+        store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
+
+        ws.update_tab_content(first, "a".repeat(MAX_RECOVERY_TAB_BYTES)).unwrap();
+        ws.update_tab_content(second, "b".repeat(MAX_RECOVERY_TAB_BYTES)).unwrap();
+        for id in [keep, skip] {
+            ws.update_tab_content(id, "x".repeat(remaining + 1)).unwrap();
+        }
+        let next = RecoveryStore::collect_entries(&ws);
+        assert_eq!(next.skipped_count, 2);
+        assert_eq!(store.write_entries(next).unwrap(), 2);
+        let entries = store.load().unwrap().entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.iter().map(|e| e.content.len()).sum::<usize>(), MAX_RECOVERY_TOTAL_BYTES);
+        assert!(entries[2].content.starts_with('k'));
+    }
+
+    #[test]
+    fn oversized_save_as_keeps_only_the_reopened_original_draft() {
+        let dir = TestDir::new("save-as-oversized");
+        let store = RecoveryStore::new(dir.path.clone());
+        let a_path = dir.path.join("A.md");
+        let b_path = dir.path.join("B.md");
+        fs::write(&a_path, "disk").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document(a_path.clone(), "disk".into(), LineEnding::Lf);
+        ws.update_tab_content(id, "old".into()).unwrap();
+        store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
+
+        fs::write(&b_path, "old").unwrap();
+        ws.tab_mut(id).unwrap().mark_saved(Some(b_path));
+        ws.update_tab_content(id, "oversized".into()).unwrap();
+        let reopened = ws.open_loaded_document(a_path.clone(), "disk".into(), LineEnding::Lf);
+        ws.update_tab_content(reopened, "new".into()).unwrap();
+        let mixed = RecoveryStore::collect_entries_with_budget(&ws, 4, 10);
+        assert_eq!(mixed.skipped_count, 1);
+        store.write_entries(mixed).unwrap();
+
+        let entries = store.load().unwrap().entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "new");
+        assert_eq!(
+            fs::canonicalize(entries[0].path.as_deref().unwrap()).unwrap(),
+            fs::canonicalize(a_path).unwrap()
+        );
+    }
+
+    fn oversized_readonly_restore(store: &RecoveryStore, path: &Path) -> WorkspaceState {
+        fs::write(path, "disk").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document(path.to_owned(), "disk".into(), LineEnding::Lf);
+        ws.update_tab_content(id, "edit".into()).unwrap();
+        store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
+        let previous = store.load().unwrap();
+        let entry = &previous.entries[0];
+        assert!(entry.path.is_some());
+
+        let mut restarted = WorkspaceState::empty();
+        restarted.open_loaded_document_chunk(
+            path.to_owned(),
+            "disk".into(),
+            LineEnding::Lf,
+            READONLY_FILE_THRESHOLD_BYTES + 1,
+            0,
+            11,
+        );
+        let (draft_id, _) = restarted.restore_recovery_entry(entry);
+        let draft = restarted.tab(draft_id).unwrap();
+        assert!(draft.path.is_none());
+        assert_eq!(entry.recovery_id.as_ref(), Some(&draft.recovery_id));
+
+        restarted.update_tab_content(draft_id, "oversized".into()).unwrap();
+        restarted
+    }
+
+    #[test]
+    fn oversized_untitled_draft_detaches_path_checkpoint_after_readonly_restore() {
+        let dir = TestDir::new("readonly-oversized");
+        let store = RecoveryStore::new(dir.path.clone());
+        let restarted = oversized_readonly_restore(&store, &dir.path.join("note.md"));
+        let mut previous = store.load().unwrap();
+        previous.entries[0].path = None;
+        previous.entries[0].disk_fingerprint = None;
+        let skipped = RecoveryStore::collect_entries_with_budget(&restarted, 4, 10);
+        assert_eq!(skipped.skipped_count, 1);
+        assert_eq!(store.write_entries(skipped).unwrap(), 0);
+        assert_eq!(store.load(), Some(previous));
+    }
+
+    #[test]
+    fn oversized_readonly_checkpoint_restores_separately_from_reopened_writable_draft() {
+        let dir = TestDir::new("readonly-reopen");
+        let store = RecoveryStore::new(dir.path.clone());
+        let path = dir.path.join("note.md");
+        let mut ws = oversized_readonly_restore(&store, &path);
+        let readonly = ws.find_tab_by_path(&path).unwrap();
+        ws.close_tab(readonly, false).unwrap();
+        let id = ws.open_loaded_document(path.clone(), "disk".into(), LineEnding::Lf);
+        ws.update_tab_content(id, "new".into()).unwrap();
+        let mixed = RecoveryStore::collect_entries_with_budget(&ws, 4, 10);
+        assert_eq!(mixed.skipped_count, 1);
+        assert_eq!(store.write_entries(mixed).unwrap(), 1);
+
+        let entries = store.load().unwrap().entries;
+        assert_eq!(entries.len(), 2);
+        let mut restarted = WorkspaceState::empty();
+        for entry in &entries {
+            restarted.restore_recovery_entry(entry);
+        }
+        assert_eq!(restarted.tabs.len(), 2);
+        let writable = restarted.tab(restarted.find_tab_by_path(&path).unwrap()).unwrap();
+        assert_eq!(writable.content, "new");
+        assert_eq!(writable.recovery_id, ws.tab(id).unwrap().recovery_id);
+        let detached = restarted.tabs.iter().find(|tab| tab.path.is_none()).unwrap();
+        assert_eq!(detached.content, "edit");
+        assert!(detached.is_dirty());
+    }
+
+    #[test]
+    fn oversized_restored_draft_survives_renumbering_without_reviving_closed_drafts() {
+        let dir = TestDir::new("restart");
+        let store = RecoveryStore::new(dir.path.clone());
+        let mut ws = WorkspaceState::new();
+        ws.update_tab_content(ws.tabs[0].id, "discard".into()).unwrap();
+        let second = ws.new_tab().id;
+        ws.update_tab_content(second, "keep".into()).unwrap();
+        store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
+
+        let store = RecoveryStore::new(dir.path.clone());
+        let entry = store.load().unwrap().entries.remove(1);
+        assert_eq!(entry.title, "Untitled-2");
+        let mut restarted = WorkspaceState::new();
+        let (id, _) = restarted.restore_recovery_entry(&entry);
+        assert_eq!(restarted.tab(id).unwrap().title, "Untitled-1");
+        restarted.update_tab_content(id, "oversized".into()).unwrap();
+        let skipped = RecoveryStore::collect_entries_with_budget(&restarted, 4, 4);
+        assert_eq!(store.write_entries(skipped).unwrap(), 0);
+        assert_eq!(store.load().unwrap().entries, [entry]);
+
+        let mut unrelated = WorkspaceState::new();
+        unrelated.update_tab_content(unrelated.tabs[0].id, "oversized".into()).unwrap();
+        store.write_entries(RecoveryStore::collect_entries_with_budget(&unrelated, 4, 4)).unwrap();
+        assert!(!store.file_path().exists());
+    }
+
+    fn single(entry: RecoveryEntry) -> RecoveryCollection {
+        RecoveryCollection {
+            entries: vec![entry],
+            ..Default::default()
+        }
+    }
+
+    #[test]
     fn writing_empty_entries_clears_existing_recovery_file() {
         let dir = TestDir::new("clear-empty");
         let store = RecoveryStore::new(dir.path.clone());
 
         let entry = RecoveryEntry {
+            recovery_id: None,
             title: "Untitled-1".to_string(),
             path: None,
             content: "draft".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Lf,
             saved_at_ms: 123,
         };
-        assert_eq!(store.write_entries(vec![entry]).unwrap(), 1);
+        assert_eq!(store.write_entries(single(entry)).unwrap(), 1);
         assert!(store.file_path().is_file());
 
-        assert_eq!(store.write_entries(Vec::new()).unwrap(), 0);
+        assert_eq!(store.write_entries(RecoveryCollection::default()).unwrap(), 0);
         assert!(!store.file_path().exists());
         assert!(store.load().is_none());
         // Calling clear again when missing is a no-op Ok(())
@@ -381,9 +670,11 @@ mod tests {
         let mut ws = WorkspaceState::new();
         let initial_id = ws.tabs[0].id;
         let untitled_entry = RecoveryEntry {
+            recovery_id: None,
             title: "Untitled-1".to_string(),
             path: None,
             content: "recovered untitled".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Crlf,
             saved_at_ms: 1,
         };
@@ -397,9 +688,11 @@ mod tests {
 
         // 2. Restore existing disk file keeps original saved hash & fingerprint and stays dirty
         let disk_entry = RecoveryEntry {
+            recovery_id: None,
             title: "note.md".to_string(),
             path: Some(file_path.to_string_lossy().into_owned()),
             content: "recovered draft".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Lf,
             saved_at_ms: 2,
         };
@@ -419,9 +712,11 @@ mod tests {
         let original_hash = ws.tab(open_path_id).unwrap().saved_content_hash;
         let original_fp = ws.tab(open_path_id).unwrap().disk_fingerprint;
         let updated_entry = RecoveryEntry {
+            recovery_id: None,
             title: "note.md".to_string(),
             path: Some(file_path.to_string_lossy().into_owned()),
             content: "newer recovered draft".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Crlf,
             saved_at_ms: 3,
         };
@@ -437,9 +732,11 @@ mod tests {
 
         // 4. Restore file whose disk copy no longer exists uses empty saved hash and stays dirty
         let gone_entry = RecoveryEntry {
+            recovery_id: None,
             title: "gone.md".to_string(),
             path: Some(missing_path.to_string_lossy().into_owned()),
             content: "orphan draft".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Lf,
             saved_at_ms: 4,
         };
@@ -456,16 +753,20 @@ mod tests {
     fn restoring_two_untitled_drafts_keeps_both_dirty_tabs() {
         let mut ws = WorkspaceState::new();
         let e1 = RecoveryEntry {
+            recovery_id: None,
             title: "Untitled-1".to_string(),
             path: None,
             content: "first draft".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Lf,
             saved_at_ms: 1,
         };
         let e2 = RecoveryEntry {
+            recovery_id: None,
             title: "Untitled-2".to_string(),
             path: None,
             content: "second draft".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Crlf,
             saved_at_ms: 2,
         };
@@ -488,16 +789,18 @@ mod tests {
         let gen2 = store.next_generation().expect("gen2");
 
         let entry = RecoveryEntry {
+            recovery_id: None,
             title: "Untitled-1".to_string(),
             path: None,
             content: "stale".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Lf,
             saved_at_ms: 1,
         };
         // Older generation is silently dropped when a newer generation exists
         assert_eq!(
             store
-                .write_entries_for_generation(gen1, vec![entry.clone()])
+                .write_entries_for_generation(gen1, single(entry.clone()))
                 .unwrap(),
             0
         );
@@ -508,7 +811,7 @@ mod tests {
         // Even gen2 is dropped after shutdown
         assert_eq!(
             store
-                .write_entries_for_generation(gen2, vec![entry])
+                .write_entries_for_generation(gen2, single(entry))
                 .unwrap(),
             0
         );
@@ -550,9 +853,11 @@ mod tests {
             11,
         );
         let entry = RecoveryEntry {
+            recovery_id: None,
             title: "huge.md".to_string(),
             path: Some(ro_path.to_string_lossy().into_owned()),
             content: "recovered user draft".to_string(),
+            disk_fingerprint: None,
             line_ending: LineEnding::Lf,
             saved_at_ms: 1,
         };

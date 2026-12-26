@@ -8,7 +8,7 @@ use crate::core::assets::{
 use crate::core::docx::export_markdown_to_docx;
 use crate::core::folder;
 use crate::core::export::{
-    build_print_document_with_base_dir, export_markdown_to_html_with_base_dir,
+    build_print_document_with_base_dir, ensure_export_extension_safe, export_markdown_to_html_with_base_dir,
     export_markdown_to_pdf_with_base_dir, ExportStyle, ExportStyleStore, ExportStylesSnapshot,
     PrintDocument,
 };
@@ -23,9 +23,9 @@ use crate::core::prefs::{
     resolve_window_placement, DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore, MonitorRect,
     SessionState, WindowState,
 };
-use crate::core::recovery::RecoveryStore;
+use crate::core::recovery::{RecoverySaveResult, RecoveryStore};
 use crate::core::search::{
-    replace_all, replace_one, search_workspace, FolderSearchResult, SearchMatch, SearchOptions,
+    replace_all, replace_one, search_workspace, DocumentSearchResult, FolderSearchResult, SearchOptions,
     SearchQuery,
 };
 use crate::core::storage::{
@@ -410,6 +410,8 @@ pub struct UpdateContentResult {
     pub tab_id: u64,
     pub dirty: bool,
     pub revision: u64,
+    pub is_large_file: bool,
+    pub content_len: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -689,6 +691,14 @@ fn update_tab_content(
     state: State<'_, AppState>,
 ) -> Result<UpdateContentResult, String> {
     let mut ws = lock_workspace(&state)?;
+    apply_content_update(&mut ws, tab_id, content)
+}
+
+fn apply_content_update(
+    ws: &mut WorkspaceState,
+    tab_id: u64,
+    content: String,
+) -> Result<UpdateContentResult, String> {
     let dirty = ws.update_tab_content(tab_id, content)?;
     let tab = ws
         .tab(tab_id)
@@ -697,7 +707,23 @@ fn update_tab_content(
         tab_id,
         dirty,
         revision: tab.revision,
+        is_large_file: tab.is_large_file(),
+        content_len: tab.content.len(),
     })
+}
+
+#[test]
+fn update_reports_normalized_byte_length_and_large_file_transitions() {
+    let mut ws = WorkspaceState::new();
+    let id = ws.tabs[0].id;
+    let limit = crate::core::model::LARGE_FILE_THRESHOLD_BYTES as usize;
+    let large = apply_content_update(&mut ws, id, "x".repeat(limit + 1)).unwrap();
+    assert!(large.is_large_file);
+    assert_eq!(large.content_len, limit + 1);
+    let small = apply_content_update(&mut ws, id, "葉\r\n".into()).unwrap();
+    let json = serde_json::to_value(small).unwrap();
+    assert_eq!(json["contentLen"], 4);
+    assert_eq!(json["isLargeFile"], false);
 }
 
 #[tauri::command]
@@ -821,7 +847,7 @@ async fn search_in_folder(
 fn search_documents(
     options: SearchOptions,
     state: State<'_, AppState>,
-) -> Result<Vec<SearchMatch>, String> {
+) -> Result<DocumentSearchResult, String> {
     let ws = lock_workspace(&state)?;
     search_workspace(&ws, &options)
 }
@@ -1329,30 +1355,24 @@ async fn pick_export_pdf_path(
         .map(|p| p.to_string_lossy().into_owned()))
 }
 
+fn export_default_name(name: Option<&str>, ext: &str) -> String {
+    let stem = name
+        .map(str::trim)
+        .and_then(|s| Path::new(s).file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    format!("{stem}.{ext}")
+}
+
 #[tauri::command]
 async fn pick_export_docx_path(
     default_name: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut builder = app.dialog().file().add_filter("Word Document", &["docx"]);
-
-    if let Some(name) = default_name {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            let docx_name = if trimmed.to_ascii_lowercase().ends_with(".docx") {
-                trimmed.to_string()
-            } else {
-                let stem = Path::new(trimmed)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(trimmed);
-                format!("{stem}.docx")
-            };
-            builder = builder.set_file_name(docx_name);
-        }
-    }
+    let builder = app.dialog().file().add_filter("Word Document", &["docx"])
+        .set_file_name(export_default_name(default_name.as_deref(), "docx"));
 
     builder.save_file(move |file| {
         let _ = tx.send(file);
@@ -1374,26 +1394,8 @@ async fn pick_export_html_path(
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut builder = app.dialog().file().add_filter("HTML Document", &["html", "htm"]);
-
-    if let Some(name) = default_name {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            let html_name = if trimmed.to_ascii_lowercase().ends_with(".html")
-                || trimmed.to_ascii_lowercase().ends_with(".htm")
-            {
-                trimmed.to_string()
-            } else {
-                let stem = Path::new(trimmed)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(trimmed);
-                format!("{stem}.html")
-            };
-            builder = builder.set_file_name(html_name);
-        }
-    }
+    let builder = app.dialog().file().add_filter("HTML Document", &["html", "htm"])
+        .set_file_name(export_default_name(default_name.as_deref(), "html"));
 
     builder.save_file(move |file| {
         let _ = tx.send(file);
@@ -1436,18 +1438,13 @@ async fn export_markdown_html(
     if trimmed.is_empty() {
         return Err("Output file path cannot be empty".to_string());
     }
-    let mut target_path = PathBuf::from(trimmed);
-    let has_html_ext = target_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
-    if !has_html_ext {
-        let file_name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("document");
-        target_path.set_file_name(format!("{file_name}.html"));
-    }
+    let path = Path::new(trimmed);
+    let ext = if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("htm")) {
+        "htm"
+    } else {
+        "html"
+    };
+    let (target_path, inferred) = ensure_export_extension_safe(path, ext)?;
 
     let style = {
         let store = lock_export_styles(&state)?;
@@ -1465,6 +1462,7 @@ async fn export_markdown_html(
             &style,
             doc_dir.as_deref(),
             &target_path,
+            !inferred,
         )
     })
     .await
@@ -1504,18 +1502,7 @@ async fn export_tab_to_docx(
     if trimmed.is_empty() {
         return Err("Output file path cannot be empty".to_string());
     }
-    let mut target_path = PathBuf::from(trimmed);
-    let has_docx_ext = target_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"));
-    if !has_docx_ext {
-        let file_name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("document");
-        target_path.set_file_name(format!("{file_name}.docx"));
-    }
+    let (target_path, inferred) = ensure_export_extension_safe(Path::new(trimmed), "docx")?;
 
     let style = {
         let store = lock_export_styles(&state)?;
@@ -1527,7 +1514,7 @@ async fn export_tab_to_docx(
     let used_style_id = style.id.clone();
     let result_path = target_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        export_markdown_to_docx(&markdown, &style, &target_path, doc_dir.as_deref())
+        export_markdown_to_docx(&markdown, &style, &target_path, doc_dir.as_deref(), !inferred)
     })
     .await
     .map_err(|e| format!("DOCX export task error: {e}"))??;
@@ -1592,17 +1579,19 @@ async fn export_tab_to_pdf(
 }
 
 #[tauri::command]
-async fn save_recovery_snapshot(state: State<'_, AppState>) -> Result<usize, String> {
+async fn save_recovery_snapshot(state: State<'_, AppState>) -> Result<RecoverySaveResult, String> {
     let (generation, entries) = {
         let ws = lock_workspace(&state)?;
         let Some(generation) = state.recovery.next_generation() else {
-            return Ok(0);
+            return Ok(RecoverySaveResult::default());
         };
         (generation, RecoveryStore::collect_entries(&ws))
     };
     let recovery = state.recovery.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        recovery.write_entries_for_generation(generation, entries)
+        let skipped_count = entries.skipped_count;
+        let saved_count = recovery.write_entries_for_generation(generation, entries)?;
+        Ok(RecoverySaveResult { saved_count, skipped_count })
     })
     .await
     .map_err(|e| format!("Recovery snapshot task failed: {e}"))?

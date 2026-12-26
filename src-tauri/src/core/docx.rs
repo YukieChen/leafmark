@@ -1,11 +1,10 @@
 //! Pure-Rust OOXML `.docx` generator with zero extra crate dependencies.
-//! Reuses `pulldown-cmark`, `zip`, `syntax`, `assets`, `export`, and `storage::atomic_write_bytes`.
+//! Reuses `pulldown-cmark`, `zip`, `syntax`, `assets`, and `export`.
 //! Targets strict Microsoft Word / LibreOffice / Google Docs OOXML compliance.
 
 use crate::core::assets::{detect_image_format, resolve_safe_local_image, MAX_IMAGE_BYTES};
-use crate::core::export::{validate_export_style, ExportStyle};
+use crate::core::export::{atomic_write_bytes_with_replace, validate_export_style, ExportStyle};
 use crate::core::markdown::{extract_yaml_frontmatter, match_alert_blockquote, AlertKind};
-use crate::core::storage::atomic_write_bytes;
 use crate::core::syntax::{tokenize_code, HighlightToken, TokenKind};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
@@ -83,9 +82,10 @@ pub fn export_markdown_to_docx(
     style: &ExportStyle,
     output_path: &Path,
     base_dir: Option<&Path>,
+    allow_replace: bool,
 ) -> Result<(), String> {
     let bytes = build_docx_bytes(markdown, style, base_dir)?;
-    atomic_write_bytes(output_path, &bytes)
+    atomic_write_bytes_with_replace(output_path, &bytes, allow_replace)
 }
 
 fn write_zip_entry(
@@ -995,13 +995,6 @@ impl<'a> DocxBuilder<'a> {
         if !self.in_table_cell && !self.in_paragraph {
             self.begin_paragraph(None, self.para_list, None);
         }
-        if let Some(prefix) = self.pending_task_prefix.take() {
-            let mut plain = self.run_style.clone();
-            plain.bold = false;
-            plain.italic = false;
-            plain.strike = false;
-            self.emit_run(prefix, &plain);
-        }
         let rs = self.run_style.clone();
         self.emit_run(text, &rs);
     }
@@ -1013,9 +1006,6 @@ impl<'a> DocxBuilder<'a> {
         }
         if !self.in_table_cell && !self.in_paragraph {
             self.begin_paragraph(None, self.para_list, None);
-        }
-        if let Some(prefix) = self.pending_task_prefix.take() {
-            self.emit_run(prefix, &RunStyle::default());
         }
         let mut rs = self.run_style.clone();
         rs.code = true;
@@ -1046,6 +1036,21 @@ impl<'a> DocxBuilder<'a> {
     }
 
     fn push_inline_xml_direct(&mut self, xml: &str) {
+        // Prefix the first complete inline element, never the contents of a hyperlink.
+        self.emit_pending_task_prefix();
+        self.append_inline_xml(xml);
+    }
+
+    fn emit_pending_task_prefix(&mut self) {
+        if let Some(prefix) = self.pending_task_prefix.take() {
+            let rpr = self.build_run_rpr(&RunStyle::default());
+            self.append_inline_xml(&format!(
+                r#"<w:r>{rpr}<w:t xml:space="preserve">{prefix}</w:t></w:r>"#
+            ));
+        }
+    }
+
+    fn append_inline_xml(&mut self, xml: &str) {
         if self.in_table_cell {
             self.current_cell_buf.push_str(xml);
         } else {
@@ -1742,6 +1747,29 @@ mod tests {
     }
 
     #[test]
+    fn docx_image_only_task_preserves_checkbox() {
+        let dir = TempDir::new("tasks");
+        for name in ["a.png", "b.png"] {
+            fs::write(dir.path.join(name), VALID_PNG_1X1).unwrap();
+        }
+        let bytes = build_docx_bytes(
+            "- [x] ![Done](a.png)\n- [ ] ![Todo](b.png)",
+            &default_screen_color_style(),
+            Some(&dir.path),
+        )
+        .unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let xml = read_zip_text(&mut archive, "word/document.xml");
+        let mut paragraphs = xml.split("<w:p>").skip(1);
+        for prefix in ["☑ ", "☐ "] {
+            let paragraph = paragraphs.next().unwrap();
+            let (before, _) = paragraph.split_once("<w:drawing>").unwrap();
+            assert!(before.contains(prefix));
+            assert_eq!(xml.matches(prefix).count(), 1);
+        }
+    }
+
+    #[test]
     fn exports_escaped_inline_and_centered_display_math() {
         let bytes = build_docx_bytes(
             "Before $a<&>b$ after\n\n$$x<&>y$$\n\nEnd",
@@ -1787,7 +1815,7 @@ mod tests {
         );
         let dir = TempDir::new("atomic");
         let out_path = dir.path.join("nested").join("output.docx");
-        export_markdown_to_docx("# Hi\n", &default_screen_color_style(), &out_path, None)
+        export_markdown_to_docx("# Hi\n", &default_screen_color_style(), &out_path, None, false)
             .expect("atomic export");
         assert!(out_path.is_file());
         let data = fs::read(&out_path).unwrap();

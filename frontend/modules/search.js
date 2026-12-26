@@ -6,7 +6,7 @@ import { state, dom, invoke, escapeHtml, setStatusMessage } from "./state.js";
 let hooks = {
   getEditorView: () => null,
   focusEditor: () => {},
-  flushPendingEdit: async () => {},
+  flushPendingEdit: async () => true,
   applyWorkspace: () => {},
   updateCursorAndCounts: () => {},
   setViewMode: () => {},
@@ -230,6 +230,7 @@ export function setSearchScope(scope) {
     state.searchMatches = [];
     state.activeMatchIndex = -1;
     state.searchTruncated = false;
+    state.searchTotalMatches = 0;
     renderSearchResults();
   }
   state.searchOptions.scope = scope;
@@ -250,10 +251,13 @@ export function renderSearchResults() {
   const matches = state.searchMatches;
   dom.searchResults.textContent = "";
   dom.searchTruncated.classList.toggle("hidden", !state.searchTruncated);
+  const total = state.searchTruncated && state.searchTotalMatches > matches.length
+    ? `${matches.length} (${state.searchTotalMatches})`
+    : matches.length;
 
   if (matches.length === 0) {
     dom.searchResults.classList.add("hidden");
-    dom.searchSummary.textContent = "0 / 0";
+    dom.searchSummary.textContent = `0 / ${total}`;
     return;
   }
 
@@ -261,8 +265,8 @@ export function renderSearchResults() {
   const currentNum = state.activeMatchIndex >= 0 ? state.activeMatchIndex + 1 : 0;
   dom.searchSummary.textContent =
     state.searchOptions.scope === "allOpenTabs"
-      ? t("search.summaryAll", { current: currentNum, total: matches.length, tabs: tabCount })
-      : `${currentNum} / ${matches.length}`;
+      ? t("search.summaryAll", { current: currentNum, total, tabs: tabCount })
+      : `${currentNum} / ${total}`;
 
   // Unopened files all have null tab IDs.
   const groups = new Map();
@@ -342,11 +346,12 @@ export async function runSearch({ jumpFirst = false } = {}) {
   cancelNavigation();
   const seq = ++searchSeq;
   if (dom.searchInput.value) {
-    if ((await hooks.flushPendingEdit()) === false || seq !== searchSeq) return;
+    if (!(await hooks.flushPendingEdit()) || seq !== searchSeq) return;
   }
   state.searchOptions.query = dom.searchInput.value;
   const { scope, query, caseSensitive, wholeWord, useRegex } = state.searchOptions;
   state.searchTruncated = false;
+  state.searchTotalMatches = 0;
 
   if (!state.searchOptions.query) {
     if (scope === "folder") cancelFolderSearch();
@@ -362,10 +367,11 @@ export async function runSearch({ jumpFirst = false } = {}) {
   try {
     const result = scope === "folder"
       ? await invoke("search_in_folder", { query, caseSensitive, wholeWord, useRegex })
-      : { matches: await invoke("search_documents", { options: { ...state.searchOptions } }) };
+      : await invoke("search_documents", { options: { ...state.searchOptions } });
     if (seq !== searchSeq || query !== dom.searchInput.value) return;
-    const { matches, truncated = false } = result;
-    state.searchTruncated = truncated;
+    const { matches, totalMatches, truncated } = result;
+    state.searchTruncated = Boolean(truncated);
+    state.searchTotalMatches = totalMatches ?? matches.length;
     dom.searchError.classList.add("hidden");
     dom.searchError.textContent = "";
     state.searchMatches = matches;
@@ -443,7 +449,8 @@ export async function jumpToMatch(index, shouldFocusEditor = true) {
           }
         }
         if (match.tabId == null) {
-          if ((await hooks.flushPendingEdit()) === false || token !== navSeq || !resultsAreCurrent()) continue;
+          if (!(await hooks.flushPendingEdit())) return;
+          if (token !== navSeq || !resultsAreCurrent()) continue;
           const seq = hooks.beginWorkspaceMutation();
           const ws = await invoke("open_folder_file", { targetPath: match.filePath });
           for (const item of matches) {
@@ -484,6 +491,7 @@ export async function jumpToMatch(index, shouldFocusEditor = true) {
 }
 
 async function restoreActiveTab(tabId) {
+  if (!(await hooks.flushPendingEdit())) return;
   const seq = hooks.beginWorkspaceMutation();
   const restored = await invoke("set_active_tab", { tabId });
   hooks.applyWorkspace(restored, { seq });
@@ -538,12 +546,12 @@ export async function handleReplaceOne() {
       state.searchDebounceTimer = null;
     }
 
-    await hooks.flushPendingEdit();
+    if (!(await hooks.flushPendingEdit())) return;
 
     const queryChanged = dom.searchInput.value !== state.searchOptions.query;
     if (hadPendingEdit || hadPendingSearch || queryChanged || state.searchMatches.length === 0) {
       await runSearch();
-      if (state.searchMatches.length === 0) return;
+      if (!resultsAreCurrent() || state.searchMatches.length === 0) return;
     }
 
     let idx = state.activeMatchIndex >= 0 ? state.activeMatchIndex : 0;
@@ -553,7 +561,7 @@ export async function handleReplaceOne() {
     const tabSummary = state.workspace.tabs.find((t) => t.id === match.tabId);
     if (tabSummary && tabSummary.revision !== match.tabRevision) {
       await runSearch();
-      if (state.searchMatches.length === 0) return;
+      if (!resultsAreCurrent() || state.searchMatches.length === 0) return;
       idx = state.activeMatchIndex >= 0 ? state.activeMatchIndex : 0;
       match = state.searchMatches[idx];
       if (!match) return;
@@ -594,7 +602,7 @@ export async function handleReplaceAll() {
       clearTimeout(state.searchDebounceTimer);
       state.searchDebounceTimer = null;
     }
-    await hooks.flushPendingEdit();
+    if (!(await hooks.flushPendingEdit())) return;
     state.searchOptions.query = dom.searchInput.value;
     if (!state.searchOptions.query || state.searchOptions.scope === "folder") return;
 

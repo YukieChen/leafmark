@@ -203,6 +203,7 @@ async function dropTab(item, x, transfer) {
   const gap = target + Number(afterMidpoint(item, x));
   const toIndex = gap > from ? gap - 1 : gap;
   if (toIndex === from) return;
+  if (!(await flushPendingEdit())) return;
   try {
     const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("reorder_tabs", { tabId, toIndex });
@@ -324,7 +325,7 @@ function bindTabMenu() {
         const targets = action === "others" ? tabs.filter((tab) => tab.id !== id) : tabs.slice(index + 1);
         batchClosingTabs = true;
         try {
-          await flushPendingEdit();
+          if (!(await flushPendingEdit())) return;
           for (const tab of targets) {
             if (!(await handleCloseTab(tab.id, { skipFocus: true }))) break;
           }
@@ -641,13 +642,14 @@ export function applyWorkspace(
   // Save As can change metadata while typing. Keep acknowledged text for the close check.
   const keepLocalEdit = keepActive && sameActiveTab;
   const active = keepLocalEdit
-    ? { ...nextActive, content: prevActive.content, dirty: prevActive.dirty, revision: prevActive.revision }
+    ? { ...nextActive, content: prevActive.content, dirty: prevActive.dirty, revision: prevActive.revision,
+        isLargeFile: prevActive.isLargeFile, fileSizeBytes: prevActive.fileSizeBytes }
     : nextActive;
   const previous = new Map(state.workspace.tabs.map(tab => [tab.id, tab]));
   const tabs = snapshot.tabs.map(tab => {
     rememberRevision(tab.id, tab.revision);
     if (keepLocalEdit && tab.id === active.id) {
-      return { ...tab, dirty: active.dirty, revision: active.revision };
+      return { ...tab, dirty: active.dirty, revision: active.revision, isLargeFile: active.isLargeFile };
     }
     const known = previous.get(tab.id);
     if (known && (known.revision > tab.revision || (keepActive && tab.id === prevActiveId))) return known;
@@ -749,6 +751,17 @@ export function applyWorkspace(
   if (dom.statusReadonly) {
     dom.statusReadonly.classList.toggle("hidden", !active.readOnly);
   }
+  renderActivePreview(active, keepLocalEdit);
+  renderExternalChangeBanner();
+
+  if (keepLocalEdit) return false;
+  if (preserveEditorFocus) {
+    focusEditor();
+  }
+  return true;
+}
+
+function renderActivePreview(active, useEditorText) {
   if (dom.statusFileSize) {
     const showSize = Boolean(active.readOnly || active.isLargeFile);
     dom.statusFileSize.classList.toggle("hidden", !showSize);
@@ -772,35 +785,36 @@ export function applyWorkspace(
       dom.preview.textContent = "";
     }
   } else {
-    refreshPreview(keepLocalEdit ? getEditorText() : active.content);
+    refreshPreview(useEditorText ? getEditorText() : active.content);
   }
   renderLargeFileBanner(active);
-  renderExternalChangeBanner();
-
-  if (keepLocalEdit) return false;
-  if (preserveEditorFocus) {
-    focusEditor();
-  }
-  return true;
 }
 
-function syncLocalTabMeta(tabId, dirty, revision, content) {
-  let dirtyChanged = false;
+function syncLocalTabMeta(res, content) {
+  const { tabId, dirty, revision, contentLen } = res;
   const summary = state.workspace.tabs.find((t) => t.id === tabId);
   if (!summary || revision < (tabRevisions.get(tabId) ?? -1)) return;
   rememberRevision(tabId, revision);
-  if (summary.dirty !== dirty) {
-    summary.dirty = dirty;
-    dirtyChanged = true;
-  }
-  if (typeof revision === "number") summary.revision = revision;
-  if (state.workspace.activeTab && state.workspace.activeTab.id === tabId) {
-    if (state.workspace.activeTab.dirty !== dirty) {
-      state.workspace.activeTab.dirty = dirty;
-      dirtyChanged = true;
+  const active = state.workspace.activeTab;
+  const meta = { dirty, revision };
+  if (res.isLargeFile !== undefined) meta.isLargeFile = Boolean(res.isLargeFile);
+  if (contentLen !== undefined) meta.fileSizeBytes = contentLen;
+  const modeChanged = active?.id === tabId && meta.isLargeFile !== undefined &&
+    Boolean(active.isLargeFile) !== meta.isLargeFile;
+  const dirtyChanged = summary.dirty !== dirty || (active?.id === tabId && active.dirty !== dirty);
+  Object.assign(summary, meta);
+  if (active?.id === tabId) {
+    Object.assign(active, meta, { content });
+    if (modeChanged) {
+      clearTimeout(state.previewDebounceTimer);
+      state.previewDebounceTimer = null;
+      state.renderSeq++;
+      applyEditorPerformanceMode(active);
+      if (isActiveTabMarkdown()) {
+        setViewMode(active.isLargeFile ? "edit" : state.preferredViewMode);
+      }
+      renderActivePreview(active, true);
     }
-    if (typeof revision === "number") state.workspace.activeTab.revision = revision;
-    state.workspace.activeTab.content = content;
   }
   if (dirtyChanged) {
     renderTabs();
@@ -828,7 +842,7 @@ async function syncEditorContentNow(targetId, content) {
       }
       const res = await invoke("update_tab_content", { tabId, content });
       seq.syncedEditSeq = Math.max(seq.syncedEditSeq, sentSeq);
-      syncLocalTabMeta(res.tabId, res.dirty, res.revision, content);
+      syncLocalTabMeta(res, content);
       return res;
     });
   state.editFlushPromise = p;
@@ -846,9 +860,11 @@ function hasPendingEdit() {
     editSeq.localEditSeq > editSeq.syncedEditSeq;
 }
 
-async function flushPendingEdit() {
+async function flushPendingEdit({ untilSeq = null } = {}) {
+  const edits = editSeq;
   try {
-    while (hasPendingEdit()) {
+    while (hasPendingEdit() && (untilSeq === null ||
+        (edits === editSeq && edits.syncedEditSeq < untilSeq))) {
       if (state.editFlushPromise) {
         await state.editFlushPromise;
         continue;
@@ -960,22 +976,44 @@ async function handleSelectTab(tabId, { fromSearch = false } = {}) {
 }
 
 function cancelRecoverySnapshot() {
-  if (state.recoveryDebounceTimer) {
-    clearTimeout(state.recoveryDebounceTimer);
-    state.recoveryDebounceTimer = null;
-  }
+  clearTimeout(state.recoveryDebounceTimer);
+  clearInterval(state.recoveryMaxTimer);
+  state.recoveryDebounceTimer = null;
+  state.recoveryMaxTimer = null;
 }
 
 function scheduleRecoverySnapshot(delayMs = 5000) {
+  clearTimeout(state.recoveryDebounceTimer);
+  if (!hasPendingEdit() && !state.workspace.tabs.some(tab => tab.dirty)) {
+    // Still run the short cleanup snapshot to remove obsolete drafts.
+    cancelRecoverySnapshot();
+  } else if (state.recoveryMaxTimer === null) {
+    // Keep the deadline ticking if a failed flush prevents the checkpoint.
+    state.recoveryMaxTimer = setInterval(runRecoverySnapshot, 30000);
+  }
+  state.recoveryDebounceTimer = setTimeout(runRecoverySnapshot, delayMs);
+}
+
+let lastSkippedCount = 0;
+
+async function runRecoverySnapshot() {
+  const deadline = state.recoveryMaxTimer;
+  const targetSeq = editSeq.localEditSeq;
+  if (!(await flushPendingEdit({ untilSeq: targetSeq }))) return;
+  // Shutdown or the other timer may have won while the edit IPC was pending.
+  if (deadline !== state.recoveryMaxTimer || state.recoveryDebounceTimer === null) return;
   cancelRecoverySnapshot();
-  state.recoveryDebounceTimer = setTimeout(async () => {
-    state.recoveryDebounceTimer = null;
-    try {
-      await invoke("save_recovery_snapshot");
-    } catch (err) {
-      console.warn("[leafmark] recovery snapshot failed:", err);
+  if (hasPendingEdit()) scheduleRecoverySnapshot();
+  try {
+    const res = await invoke("save_recovery_snapshot");
+    if (res?.skippedCount > 0 && res.skippedCount !== lastSkippedCount) {
+      setStatusMessage(t("status.recoverySkipped", { count: res.skippedCount }), false);
     }
-  }, delayMs);
+    lastSkippedCount = res?.skippedCount ?? 0;
+  } catch (err) {
+    console.warn("[leafmark] recovery snapshot failed:", err);
+    setStatusMessage(t("status.saveFailed", { err: `recovery.json: ${err}` }), true, 7000);
+  }
 }
 
 async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false, allowRecreateDeleted = false) {
@@ -1003,6 +1041,7 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false, a
       return false;
     }
 
+    if (!(await flushPendingEdit())) return false;
     const prevPath = tabSummary.path;
     const seq = ++workspaceMutationSeq;
     const res = await invoke("save_tab_as", { tabId, path: chosenPath });
@@ -1051,7 +1090,7 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false, a
 // ---------- External File Change Detection (Issue #18) ----------
 
 async function handleReloadTabFromDisk(tabId) {
-  await flushPendingEdit();
+  if (!(await flushPendingEdit())) return;
   try {
     const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("reload_tab_from_disk", { tabId });
@@ -1267,7 +1306,7 @@ export async function handleSaveAll() {
 
 async function handleCloseTab(tabId, { skipFocus = false } = {}) {
   if (batchClosingTabs && !skipFocus) return false;
-  await flushPendingEdit();
+  if (!(await flushPendingEdit())) return false;
   // A failed sync leaves the backend unable to prompt for the latest changes.
   const active = state.workspace.activeTab;
   if (active && !active.readOnly && active.content !== getEditorText()) return false;
@@ -1308,7 +1347,7 @@ async function handleCloseTab(tabId, { skipFocus = false } = {}) {
 
 // ---------- Editor Events ----------
 
-function handleEditorInput() {
+export function handleEditorInput() {
   const active = state.workspace.activeTab;
   const activeId = state.workspace.activeTabId;
   if (activeId == null || active?.readOnly) return;
@@ -1321,11 +1360,8 @@ function handleEditorInput() {
   state.editDebounceTimer = setTimeout(async () => {
     state.editDebounceTimer = null;
     if (state.workspace.activeTabId !== activeId) return;
-    try {
-      await syncEditorContentNow(activeId, getEditorText());
-    } catch (err) {
-      setStatusMessage(t("status.updateFailed", { err }), true);
-    }
+    // Coalesce edits behind the current IPC instead of queuing stale buffers.
+    await flushPendingEdit({ untilSeq: editSeq.localEditSeq });
   }, isLarge ? 500 : 80);
 
   if (!isLarge && isActiveTabMarkdown()) {
@@ -1344,7 +1380,7 @@ function handleEditorInput() {
     }, 250);
   }
 
-  scheduleRecoverySnapshot(5000);
+  scheduleRecoverySnapshot();
 }
 
 
@@ -1558,8 +1594,8 @@ async function setupTauriEvents() {
     if (!event?.payload) return;
     let seq = ++workspaceMutationSeq;
     let snapshot = event.payload;
-    if (state.editDebounceTimer || state.editFlushPromise) {
-      await flushPendingEdit();
+    if (hasPendingEdit()) {
+      if (!(await flushPendingEdit())) return;
       try {
         const refreshSeq = ++workspaceMutationSeq;
         snapshot = await invoke("get_workspace");
