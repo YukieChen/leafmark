@@ -2894,16 +2894,22 @@ async function handleToggleLineEnding() {
 
 // ---------- Multi-File Search & Replace ----------
 
+function getSearchDialogMinTop() {
+  const toolbarBottom = dom.toolbar ? dom.toolbar.getBoundingClientRect().bottom : 0;
+  return Math.max(8, Math.ceil(toolbarBottom) + 6);
+}
+
 function clampSearchDialogPosition(left, top) {
   if (!dom.searchDialog) return { left, top };
   const rect = dom.searchDialog.getBoundingClientRect();
   const width = rect.width || 460;
   const height = rect.height || 180;
+  const minTop = getSearchDialogMinTop();
   const maxLeft = Math.max(8, window.innerWidth - width - 8);
-  const maxTop = Math.max(8, window.innerHeight - height - 8);
+  const maxTop = Math.max(minTop, window.innerHeight - height - 8);
   return {
     left: Math.max(8, Math.min(maxLeft, left)),
-    top: Math.max(8, Math.min(maxTop, top)),
+    top: Math.max(minTop, Math.min(maxTop, top)),
   };
 }
 
@@ -2955,8 +2961,11 @@ function setupSearchDialogDrag() {
   dom.searchDialogHeader.addEventListener("pointercancel", endDrag);
 
   window.addEventListener("resize", () => {
-    if (state.searchDialogPos && state.searchOpen) {
+    if (!state.searchOpen) return;
+    if (state.searchDialogPos) {
       applySearchDialogPosition(state.searchDialogPos);
+    } else if (dom.searchDialog) {
+      dom.searchDialog.style.top = `${getSearchDialogMinTop()}px`;
     }
   });
 }
@@ -2977,6 +2986,8 @@ function openSearchPanel(scope = null, focusTarget = "search") {
 
   if (state.searchDialogPos) {
     applySearchDialogPosition(state.searchDialogPos);
+  } else if (dom.searchDialog) {
+    dom.searchDialog.style.top = `${getSearchDialogMinTop()}px`;
   }
 
   if (scope) {
@@ -3125,6 +3136,8 @@ function renderSearchResults() {
   dom.searchResults.classList.remove("hidden");
   if (state.searchDialogPos) {
     applySearchDialogPosition(state.searchDialogPos);
+  } else if (dom.searchDialog) {
+    dom.searchDialog.style.top = `${getSearchDialogMinTop()}px`;
   }
 
   const activeEl = dom.searchResults.querySelector(".result-item.active");
