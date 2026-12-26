@@ -1,17 +1,24 @@
 //! VS Code Color Theme parser, JSONC stripper, safe `.vsix` (ZIP) loader,
-//! TextMate `tokenColors` resolver, and Leafmark built-in themes.
+//! TextMate `tokenColors` resolver, Leafmark built-in themes, and persistent `ThemeStore`.
 
+use crate::core::paths::resolve_app_data_dir;
+use crate::core::storage::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
 /// Maximum uncompressed size allowed for a single entry inside a `.vsix` archive.
 pub const MAX_VSIX_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 /// Maximum total uncompressed size allowed across all extracted entries of a `.vsix`.
 pub const MAX_VSIX_TOTAL_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum size allowed when importing a local `.vsix` / `.json` theme file.
+const MAX_THEME_FILE_BYTES: u64 = 15 * 1024 * 1024;
+/// Legacy Marketplace Bear Theme ID migrated seamlessly to `"builtin-bear"`.
+const LEGACY_BEAR_THEME_ID: &str = "dahong.theme-bear:bear-theme";
 /// Maximum `include` inheritance depth to guard against pathological chains.
 const MAX_INCLUDE_DEPTH: usize = 8;
 
@@ -99,7 +106,7 @@ pub struct UiPalette {
 pub struct LeafmarkTheme {
     pub id: String,
     pub label: String,
-    /// `"builtin"` | `"marketplace"` | `"file"`
+    /// `"builtin"` | `"file"`
     pub source: String,
     pub extension_id: Option<String>,
     pub is_dark: bool,
@@ -572,6 +579,252 @@ pub fn builtin_dark_theme() -> LeafmarkTheme {
             attribute: TokenStyle::fg("#79c0ff"),
             property: TokenStyle::fg("#79c0ff"),
         },
+    }
+}
+
+pub fn builtin_bear_theme() -> LeafmarkTheme {
+    LeafmarkTheme {
+        id: "builtin-bear".to_string(),
+        label: "Bear Theme".to_string(),
+        source: "builtin".to_string(),
+        extension_id: None,
+        is_dark: true,
+        ui: UiPalette {
+            bg: "#1f2023".to_string(),
+            bg_elevated: "#26282d".to_string(),
+            bg_tab_bar: "#212121".to_string(),
+            bg_tab_active: "#1f2023".to_string(),
+            bg_hover: "#3a3e47".to_string(),
+            border: "#3a3e47".to_string(),
+            fg: "#bcb28d".to_string(),
+            fg_muted: "#bcb28d".to_string(),
+            fg_gutter: "#43474c".to_string(),
+            accent: "#dda52d".to_string(),
+            accent_fg: "#0b1414".to_string(),
+            selection: "#2c5a65".to_string(),
+            match_bg: "#2c5a65".to_string(),
+            match_active_bg: "#dda52d".to_string(),
+            code_bg: "#282b31".to_string(),
+            is_dark: true,
+        },
+        syntax: SyntaxPalette {
+            heading: TokenStyle::styled("#e03c8a", true, false, false),
+            bold: TokenStyle::styled("#58b2dc", true, false, false),
+            italic: TokenStyle::styled("#d0d7de", false, true, false),
+            inline_code: TokenStyle::fg("#e6844f"),
+            code_block: TokenStyle::fg("#bcb28d"),
+            quote: TokenStyle::styled("#707c74", false, true, false),
+            list_marker: TokenStyle::fg("#dda52d"),
+            link: TokenStyle::styled("#58b2dc", false, false, true),
+            link_url: TokenStyle::styled("#58b2dc", false, false, true),
+            punctuation: TokenStyle::fg("#6e7681"),
+            strikethrough: TokenStyle::styled("#707c74", false, true, false),
+            comment: TokenStyle::styled("#707c74", false, true, false),
+            string: TokenStyle::fg("#66a866"),
+            keyword: TokenStyle::fg("#58b2dc"),
+            function: TokenStyle::fg("#58b2dc"),
+            number: TokenStyle::fg("#58b2dc"),
+            type_name: TokenStyle::fg("#58b2dc"),
+            variable: TokenStyle::fg("#e6844f"),
+            operator: TokenStyle::fg("#66a866"),
+            tag: TokenStyle::fg("#e03c8a"),
+            attribute: TokenStyle::fg("#e6844f"),
+            property: TokenStyle::fg("#e6844f"),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallThemeResult {
+    pub installed: Vec<LeafmarkTheme>,
+    pub active_theme: LeafmarkTheme,
+    pub themes: Vec<LeafmarkTheme>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedThemeState {
+    active_theme_id: Option<String>,
+    installed: Vec<LeafmarkTheme>,
+}
+
+/// Persistent manager for built-in and locally imported Leafmark themes.
+pub struct ThemeStore {
+    dir: PathBuf,
+    active_theme_id: String,
+    installed: Vec<LeafmarkTheme>,
+}
+
+impl ThemeStore {
+    pub fn default_dir() -> PathBuf {
+        resolve_app_data_dir().join("themes")
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_in_dir(Self::default_dir())
+    }
+
+    pub fn load_in_dir(dir: PathBuf) -> Self {
+        let state_path = dir.join("themes.json");
+        let persisted = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistedThemeState>(&s).ok())
+            .unwrap_or_default();
+
+        let mut migrated = false;
+        let mut active_theme_id = persisted
+            .active_theme_id
+            .unwrap_or_else(|| "builtin-light".to_string());
+        if active_theme_id == LEGACY_BEAR_THEME_ID {
+            active_theme_id = "builtin-bear".to_string();
+            migrated = true;
+        }
+
+        let orig_installed_len = persisted.installed.len();
+        let installed: Vec<LeafmarkTheme> = persisted
+            .installed
+            .into_iter()
+            .filter(|t| t.source != "builtin" && t.id != LEGACY_BEAR_THEME_ID)
+            .collect();
+        if installed.len() != orig_installed_len {
+            migrated = true;
+        }
+
+        let mut store = Self {
+            dir,
+            active_theme_id,
+            installed,
+        };
+
+        // Ensure active_theme_id always resolves to an existing theme
+        if store.find_theme(&store.active_theme_id).is_none() {
+            store.active_theme_id = "builtin-light".to_string();
+        }
+        if migrated {
+            let _ = store.persist();
+        }
+        store
+    }
+
+    pub fn load_from_dir(dir: PathBuf) -> Self {
+        Self::load_in_dir(dir)
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        let state = PersistedThemeState {
+            active_theme_id: Some(self.active_theme_id.clone()),
+            installed: self.installed.clone(),
+        };
+        let json = serde_json::to_vec_pretty(&state)
+            .map_err(|e| format!("Failed to serialize theme state: {e}"))?;
+
+        let target_path = self.dir.join("themes.json");
+        atomic_write_bytes(&target_path, &json)
+    }
+
+    fn find_theme(&self, theme_id: &str) -> Option<LeafmarkTheme> {
+        match theme_id {
+            "builtin-light" => Some(builtin_light_theme()),
+            "builtin-dark" => Some(builtin_dark_theme()),
+            "builtin-bear" => Some(builtin_bear_theme()),
+            _ => self.installed.iter().find(|t| t.id == theme_id).cloned(),
+        }
+    }
+
+    pub fn list_themes(&self) -> Vec<LeafmarkTheme> {
+        let mut all = Vec::with_capacity(3 + self.installed.len());
+        all.push(builtin_light_theme());
+        all.push(builtin_dark_theme());
+        all.push(builtin_bear_theme());
+        all.extend(self.installed.iter().cloned());
+        all
+    }
+
+    pub fn active_theme(&self) -> LeafmarkTheme {
+        self.find_theme(&self.active_theme_id)
+            .unwrap_or_else(builtin_light_theme)
+    }
+
+    pub fn set_active_theme(&mut self, theme_id: &str) -> Result<LeafmarkTheme, String> {
+        let theme = self
+            .find_theme(theme_id)
+            .ok_or_else(|| format!("找不到主題：{theme_id}"))?;
+        self.active_theme_id = theme.id.clone();
+        self.persist()?;
+        Ok(theme)
+    }
+
+    pub fn install_themes(
+        &mut self,
+        themes: Vec<LeafmarkTheme>,
+        activate_first: bool,
+    ) -> Result<InstallThemeResult, String> {
+        if themes.is_empty() {
+            return Err("沒有可安裝的主題".to_string());
+        }
+        let first_id = themes[0].id.clone();
+        for theme in &themes {
+            if let Some(existing) = self.installed.iter_mut().find(|t| t.id == theme.id) {
+                *existing = theme.clone();
+            } else {
+                self.installed.push(theme.clone());
+            }
+        }
+        if activate_first {
+            self.active_theme_id = first_id;
+        }
+        self.persist()?;
+
+        Ok(InstallThemeResult {
+            installed: themes,
+            active_theme: self.active_theme(),
+            themes: self.list_themes(),
+        })
+    }
+
+    pub fn install_theme_from_file(&mut self, path: &Path) -> Result<InstallThemeResult, String> {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("無法讀取檔案資訊（{}）：{e}", path.display()))?;
+        if meta.len() > MAX_THEME_FILE_BYTES {
+            return Err("主題檔案超過上限（15 MB）".to_string());
+        }
+        let bytes = fs::read(path)
+            .map_err(|e| format!("無法讀取主題檔案（{}）：{e}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let themes = if ext == "vsix" || ext == "zip" {
+            load_themes_from_vsix_bytes(&bytes, "file", None)?
+        } else if ext == "json" || ext == "jsonc" {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Imported Theme");
+            vec![load_theme_from_json_bytes(&bytes, stem, "file", None)?]
+        } else {
+            return Err("不支援的主題格式，請選擇 .vsix 或 .json 檔案".to_string());
+        };
+
+        self.install_themes(themes, true)
+    }
+
+    pub fn delete_theme(&mut self, theme_id: &str) -> Result<LeafmarkTheme, String> {
+        if matches!(theme_id, "builtin-light" | "builtin-dark" | "builtin-bear") {
+            return Err("內建主題無法刪除".to_string());
+        }
+        let before = self.installed.len();
+        self.installed.retain(|t| t.id != theme_id);
+        if self.installed.len() == before {
+            return Err(format!("找不到要刪除的主題：{theme_id}"));
+        }
+        if self.active_theme_id == theme_id {
+            self.active_theme_id = "builtin-light".to_string();
+        }
+        self.persist()?;
+        Ok(self.active_theme())
     }
 }
 
@@ -1593,5 +1846,183 @@ mod tests {
         assert_ne!(theme.ui.accent, "#ffffff1a");
         assert_eq!(theme.ui.accent, "#38bdf8");
         assert!(contrast_ratio(&theme.ui.accent_fg, &theme.ui.accent).unwrap() >= 4.5);
+    }
+
+    #[test]
+    fn builtin_bear_theme_matches_exact_palette_and_accessible_accent() {
+        let bear = builtin_bear_theme();
+        assert_eq!(bear.id, "builtin-bear");
+        assert_eq!(bear.label, "Bear Theme");
+        assert_eq!(bear.source, "builtin");
+        assert_eq!(bear.extension_id, None);
+        assert!(bear.is_dark);
+        assert!(bear.ui.is_dark);
+
+        assert_eq!(bear.ui.bg, "#1f2023");
+        assert_eq!(bear.ui.bg_elevated, "#26282d");
+        assert_eq!(bear.ui.bg_tab_bar, "#212121");
+        assert_eq!(bear.ui.bg_tab_active, "#1f2023");
+        assert_eq!(bear.ui.bg_hover, "#3a3e47");
+        assert_eq!(bear.ui.border, "#3a3e47");
+        assert_eq!(bear.ui.fg, "#bcb28d");
+        assert_eq!(bear.ui.fg_muted, "#bcb28d");
+        assert_eq!(bear.ui.fg_gutter, "#43474c");
+        assert_eq!(bear.ui.accent, "#dda52d");
+        assert_eq!(bear.ui.accent_fg, "#0b1414");
+        assert_eq!(bear.ui.selection, "#2c5a65");
+        assert_eq!(bear.ui.match_bg, "#2c5a65");
+        assert_eq!(bear.ui.match_active_bg, "#dda52d");
+        assert_eq!(bear.ui.code_bg, "#282b31");
+
+        // Ensure UI boundaries and active search match are visually distinct from bg
+        assert_ne!(bear.ui.border, bear.ui.bg);
+        assert_ne!(bear.ui.bg_elevated, bear.ui.bg);
+        assert_ne!(bear.ui.match_active_bg, bear.ui.bg);
+
+        // Ensure WCAG contrast thresholds
+        assert!(
+            contrast_ratio(&bear.ui.fg, &bear.ui.bg).unwrap() >= 4.5,
+            "bear fg vs bg contrast too low"
+        );
+        assert!(
+            contrast_ratio(&bear.ui.accent, &bear.ui.bg_elevated).unwrap() >= 4.5,
+            "bear accent vs bg_elevated contrast too low"
+        );
+        assert!(
+            contrast_ratio(&bear.ui.accent_fg, &bear.ui.accent).unwrap() >= 4.5,
+            "bear accent_fg vs accent contrast too low"
+        );
+        assert!(
+            contrast_ratio(&bear.ui.match_active_bg, &bear.ui.bg).unwrap() >= 3.0,
+            "bear match_active_bg vs bg contrast too low"
+        );
+
+        // Exact syntax colors
+        assert_eq!(bear.syntax.heading, TokenStyle::styled("#e03c8a", true, false, false));
+        assert_eq!(bear.syntax.bold, TokenStyle::styled("#58b2dc", true, false, false));
+        assert_eq!(bear.syntax.italic, TokenStyle::styled("#d0d7de", false, true, false));
+        assert_eq!(bear.syntax.inline_code, TokenStyle::fg("#e6844f"));
+        assert_eq!(bear.syntax.code_block, TokenStyle::fg("#bcb28d"));
+        assert_eq!(bear.syntax.quote, TokenStyle::styled("#707c74", false, true, false));
+        assert_eq!(bear.syntax.list_marker, TokenStyle::fg("#dda52d"));
+        assert_eq!(bear.syntax.link, TokenStyle::styled("#58b2dc", false, false, true));
+        assert_eq!(bear.syntax.link_url, TokenStyle::styled("#58b2dc", false, false, true));
+        assert_eq!(bear.syntax.punctuation, TokenStyle::fg("#6e7681"));
+        assert_eq!(bear.syntax.strikethrough, TokenStyle::styled("#707c74", false, true, false));
+        assert_eq!(bear.syntax.comment, TokenStyle::styled("#707c74", false, true, false));
+        assert_eq!(bear.syntax.string, TokenStyle::fg("#66a866"));
+        assert_eq!(bear.syntax.keyword, TokenStyle::fg("#58b2dc"));
+        assert_eq!(bear.syntax.function, TokenStyle::fg("#58b2dc"));
+        assert_eq!(bear.syntax.number, TokenStyle::fg("#58b2dc"));
+        assert_eq!(bear.syntax.type_name, TokenStyle::fg("#58b2dc"));
+        assert_eq!(bear.syntax.variable, TokenStyle::fg("#e6844f"));
+        assert_eq!(bear.syntax.operator, TokenStyle::fg("#66a866"));
+        assert_eq!(bear.syntax.tag, TokenStyle::fg("#e03c8a"));
+        assert_eq!(bear.syntax.attribute, TokenStyle::fg("#e6844f"));
+        assert_eq!(bear.syntax.property, TokenStyle::fg("#e6844f"));
+    }
+
+    #[test]
+    fn theme_store_lists_three_builtins_migrates_legacy_bear_and_imports_local_files() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("leafmark_theme_store_test_{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default store has 3 built-in themes and cannot delete builtin-bear
+        let mut store = ThemeStore::load_from_dir(dir.clone());
+        let ids: Vec<String> = store.list_themes().into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["builtin-light", "builtin-dark", "builtin-bear"]);
+        assert_eq!(store.active_theme().id, "builtin-light");
+        assert!(store.delete_theme("builtin-light").is_err());
+        assert!(store.delete_theme("builtin-dark").is_err());
+        assert!(store.delete_theme("builtin-bear").is_err());
+
+        // 2. Migrate legacy active_theme_id when NOT in installed
+        std::fs::write(
+            dir.join("themes.json"),
+            r#"{ "active_theme_id": "dahong.theme-bear:bear-theme", "installed": [] }"#,
+        )
+        .unwrap();
+        let migrated_absent = ThemeStore::load_from_dir(dir.clone());
+        assert_eq!(migrated_absent.active_theme().id, "builtin-bear");
+        let persisted_absent: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("themes.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted_absent["active_theme_id"], "builtin-bear");
+
+        // 3. Migrate legacy active_theme_id even when STILL in installed (and persist cleaned state)
+        let mut legacy = builtin_bear_theme();
+        legacy.id = "dahong.theme-bear:bear-theme".to_string();
+        legacy.source = "marketplace".to_string();
+        legacy.extension_id = Some("dahong.theme-bear".to_string());
+        let state_json = serde_json::json!({
+            "active_theme_id": "dahong.theme-bear:bear-theme",
+            "installed": [legacy],
+        });
+        std::fs::write(
+            dir.join("themes.json"),
+            serde_json::to_vec_pretty(&state_json).unwrap(),
+        )
+        .unwrap();
+        let migrated_present = ThemeStore::load_from_dir(dir.clone());
+        assert_eq!(migrated_present.active_theme().id, "builtin-bear");
+        let persisted_present: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("themes.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted_present["active_theme_id"], "builtin-bear");
+        assert_eq!(persisted_present["installed"].as_array().unwrap().len(), 0);
+
+        // 4. Local .json import works
+        let json_path = dir.join("custom-local.json");
+        std::fs::write(
+            &json_path,
+            r##"{ "name": "Custom Local", "type": "dark", "colors": { "editor.background": "#101018" } }"##,
+        )
+        .unwrap();
+        let res = store.install_theme_from_file(&json_path).unwrap();
+        assert_eq!(res.installed.len(), 1);
+        assert_eq!(res.active_theme.label, "Custom Local");
+        assert_eq!(res.active_theme.source, "file");
+        assert_eq!(store.list_themes().len(), 4);
+
+        // 5. Local .vsix import works
+        let pkg = br#"{
+            "publisher": "local",
+            "name": "sample-pack",
+            "contributes": {
+                "themes": [
+                    { "label": "Sample Dark", "uiTheme": "vs-dark", "path": "./themes/sample.json" }
+                ]
+            }
+        }"#;
+        let sample_theme = br##"{ "colors": { "editor.background": "#141414" } }"##;
+        let vsix = make_vsix(&[
+            ("extension/package.json", pkg),
+            ("extension/themes/sample.json", sample_theme),
+        ]);
+        let vsix_path = dir.join("sample-pack.vsix");
+        std::fs::write(&vsix_path, &vsix).unwrap();
+        let vsix_res = store.install_theme_from_file(&vsix_path).unwrap();
+        assert_eq!(vsix_res.installed.len(), 1);
+        assert_eq!(vsix_res.active_theme.id, "local.sample-pack:sample-dark");
+        assert_eq!(vsix_res.active_theme.source, "file");
+        assert_eq!(store.list_themes().len(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cargo_toml_has_no_reqwest_dependency() {
+        let cargo_toml = include_str!("../../Cargo.toml");
+        assert!(
+            !cargo_toml.contains("reqwest"),
+            "Cargo.toml must not depend on reqwest"
+        );
     }
 }

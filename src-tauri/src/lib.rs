@@ -10,10 +10,7 @@ use crate::core::export::{
     ExportStyleStore, ExportStylesSnapshot, PrintDocument,
 };
 use crate::core::markdown::render_markdown_preview_safe;
-use crate::core::marketplace::{
-    download_vsix, search_marketplace_themes as marketplace_search, InstallThemeResult,
-    MarketplaceThemeSummary, ThemeStore,
-};
+use crate::core::theme::{InstallThemeResult, LeafmarkTheme, ThemeStore};
 use crate::core::model::{
     read_disk_fingerprint, CloseTabOutcome, ExternalChange, LineEnding, WorkspaceSnapshot,
     WorkspaceState, READONLY_CHUNK_BYTES, READONLY_FILE_THRESHOLD_BYTES, READ_ONLY_ERROR_MSG,
@@ -32,7 +29,6 @@ use crate::core::storage::{
     save_all_tabs as storage_save_all_tabs, save_tab as storage_save_tab,
     save_tab_as as storage_save_tab_as, FailedSaveEntry, SavedTabEntry, UntitledTabEntry,
 };
-use crate::core::theme::{load_themes_from_vsix_bytes, LeafmarkTheme};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -958,22 +954,6 @@ fn set_active_theme(
 }
 
 #[tauri::command]
-async fn search_marketplace_themes(query: String) -> Result<Vec<MarketplaceThemeSummary>, String> {
-    marketplace_search(&query).await
-}
-
-#[tauri::command]
-async fn install_marketplace_theme(
-    input: String,
-    state: State<'_, AppState>,
-) -> Result<InstallThemeResult, String> {
-    let (ext_id, vsix_bytes) = download_vsix(&input).await?;
-    let parsed = load_themes_from_vsix_bytes(&vsix_bytes, "marketplace", Some(ext_id))?;
-    let mut store = lock_themes(&state)?;
-    store.install_themes(parsed, true)
-}
-
-#[tauri::command]
 fn import_theme_file(
     path: String,
     state: State<'_, AppState>,
@@ -1431,8 +1411,6 @@ pub fn run() {
             list_themes,
             get_active_theme,
             set_active_theme,
-            search_marketplace_themes,
-            install_marketplace_theme,
             import_theme_file,
             pick_theme_file,
             delete_theme,

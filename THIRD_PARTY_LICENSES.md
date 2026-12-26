@@ -49,7 +49,6 @@ THE SOFTWARE.
 | `regex` | 1 | MIT OR Apache-2.0 | 跨檔正規表示式搜尋與取代 |
 | `zip` | 2 | MIT | `.vsix` 主題封裝解壓 |
 | `dirs` | 6 | MIT OR Apache-2.0 | 唯讀目錄 fallback 時取得系統設定目錄 |
-| `reqwest` | 0.12 | MIT OR Apache-2.0 | 選用查詢 VS Code Marketplace 主題 |
 | `tauri-build`（`[build-dependencies]`） | 2 | MIT OR Apache-2.0 | Tauri 編譯期建置腳本支援 |
 
 完整傳遞性相依清單請參閱原始碼中的 `src-tauri/Cargo.lock`。
