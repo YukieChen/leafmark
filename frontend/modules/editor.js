@@ -676,9 +676,24 @@ export function handleAutoCloseBracketInput(view, from, to, text) {
   return true;
 }
 
+const graphemeSegmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+function previousGraphemeStart(state, from) {
+  if (graphemeSegmenter) {
+    const line = state.doc.lineAt(from);
+    if (from === line.from) return from - 1; // Delete the preceding newline.
+    const segment = graphemeSegmenter.segment(line.text).containing(from - line.from - 1);
+    return line.from + segment.index;
+  }
+  const before = state.sliceDoc(Math.max(0, from - 2), from);
+  return from - (before.codePointAt(0) > 0xffff ? 2 : 1);
+}
+
 export function handleAutoCloseBracketBackspace(view) {
+  if (view.state.readOnly || view.composing) return false;
   const { state } = view;
-  if (state.readOnly) return false;
 
   const inPair = ({ empty, from }) => empty && from > 0 &&
     bracketPairs[state.sliceDoc(from - 1, from)] === state.sliceDoc(from, from + 1);
@@ -690,8 +705,7 @@ export function handleAutoCloseBracketBackspace(view) {
     if (!range.empty) return { changes: { from, to }, range: EditorSelection.cursor(from) };
     if (from === 0) return { range };
     const paired = inPair(range);
-    const before = state.sliceDoc(Math.max(0, from - 2), from);
-    const start = from - (before.codePointAt(0) > 0xffff ? 2 : 1);
+    const start = paired ? from - 1 : previousGraphemeStart(state, from);
     return {
       changes: { from: start, to: paired ? from + 1 : from },
       range: EditorSelection.cursor(start),
