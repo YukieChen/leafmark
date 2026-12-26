@@ -41,6 +41,7 @@ const state = {
   },
   viewMode: "split", // "edit" | "split" | "preview"
   preferredViewMode: "split",
+  focusMode: false,
   chunkLoadSeq: 0,
   theme: "light",
   themes: [],
@@ -143,6 +144,8 @@ const dom = {
   miFmtCode: document.getElementById("mi-fmt-code"),
   miFmtLink: document.getElementById("mi-fmt-link"),
   miModeButtons: Array.from(document.querySelectorAll(".menu-item[data-mode]")),
+  miFocusMode: document.getElementById("mi-focus-mode"),
+  btnExitFocus: document.getElementById("btn-exit-focus"),
   miOutline: document.getElementById("mi-outline"),
   miShowToolbar: document.getElementById("mi-show-toolbar"),
   miWordWrap: document.getElementById("mi-word-wrap"),

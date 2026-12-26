@@ -168,7 +168,7 @@ function expectBracketEdit(doc, ranges) {
   expect(view.state.selection.ranges.map(r => [r.anchor, r.head])).toEqual(ranges);
 }
 
-for (const [open, close] of ["()", "[]", "{}"]) {
+for (const [open, close] of ["()", "[]", "{}", "``", '""']) {
   test(`${open} completes at EOF and ${close} skips the existing closer`, () => withTab(() => {
     bracketTab("", [[0]]);
     expect(typeBracket(open)).toBe(true);
@@ -185,11 +185,71 @@ for (const [open, close] of ["()", "[]", "{}"]) {
   }));
 }
 
-test("opening bracket wraps a selection and keeps its contents selected", () => withTab(() => {
-  bracketTab("中文", [[0, 2]]);
-  expect(typeBracket("{")).toBe(true);
-  expectBracketEdit("{中文}", [[1, 3]]);
+for (const [open, close] of ["{}", "``", '""']) {
+  test(`${open} wraps a selection and keeps its contents selected`, () => withTab(() => {
+    bracketTab("中文", [[0, 2]]);
+    expect(typeBracket(open)).toBe(true);
+    expectBracketEdit(open + "中文" + close, [[1, 3]]);
+  }));
+}
+
+test("three backticks form a fence without a fourth backtick", () => withTab(() => {
+  bracketTab("", [[0]]);
+  for (const tick of "```") expect(typeBracket(tick)).toBe(true);
+  expectBracketEdit("```", [[3, 3]]);
+  bracketTab("```", [[2]]);
+  expect(editor.handleAutoCloseBracketBackspace(view)).toBe(false);
 }));
+
+for (const quote of ['"', "`"]) {
+  test(`${quote} inserts literally before an escaped closer`, () => withTab(() => {
+    bracketTab(`${quote}a\\${quote}`, [[3]]);
+    expect(typeBracket(quote)).toBe(true);
+    expectBracketEdit(`${quote}a\\${quote}${quote}`, [[4, 4]]);
+  }));
+
+  test(`${quote} skips the closer after two backslashes`, () => withTab(() => {
+    const doc = `${quote}a\\\\${quote}`;
+    bracketTab(doc, [[4]]);
+    expect(typeBracket(quote)).toBe(true);
+    expectBracketEdit(doc, [[5, 5]]);
+  }));
+
+  test(`${quote} inserts, skips, wraps backwards and pairs in one undo step`, () => withTab(() => {
+    const original = `a ${quote} bc `;
+    const selection = bracketTab(original, [[0], [2], [6, 4], [7]]);
+    expect(typeBracket(quote)).toBe(true);
+    expectBracketEdit(`${quote}a ${quote} ${quote}bc${quote} ${quote}${quote}`,
+      [[1, 1], [4, 4], [8, 6], [11, 11]]);
+    expect(editor.undoEditor()).toBe(true);
+    expectBracketEdit(original, selection.ranges.map(r => [r.anchor, r.head]));
+  }));
+
+  test(`${quote} input and paired deletion respect read-only and composition`, () => withTab(() => {
+    for (const readOnly of [true, false]) {
+      bracketTab(quote + quote, [[1]], { readOnly });
+      const target = readOnly ? view : { ...view, composing: true };
+      const before = target.state;
+      expect(editor.handleAutoCloseBracketInput(target, 1, 1, quote)).toBe(false);
+      expect(editor.handleAutoCloseBracketBackspace(target)).toBe(false);
+      expect(target.state).toBe(before);
+    }
+  }));
+
+  test(`${quote} respects escape parity and ASCII word boundaries`, () => withTab(() => {
+    for (const prefix of ["\\", "\\\\", "\\\\\\", "foo"]) {
+      bracketTab(prefix, [[prefix.length]]);
+      expect(typeBracket(quote)).toBe(true);
+      const pair = prefix === "\\\\" || (prefix === "foo" && quote === "`");
+      expectBracketEdit(prefix + quote.repeat(pair ? 2 : 1), [[prefix.length + 1, prefix.length + 1]]);
+    }
+    for (const suffix of ["a", "Z", "0", "_"]) {
+      bracketTab(suffix, [[0]]);
+      expect(typeBracket(quote)).toBe(true);
+      expectBracketEdit(quote + suffix, [[1, 1]]);
+    }
+  }));
+}
 
 test("mixed opening inserts, wraps backwards and pairs in one undo step", () => withTab(() => {
   const original = "a bc ";

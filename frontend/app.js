@@ -13,6 +13,7 @@ import {
   invoke,
   listen,
   IMAGE_EXT_RE,
+  setMenuItemChecked,
   setStatusMessage,
   formatBytes,
 } from "./modules/state.js";
@@ -356,7 +357,7 @@ function bindTabMenu() {
   window.addEventListener("blur", closeTabMenu);
   window.addEventListener("resize", closeTabMenu);
   menu.addEventListener("keydown", (e) => {
-    if (e.ctrlKey || e.metaKey || e.key === "F3") {
+    if (e.ctrlKey || e.metaKey || e.key === "F3" || e.key === "F11") {
       closeTabMenu();
       return;
     }
@@ -1343,8 +1344,27 @@ function handleEditorInput() {
 
 // ---------- Global Shortcuts & Tauri Events ----------
 
+function setFocusMode(enabled) {
+  state.focusMode = enabled;
+  document.body.classList.toggle("focus-mode", enabled);
+  setMenuItemChecked(dom.miFocusMode, enabled);
+  dom.btnExitFocus.hidden = !enabled;
+  dom.btnExitFocus.setAttribute("aria-pressed", String(enabled));
+  if (document.activeElement === document.body && state.viewMode !== "preview") focusEditor();
+}
+
+function toggleFocusMode() {
+  setFocusMode(!state.focusMode);
+}
+
 function setupShortcuts() {
   document.addEventListener("keydown", (e) => {
+    if (e.key === "F11") {
+      e.preventDefault();
+      closeMenubar();
+      if (!e.repeat) toggleFocusMode();
+      return;
+    }
     if (dom.quickOpen.open) {
       handleQuickKey(e);
       return;
@@ -1483,6 +1503,9 @@ function setupShortcuts() {
     } else if (e.key === "Escape" && state.searchOpen && dom.modalBackdrop.classList.contains("hidden")) {
       e.preventDefault();
       closeSearchPanel();
+    } else if (e.key === "Escape" && state.focusMode && !anyModalOpen && !state.searchOpen && !e.defaultPrevented) {
+      e.preventDefault();
+      setFocusMode(false);
     }
   });
 }
@@ -1599,6 +1622,7 @@ async function setupTauriEvents() {
 function bindUI() {
   bindTabMenu();
   bindMenubar();
+  dom.btnExitFocus.addEventListener("click", () => setFocusMode(false));
 
   dom.btnNew.addEventListener("click", handleNewTab);
   dom.btnAddTab.addEventListener("click", handleNewTab);
@@ -1755,6 +1779,7 @@ function wireModuleHooks() {
     openGotoLineDialog,
     applyMarkdownFormat,
     setViewMode,
+    toggleFocusMode,
     setOutlineOpen,
     setShowToolbar,
     setWordWrap,

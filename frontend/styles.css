@@ -145,6 +145,31 @@ body {
   height: 100vh;
 }
 
+body.focus-mode :is(.menubar, .toolbar, .tab-bar, .status-bar, .outline-pane, .splitter),
+body:not(.focus-mode) #btn-exit-focus {
+  display: none;
+}
+
+#btn-exit-focus {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 10;
+  padding: 6px;
+  line-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg, var(--text));
+  cursor: pointer;
+  opacity: 0.35;
+  transition: opacity 0.12s ease;
+}
+
+#btn-exit-focus:is(:hover, :focus) {
+  opacity: 1;
+}
+
 /* Desktop Menu Bar */
 .menubar {
   display: flex;

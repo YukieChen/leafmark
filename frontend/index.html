@@ -59,6 +59,7 @@
           <button id="mi-mode-edit" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="edit"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modeEdit">Editor Only</span><span class="menu-shortcut"></span></button>
           <button id="mi-mode-split" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true" data-mode="split"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modeSplit">Split Live Preview</span><span class="menu-shortcut"></span></button>
           <button id="mi-mode-preview" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="preview"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modePreview">Preview Only</span><span class="menu-shortcut"></span></button>
+          <button id="mi-focus-mode" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" aria-keyshortcuts="F11"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.focusMode">Focus Mode</span><span class="menu-shortcut">F11</span></button>
           <div class="menu-sep" role="separator"></div>
           <button id="mi-outline" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.outline">Outline Sidebar</span><span class="menu-shortcut"></span></button>
           <button id="mi-folder-sidebar" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.view.folderSidebar">Folder Sidebar</span></button>
@@ -242,6 +243,12 @@
       </div>
     </footer>
   </div>
+
+  <button id="btn-exit-focus" type="button" hidden aria-pressed="false" data-i18n-title="focus.exit" data-i18n-aria-label="focus.exit">
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+      <path d="M2 7h5V2m6 0v5h5M2 13h5v5m6 0v-5h5"/>
+    </svg>
+  </button>
 
   <!-- Floating Draggable Search & Replace Dialog -->
   <section id="search-dialog" class="search-dialog hidden" role="dialog" aria-modal="false" aria-label="Search and Replace" data-i18n-aria-label="search.dialogAria">
