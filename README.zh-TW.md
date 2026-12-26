@@ -16,7 +16,7 @@
 - **即時安全預覽與同步捲動**：以 `pulldown-cmark` 渲染 GFM（表格、任務清單、刪除線），並透過 `ammonia` 嚴格過濾 HTML／XSS（阻斷 `<script>`、`on*` 事件與 `javascript:` URL）。支援雙向行號錨點精準同步捲動（預設開啟，可於頂部選單列「檢視（View）→ 同步捲動」或顯示設定切換並持久化）。
 - **圖片截圖貼上（`Ctrl+V`）與拖放插入**：自動以 magic bytes 驗證格式（PNG / JPEG / GIF / WebP，拒絕 SVG 與未知格式，單張上限 15 MB），存至 `./assets/` 並插入相對路徑 `![](assets/...)`（未存檔頁籤須先存檔）；預覽、列印與 PDF 匯出皆可安全渲染。
 - **離線 CodeMirror 6 編輯器與 Markdown 快捷鍵**：單檔離線打包，支援自動折行第 2 行懸掛縮排 4 空白、固定 `1.` 有序清單延續，以及 `Ctrl+B`（粗體）、`Ctrl+I`（斜體）、``Ctrl+` ``（行內程式碼）、`Ctrl+K`（插入連結）快捷鍵。
-- **主題與語法高亮**：支援匯入 VS Code Marketplace `.vsix` / JSON 主題（例如 Bear Theme）並套用對應語法高亮配色。
+- **主題與語法高亮**：內建 Leafmark Light、Leafmark Dark 與 Bear Theme，並支援本機匯入 VS Code 相容 `.vsix` / `.json` 主題與對應語法高亮配色。
 - **PDF / Word（`.docx`）匯出與列印隔離**：內建多組可自訂 JSON 匯出樣式；支援原生純 Rust 生成 Microsoft Word `.docx`（免安裝 Word／Pandoc，共用樣式、語法高亮與圖片內嵌）以及 PDF 匯出，列印時與編輯器／視窗主題隔離，確保輸出一致。
 - **桌面整合與檔案安全**：支援命令列開檔與單實例（Single Instance）、外部檔案修改／刪除偵測與存檔衝突保護（涵蓋單檔與全部存檔）、近期開啟檔案（15 筆）與可選啟動還原上次頁籤（Session Restore）。
 - **異常崩潰自動草稿備份與重啟復原**：編輯未存草稿會以背景防抖方式原子寫入 `leafmark-data/recovery/recovery.json`（單頁籤上限 20 MB、總上限 50 MB，不阻塞 UI）；若程式異常關閉或斷電，下次啟動自動還原為未存草稿並提示筆數，正常存檔或正常關閉後自動清除。

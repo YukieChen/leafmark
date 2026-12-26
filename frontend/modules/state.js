@@ -205,12 +205,7 @@ const dom = {
   btnCloseThemeModal: document.getElementById("btn-close-theme-modal"),
   btnThemeDone: document.getElementById("btn-theme-done"),
   themeInstalledList: document.getElementById("theme-installed-list"),
-  btnInstallBear: document.getElementById("btn-install-bear"),
-  themeMarketQuery: document.getElementById("theme-market-query"),
-  btnThemeSearch: document.getElementById("btn-theme-search"),
-  btnThemeDirectInstall: document.getElementById("btn-theme-direct-install"),
   themeStatus: document.getElementById("theme-status"),
-  themeMarketResults: document.getElementById("theme-market-results"),
   btnImportThemeFile: document.getElementById("btn-import-theme-file"),
 
   exportModalBackdrop: document.getElementById("export-modal-backdrop"),
