@@ -9,7 +9,12 @@ leafmark 使用以下第三方開源元件。各元件之原始授權條款與�
 - **CodeMirror 6**：`@codemirror/state`、`@codemirror/view`、`@codemirror/commands`、`@codemirror/language`、`@codemirror/lang-markdown` 及語言支援套件
 - **Lezer**：`@lezer/highlight`、`@lezer/markdown` 及相關解析器套件
 
-授權條款：**MIT License**
+預覽另依內容按需載入下列離線元件，均適用下方的 **MIT License**：
+
+- **KaTeX 0.16.47**（`frontend/vendor/katex/`，JavaScript、CSS 與 WOFF2 字型）：Copyright (c) 2013-2020 Khan Academy and other contributors
+- **Mermaid 11.17.2**（`frontend/vendor/mermaid/mermaid.min.js`）：Copyright (c) 2014 - 2022 Knut Sveidqvist
+
+CodeMirror / Lezer 授權條款：**MIT License**
 
 ```text
 MIT License

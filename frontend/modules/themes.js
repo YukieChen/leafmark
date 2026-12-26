@@ -3,6 +3,7 @@ import { t } from "../i18n.js";
 import { state, dom, invoke, safeCssColor } from "./state.js";
 
 let hooks = {
+  onThemeChange: () => {},
   closeDisplayModal: () => {},
   closeExportModal: () => {},
   focusEditor: () => {},
@@ -159,6 +160,7 @@ export function applyLeafmarkTheme(theme) {
   setCssVar("--tok-code-tag", s.tag?.foreground);
   setCssVar("--tok-code-attr", s.attribute?.foreground);
   setCssVar("--tok-code-prop", s.property?.foreground);
+  hooks.onThemeChange();
 }
 
 export function applyTheme(theme) {
@@ -176,6 +178,7 @@ export function applyTheme(theme) {
   } catch {
     // ignore storage errors
   }
+  hooks.onThemeChange();
 }
 
 export async function initTheme() {
