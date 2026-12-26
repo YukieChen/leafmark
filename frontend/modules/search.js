@@ -10,6 +10,7 @@ let hooks = {
   applyWorkspace: () => {},
   updateCursorAndCounts: () => {},
   setViewMode: () => {},
+  scheduleRecoverySnapshot: () => {},
 };
 
 export function initSearch(deps = {}) {
@@ -384,6 +385,7 @@ export async function handleReplaceOne() {
       replacement: dom.replaceInput.value,
     });
     hooks.applyWorkspace(res.workspace);
+    hooks.scheduleRecoverySnapshot?.(300);
     setStatusMessage(t("search.replacedOne", { title: match.tabTitle, line: match.line }));
     await runSearch();
     if (state.searchMatches.length > 0) {
@@ -418,6 +420,7 @@ export async function handleReplaceAll() {
     dom.searchError.classList.add("hidden");
     dom.searchError.textContent = "";
     hooks.applyWorkspace(res.workspace);
+    hooks.scheduleRecoverySnapshot?.(300);
     if (res.totalReplacements === 0) {
       setStatusMessage(t("search.replaceAllNone"));
     } else {

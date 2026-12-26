@@ -23,6 +23,7 @@ use crate::core::prefs::{
     resolve_window_placement, DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore, MonitorRect,
     SessionState, WindowState,
 };
+use crate::core::recovery::RecoveryStore;
 use crate::core::search::{
     replace_all, replace_one, search_workspace, SearchMatch, SearchOptions,
 };
@@ -34,7 +35,7 @@ use crate::core::storage::{
 use crate::core::theme::{load_themes_from_vsix_bytes, LeafmarkTheme};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
@@ -44,6 +45,8 @@ pub struct AppState {
     pub themes: Mutex<ThemeStore>,
     pub export_styles: Mutex<ExportStyleStore>,
     pub display_prefs: Mutex<DisplayPrefsStore>,
+    pub recovery: RecoveryStore,
+    pub recovered_count: AtomicUsize,
     pub window_state: Mutex<Option<WindowState>>,
     pub allow_close: AtomicBool,
     pub restoring_window: AtomicBool,
@@ -60,11 +63,14 @@ impl AppState {
         let data_dir = resolve_app_data_dir();
         let display_prefs = DisplayPrefsStore::load_in_dir(data_dir.clone());
         let initial_window_state = display_prefs.get_window_state();
+        let recovery = RecoveryStore::new(data_dir.clone());
         Self {
             workspace: Mutex::new(WorkspaceState::new()),
             themes: Mutex::new(ThemeStore::load_in_dir(data_dir.join("themes"))),
             export_styles: Mutex::new(ExportStyleStore::load_in_dir(data_dir)),
             display_prefs: Mutex::new(display_prefs),
+            recovery,
+            recovered_count: AtomicUsize::new(0),
             window_state: Mutex::new(initial_window_state),
             allow_close: AtomicBool::new(false),
             restoring_window: AtomicBool::new(false),
@@ -172,6 +178,7 @@ fn persist_session_state(state: &AppState) {
 fn persist_exit_state(state: &AppState) {
     persist_window_state(state);
     persist_session_state(state);
+    let _ = state.recovery.shutdown_and_clear();
 }
 
 fn record_recent_paths(state: &AppState, paths: &[String]) {
@@ -1297,6 +1304,28 @@ async fn export_tab_to_pdf(
     Ok(result_path.to_string_lossy().into_owned())
 }
 
+#[tauri::command]
+async fn save_recovery_snapshot(state: State<'_, AppState>) -> Result<usize, String> {
+    let (generation, entries) = {
+        let ws = lock_workspace(&state)?;
+        let Some(generation) = state.recovery.next_generation() else {
+            return Ok(0);
+        };
+        (generation, RecoveryStore::collect_entries(&ws))
+    };
+    let recovery = state.recovery.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        recovery.write_entries_for_generation(generation, entries)
+    })
+    .await
+    .map_err(|e| format!("Recovery snapshot task failed: {e}"))?
+}
+
+#[tauri::command]
+fn consume_recovered_count(state: State<'_, AppState>) -> usize {
+    state.recovered_count.swap(0, Ordering::AcqRel)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1327,6 +1356,18 @@ pub fn run() {
             let cli_paths = parse_cli_file_args(&args, cwd.as_deref());
             if !cli_paths.is_empty() {
                 let _ = open_paths_and_record_recent(&state, &cli_paths);
+            }
+            if let Some(snapshot) = state.recovery.load() {
+                let mut restored_count = 0usize;
+                if let Ok(mut ws) = state.workspace.lock() {
+                    for entry in &snapshot.entries {
+                        let (_tab_id, restored) = ws.restore_recovery_entry(entry);
+                        if restored {
+                            restored_count += 1;
+                        }
+                    }
+                    state.recovered_count.store(restored_count, Ordering::Release);
+                }
             }
             Ok(())
         })
@@ -1408,6 +1449,8 @@ pub fn run() {
             export_tab_to_docx,
             get_display_prefs,
             save_display_prefs,
+            save_recovery_snapshot,
+            consume_recovered_count,
         ])
         .run(tauri::generate_context!())
         .expect("error while running leafmark");

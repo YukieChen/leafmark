@@ -63,6 +63,7 @@ jobs:
           Copy-Item "LICENSE" -Destination $pkgDir -Force
           Copy-Item "THIRD_PARTY_LICENSES.md" -Destination $pkgDir -Force
           Copy-Item "README.md" -Destination $pkgDir -Force
+          Copy-Item "README.zh-TW.md" -Destination $pkgDir -Force
 
           $zipOut = "dist/leafmark-$tag-windows-x64-portable.zip"
           Compress-Archive -Path $pkgDir -DestinationPath $zipOut -Force
@@ -137,7 +138,7 @@ jobs:
           mkdir -p "$PKG_DIR"
           cp src-tauri/target/release/leafmark "${PKG_DIR}/leafmark"
           chmod +x "${PKG_DIR}/leafmark"
-          cp LICENSE THIRD_PARTY_LICENSES.md README.md "$PKG_DIR/"
+          cp LICENSE THIRD_PARTY_LICENSES.md README.md README.zh-TW.md "$PKG_DIR/"
 
           tar -C "$STAGE_ROOT" -czf "dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
           rm -rf "$STAGE_ROOT"

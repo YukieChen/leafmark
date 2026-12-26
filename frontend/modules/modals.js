@@ -41,6 +41,7 @@ let hooks = {
   populateExportStyleSelect: () => {},
   refreshPreview: () => {},
   updateSearchDialogPosition: () => {},
+  scheduleRecoverySnapshot: () => {},
 };
 
 export function initModals(deps = {}) {
@@ -575,6 +576,7 @@ export async function handleToggleLineEnding() {
       lineEnding: nextEol,
     });
     hooks.applyWorkspace(snapshot, { preserveEditorFocus: true });
+    hooks.scheduleRecoverySnapshot?.(300);
     setStatusMessage(t("status.eolChanged", { eol: nextEol }));
   } catch (err) {
     setStatusMessage(t("status.eolChangeFailed", { err }), true);

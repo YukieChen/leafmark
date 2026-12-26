@@ -537,6 +537,7 @@ async function handleUndo() {
     await flushPendingEdit();
     const res = await invoke("undo_tab", { tabId: activeId });
     applyWorkspace(res.workspace, { preserveEditorFocus: true });
+    scheduleRecoverySnapshot(300);
     if (res.changed && state.searchOpen) {
       await runSearch();
     }
@@ -562,6 +563,7 @@ async function handleRedo() {
     await flushPendingEdit();
     const res = await invoke("redo_tab", { tabId: activeId });
     applyWorkspace(res.workspace, { preserveEditorFocus: true });
+    scheduleRecoverySnapshot(300);
     if (res.changed && state.searchOpen) {
       await runSearch();
     }
@@ -637,6 +639,25 @@ async function handleSelectTab(tabId) {
   }
 }
 
+function cancelRecoverySnapshot() {
+  if (state.recoveryDebounceTimer) {
+    clearTimeout(state.recoveryDebounceTimer);
+    state.recoveryDebounceTimer = null;
+  }
+}
+
+function scheduleRecoverySnapshot(delayMs = 5000) {
+  cancelRecoverySnapshot();
+  state.recoveryDebounceTimer = setTimeout(async () => {
+    state.recoveryDebounceTimer = null;
+    try {
+      await invoke("save_recovery_snapshot");
+    } catch (err) {
+      console.warn("[leafmark] recovery snapshot failed:", err);
+    }
+  }, delayMs);
+}
+
 async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
   await flushPendingEdit();
   const tabSummary = state.workspace.tabs.find((t) => t.id === tabId);
@@ -648,6 +669,7 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
       state.externalChanges.delete(tabId);
       applyWorkspace(res.workspace);
       setStatusMessage(t("status.saved", { path: res.path }));
+      scheduleRecoverySnapshot(300);
       return true;
     }
 
@@ -664,6 +686,7 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
     state.externalChanges.delete(tabId);
     applyWorkspace(res.workspace);
     setStatusMessage(t("status.savedAs", { path: res.path }));
+    scheduleRecoverySnapshot(300);
     return true;
   } catch (err) {
     const msg = String(err);
@@ -705,6 +728,7 @@ async function handleReloadTabFromDisk(tabId) {
     const snapshot = await invoke("reload_tab_from_disk", { tabId });
     state.externalChanges.delete(tabId);
     applyWorkspace(snapshot, { preserveEditorFocus: true });
+    scheduleRecoverySnapshot(300);
     setStatusMessage(t("status.reloadedFromDisk"));
     if (state.searchOpen) {
       runSearch();
@@ -844,6 +868,7 @@ async function handleSaveAll() {
     }
     applyWorkspace(res.workspace);
     renderExternalChangeBanner();
+    scheduleRecoverySnapshot(300);
 
     const conflictEntries = (res.failed || []).filter((f) =>
       String(f.error || "").includes("EXTERNAL_CONFLICT")
@@ -918,6 +943,7 @@ async function handleCloseTab(tabId) {
       state.externalChanges.delete(tabId);
       applyWorkspace(res.workspace, { preserveEditorFocus: true });
       renderExternalChangeBanner();
+      scheduleRecoverySnapshot(300);
       if (state.searchOpen) runSearch();
       return;
     }
@@ -938,6 +964,7 @@ async function handleCloseTab(tabId) {
         state.externalChanges.delete(tabId);
         applyWorkspace(forced.workspace, { preserveEditorFocus: true });
         renderExternalChangeBanner();
+        scheduleRecoverySnapshot(300);
         if (state.searchOpen) runSearch();
       } else if (choice === "save") {
         const ok = await saveTabById(tabId, false);
@@ -946,6 +973,7 @@ async function handleCloseTab(tabId) {
           state.externalChanges.delete(tabId);
           applyWorkspace(closed.workspace, { preserveEditorFocus: true });
           renderExternalChangeBanner();
+          scheduleRecoverySnapshot(300);
           if (state.searchOpen) runSearch();
         }
       }
@@ -994,6 +1022,8 @@ function handleEditorInput() {
       runSearch();
     }, 250);
   }
+
+  scheduleRecoverySnapshot(5000);
 }
 
 
@@ -1183,6 +1213,7 @@ async function setupTauriEvents() {
         applyWorkspace(latest);
         dirtyTitles = latest.tabs.filter((t) => t.dirty).map((t) => t.title);
         if (dirtyTitles.length === 0) {
+          cancelRecoverySnapshot();
           await invoke("confirm_close_window");
           return;
         }
@@ -1202,6 +1233,7 @@ async function setupTauriEvents() {
       });
 
       if (choice === "discard") {
+        cancelRecoverySnapshot();
         await invoke("confirm_close_window");
       } else if (choice === "save_all") {
         const report = await handleSaveAll();
@@ -1209,6 +1241,7 @@ async function setupTauriEvents() {
           const latest = await invoke("get_workspace");
           const remainingDirty = latest.tabs.filter((t) => t.dirty);
           if (remainingDirty.length === 0) {
+            cancelRecoverySnapshot();
             await invoke("confirm_close_window");
           }
         }
@@ -1280,7 +1313,10 @@ function bindUI() {
   // Prevent default browser file drop navigation
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("drop", (e) => e.preventDefault());
-  window.addEventListener("beforeunload", () => flushDisplayPrefsSave());
+  window.addEventListener("beforeunload", () => {
+    cancelRecoverySnapshot();
+    flushDisplayPrefsSave();
+  });
 }
 
 function wireModuleHooks() {
@@ -1307,6 +1343,7 @@ function wireModuleHooks() {
     applyWorkspace,
     updateCursorAndCounts,
     setViewMode,
+    scheduleRecoverySnapshot,
   });
   initModals({
     getEditorView,
@@ -1330,6 +1367,7 @@ function wireModuleHooks() {
     populateExportStyleSelect,
     refreshPreview,
     updateSearchDialogPosition,
+    scheduleRecoverySnapshot,
   });
   initMenubar({
     openFilePaths,
@@ -1387,6 +1425,10 @@ async function bootstrap() {
   try {
     const snapshot = await invoke("get_workspace");
     applyWorkspace(snapshot, { preserveEditorFocus: true });
+    const recovered = await invoke("consume_recovered_count");
+    if (recovered > 0) {
+      setStatusMessage(t("status.recoveredDrafts", { count: recovered }), false, 7000);
+    }
   } catch (err) {
     setStatusMessage(t("status.initFailed", { err }), true, 0);
   }

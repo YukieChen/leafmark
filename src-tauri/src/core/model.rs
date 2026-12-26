@@ -651,6 +651,115 @@ impl WorkspaceState {
         id
     }
 
+    fn restore_as_untitled_draft(&mut self, content: String, line_ending: LineEnding) -> u64 {
+        let target_id = if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
+            self.tabs[0].id
+        } else {
+            self.new_tab().id
+        };
+
+        if let Some(tab) = self.tab_mut(target_id) {
+            tab.content = content;
+            tab.line_ending = line_ending;
+            tab.revision += 1;
+        }
+        self.active_tab_id = Some(target_id);
+        target_id
+    }
+
+    /// Restore a crash-recovery draft entry into the workspace while preserving
+    /// original saved hashes and disk fingerprints so the tab stays dirty and safe to save.
+    /// Returns `(tab_id, restored)`.
+    pub fn restore_recovery_entry(
+        &mut self,
+        entry: &crate::core::recovery::RecoveryEntry,
+    ) -> (u64, bool) {
+        let normalized_content = entry.content.replace("\r\n", "\n").replace('\r', "\n");
+
+        if let Some(ref raw_path) = entry.path {
+            let target_path = PathBuf::from(raw_path);
+            if let Some(existing_id) = self.find_tab_by_path(&target_path) {
+                let is_read_only = self
+                    .tab(existing_id)
+                    .map(|t| t.read_only)
+                    .unwrap_or(false);
+                if is_read_only {
+                    let draft_id =
+                        self.restore_as_untitled_draft(normalized_content, entry.line_ending);
+                    return (draft_id, true);
+                }
+                if let Some(tab) = self.tab_mut(existing_id) {
+                    let changed =
+                        tab.content != normalized_content || tab.line_ending != entry.line_ending;
+                    tab.content = normalized_content;
+                    tab.line_ending = entry.line_ending;
+                    if changed {
+                        tab.revision += 1;
+                    }
+                }
+                self.active_tab_id = Some(existing_id);
+                return (existing_id, true);
+            }
+
+            let clean_path = normalize_path(&target_path);
+            let id = self.alloc_id();
+            let loaded_from_disk = std::fs::metadata(&clean_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= READONLY_FILE_THRESHOLD_BYTES)
+                .and_then(|_| crate::core::storage::read_utf8_file(&clean_path).ok());
+
+            let mut restored_tab = match loaded_from_disk {
+                Some(loaded) => DocumentTab::from_loaded(
+                    id,
+                    loaded.path,
+                    loaded.content,
+                    loaded.line_ending,
+                ),
+                None => {
+                    // If a file still exists on disk (e.g. > 20 MiB or non-UTF-8),
+                    // set a sentinel fingerprint so saving forces external conflict confirmation.
+                    let sentinel_fp = read_disk_fingerprint(&clean_path).map(|_| DiskFingerprint {
+                        modified_ms: Some(0),
+                        len: u64::MAX,
+                    });
+                    DocumentTab {
+                        id,
+                        path: Some(clean_path.clone()),
+                        title: extract_title(&clean_path),
+                        content: String::new(),
+                        saved_content_hash: hash_content(""),
+                        line_ending: LineEnding::Lf,
+                        saved_line_ending: LineEnding::Lf,
+                        disk_fingerprint: sentinel_fp,
+                        disk_deleted_dismissed: false,
+                        read_only: false,
+                        file_size_bytes: normalized_content.len() as u64,
+                        chunk_index: 0,
+                        chunk_count: 1,
+                        revision: 0,
+                        undo_stack: VecDeque::new(),
+                        undo_bytes: 0,
+                        redo_stack: VecDeque::new(),
+                    }
+                }
+            };
+            restored_tab.content = normalized_content;
+            restored_tab.line_ending = entry.line_ending;
+            restored_tab.revision += 1;
+
+            if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
+                self.tabs[0] = restored_tab;
+            } else {
+                self.tabs.push(restored_tab);
+            }
+            self.active_tab_id = Some(id);
+            return (id, true);
+        }
+
+        let target_id = self.restore_as_untitled_draft(normalized_content, entry.line_ending);
+        (target_id, true)
+    }
+
     pub fn set_active_tab(&mut self, tab_id: u64) -> Result<(), String> {
         if self.tabs.iter().any(|t| t.id == tab_id) {
             self.active_tab_id = Some(tab_id);

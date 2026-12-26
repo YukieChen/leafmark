@@ -77,6 +77,7 @@ const state = {
   editDebounceTimer: null,
   previewDebounceTimer: null,
   searchDebounceTimer: null,
+  recoveryDebounceTimer: null,
   statusClearTimer: null,
   renderSeq: 0,
   externalChanges: new Map(),
