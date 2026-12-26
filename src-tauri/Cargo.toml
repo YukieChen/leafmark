@@ -1,6 +1,6 @@
 [package]
 name = "leafmark"
-version = "0.3.0"
+version = "0.4.0"
 description = "Lightweight cross-platform multi-tab Markdown editor"
 authors = ["YukieChen"]
 license = "MIT"
