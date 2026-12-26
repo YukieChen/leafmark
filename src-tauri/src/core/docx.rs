@@ -22,7 +22,8 @@ const EMU_PER_TWIP: u64 = 635;
 const EMU_PER_PX_96DPI: u64 = 9525;
 const FALLBACK_IMG_W_PX: u32 = 480;
 const FALLBACK_IMG_H_PX: u32 = 320;
-const MAX_LIST_LEVEL: u8 = 2;
+const MAX_LIST_LEVEL: usize = 8;
+const FIRST_CUSTOM_NUM_ID: usize = 3;
 const MAX_DOCX_TOTAL_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_BODY_FONT: &str = "Microsoft JhengHei";
 const DEFAULT_CODE_FONT: &str = "Consolas";
@@ -44,7 +45,7 @@ pub fn build_docx_bytes(
     let root_rels_xml = build_root_rels_xml();
     let doc_rels_xml = builder.build_document_rels_xml();
     let styles_xml = build_styles_xml(&validated, &body_font);
-    let numbering_xml = build_numbering_xml();
+    let numbering_xml = build_numbering_xml(&builder.list_starts);
     let document_xml = builder.build_document_xml();
 
     let mut buf = Cursor::new(Vec::new());
@@ -327,7 +328,8 @@ struct RunStyle {
 
 #[derive(Clone, Copy)]
 struct ListState {
-    num_id: u8, // 1 = unordered, 2 = ordered
+    num_id: usize,
+    ilvl: usize,
 }
 
 struct DocxBuilder<'a> {
@@ -350,7 +352,7 @@ struct DocxBuilder<'a> {
     in_paragraph: bool,
     para_buf: String,
     para_style_id: Option<&'static str>,
-    para_list: Option<(u8, u8)>, // (num_id, ilvl)
+    para_list: Option<ListState>,
     para_align: Option<Alignment>,
     pending_task_prefix: Option<&'static str>,
 
@@ -358,6 +360,7 @@ struct DocxBuilder<'a> {
     blockquote_depth: usize,
     blockquote_alert_stack: Vec<Option<AlertKind>>,
     list_stack: Vec<ListState>,
+    list_starts: Vec<(usize, u64)>, // (level, start) in custom numId order
 
     // Footnote state
     footnote_numbers: HashMap<String, usize>,
@@ -425,6 +428,7 @@ impl<'a> DocxBuilder<'a> {
             blockquote_depth: 0,
             blockquote_alert_stack: Vec::new(),
             list_stack: Vec::new(),
+            list_starts: Vec::new(),
             footnote_numbers: HashMap::new(),
             footnote_defs: Vec::new(),
             footnote_save_stack: Vec::new(),
@@ -773,17 +777,22 @@ impl<'a> DocxBuilder<'a> {
                 if self.in_paragraph {
                     self.flush_paragraph();
                 }
-                let num_id = if first_num.is_some() { 2 } else { 1 };
-                self.list_stack.push(ListState { num_id });
+                let ilvl = self.list_stack.len().min(MAX_LIST_LEVEL);
+                let num_id = match first_num {
+                    None => 1,
+                    Some(start) => {
+                        let id = FIRST_CUSTOM_NUM_ID + self.list_starts.len();
+                        self.list_starts.push((ilvl, start.clamp(1, i32::MAX as u64)));
+                        id
+                    }
+                };
+                self.list_stack.push(ListState { num_id, ilvl });
             }
             Tag::Item => {
                 if self.in_paragraph {
                     self.flush_paragraph();
                 }
-                if let Some(last) = self.list_stack.last() {
-                    let ilvl = (self.list_stack.len().saturating_sub(1) as u8).min(MAX_LIST_LEVEL);
-                    self.para_list = Some((last.num_id, ilvl));
-                }
+                self.para_list = self.list_stack.last().copied();
             }
             Tag::CodeBlock(kind) => {
                 if self.in_paragraph {
@@ -1016,7 +1025,7 @@ impl<'a> DocxBuilder<'a> {
     fn begin_paragraph(
         &mut self,
         style_id: Option<&'static str>,
-        list: Option<(u8, u8)>,
+        list: Option<ListState>,
         align: Option<Alignment>,
     ) {
         self.in_paragraph = true;
@@ -1123,7 +1132,7 @@ impl<'a> DocxBuilder<'a> {
         if let Some(sid) = style_id {
             ppr.push_str(&format!(r#"<w:pStyle w:val="{sid}"/>"#));
         }
-        if let Some((num_id, ilvl)) = list {
+        if let Some(ListState { num_id, ilvl }) = list {
             ppr.push_str(&format!(
                 r#"<w:numPr><w:ilvl w:val="{ilvl}"/><w:numId w:val="{num_id}"/></w:numPr>"#
             ));
@@ -1496,59 +1505,41 @@ fn build_styles_xml(style: &ExportStyle, body_font: &str) -> String {
     )
 }
 
-fn build_numbering_xml() -> &'static str {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn build_numbering_xml(starts: &[(usize, u64)]) -> String {
+    let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:abstractNum w:abstractNumId="0">
-    <w:lvl w:ilvl="0">
+"#);
+    for abstract_id in 0..=1 {
+        xml.push_str(&format!(r#"<w:abstractNum w:abstractNumId="{abstract_id}">"#));
+        for ilvl in 0..=MAX_LIST_LEVEL {
+            let (fmt, text) = if abstract_id == 0 {
+                ("bullet", ["•", "◦", "▪"][ilvl % 3].to_owned())
+            } else {
+                (["decimal", "lowerLetter", "lowerRoman"][ilvl % 3], format!("%{}.", ilvl + 1))
+            };
+            let left = 720 * (ilvl + 1);
+            xml.push_str(&format!(r#"
+    <w:lvl w:ilvl="{ilvl}">
       <w:start w:val="1"/>
-      <w:numFmt w:val="bullet"/>
-      <w:lvlText w:val="•"/>
+      <w:numFmt w:val="{fmt}"/>
+      <w:lvlText w:val="{text}"/>
       <w:lvlJc w:val="left"/>
-      <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
-    </w:lvl>
-    <w:lvl w:ilvl="1">
-      <w:start w:val="1"/>
-      <w:numFmt w:val="bullet"/>
-      <w:lvlText w:val="◦"/>
-      <w:lvlJc w:val="left"/>
-      <w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr>
-    </w:lvl>
-    <w:lvl w:ilvl="2">
-      <w:start w:val="1"/>
-      <w:numFmt w:val="bullet"/>
-      <w:lvlText w:val="▪"/>
-      <w:lvlJc w:val="left"/>
-      <w:pPr><w:ind w:left="2160" w:hanging="360"/></w:pPr>
-    </w:lvl>
-  </w:abstractNum>
-  <w:abstractNum w:abstractNumId="1">
-    <w:lvl w:ilvl="0">
-      <w:start w:val="1"/>
-      <w:numFmt w:val="decimal"/>
-      <w:lvlText w:val="%1."/>
-      <w:lvlJc w:val="left"/>
-      <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
-    </w:lvl>
-    <w:lvl w:ilvl="1">
-      <w:start w:val="1"/>
-      <w:numFmt w:val="lowerLetter"/>
-      <w:lvlText w:val="%2."/>
-      <w:lvlJc w:val="left"/>
-      <w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr>
-    </w:lvl>
-    <w:lvl w:ilvl="2">
-      <w:start w:val="1"/>
-      <w:numFmt w:val="lowerRoman"/>
-      <w:lvlText w:val="%3."/>
-      <w:lvlJc w:val="left"/>
-      <w:pPr><w:ind w:left="2160" w:hanging="360"/></w:pPr>
-    </w:lvl>
-  </w:abstractNum>
+      <w:pPr><w:ind w:left="{left}" w:hanging="360"/></w:pPr>
+    </w:lvl>"#));
+        }
+        xml.push_str("</w:abstractNum>\n");
+    }
+    xml.push_str(r#"
   <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
-  <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
-</w:numbering>
-"#
+"#);
+    for (index, (ilvl, start)) in starts.iter().enumerate() {
+        let id = FIRST_CUSTOM_NUM_ID + index;
+        xml.push_str(&format!(
+            r#"<w:num w:numId="{id}"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="{ilvl}"><w:startOverride w:val="{start}"/></w:lvlOverride></w:num>"#
+        ));
+    }
+    xml.push_str("</w:numbering>\n");
+    xml
 }
 
 #[cfg(test)]
@@ -1595,6 +1586,74 @@ mod tests {
         let mut s = String::new();
         entry.read_to_string(&mut s).expect("read zip text");
         s
+    }
+
+    fn list_xml(markdown: &str) -> (String, String) {
+        let bytes = build_docx_bytes(markdown, &default_screen_color_style(), None).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        (
+            read_zip_text(&mut archive, "word/numbering.xml"),
+            read_zip_text(&mut archive, "word/document.xml"),
+        )
+    }
+
+    #[test]
+    fn ordered_start_applies_to_both_items() {
+        let (nums, doc) = list_xml("7. Step seven\n8. Step eight");
+        assert!(nums.contains(concat!(
+            r#"<w:num w:numId="3"><w:abstractNumId w:val="1"/>"#,
+            r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="7"/></w:lvlOverride>"#
+        )));
+        assert_eq!(doc.matches(r#"<w:ilvl w:val="0"/><w:numId w:val="3"/>"#).count(), 2);
+    }
+
+    #[test]
+    fn nested_ordered_start_restores_outer_numbering() {
+        let (nums, doc) = list_xml("7. Outer\n\n   3. Inner\n\n8. Next");
+        for (id, level, start) in [(3, 0, 7), (4, 1, 3)] {
+            assert!(nums.contains(&format!(
+                r#"<w:num w:numId="{id}"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/></w:lvlOverride>"#
+            )));
+        }
+        let outer = r#"<w:ilvl w:val="0"/><w:numId w:val="3"/>"#;
+        let inner = r#"<w:ilvl w:val="1"/><w:numId w:val="4"/>"#;
+        let (before, after) = doc.split_once(inner).expect("nested numbering");
+        assert!(before.contains(outer) && after.contains(outer));
+    }
+
+    #[test]
+    fn sibling_ordered_lists_restart_without_resetting_the_parent() {
+        let (nums, doc) = list_xml(
+            "7. First group\n   1. Alpha\n   2. Beta\n8. Second group\n   1. Gamma",
+        );
+        let mut paragraphs = doc.split("<w:p>").skip(1);
+        for (text, level, id) in [
+            ("First group", 0, 3),
+            ("Alpha", 1, 4),
+            ("Beta", 1, 4),
+            ("Second group", 0, 3),
+            ("Gamma", 1, 5),
+        ] {
+            let paragraph = paragraphs.next().expect(text);
+            assert!(paragraph.contains(text));
+            assert!(
+                paragraph.contains(&format!(r#"<w:ilvl w:val="{level}"/><w:numId w:val="{id}"/>"#)),
+                "{text}: {paragraph}"
+            );
+        }
+        for (id, level, start) in [(3, 0, 7), (4, 1, 1), (5, 1, 1)] {
+            assert!(nums.contains(&format!(
+                r#"<w:num w:numId="{id}"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/></w:lvlOverride>"#
+            )));
+        }
+    }
+
+    #[test]
+    fn deep_zero_start_uses_last_defined_level_and_positive_start() {
+        let (nums, doc) = list_xml(&format!("{}0. Deep", "- ".repeat(10)));
+        assert!(nums.contains(r#"<w:lvlText w:val="%9."/>"#));
+        assert!(nums.contains(r#"<w:lvlOverride w:ilvl="8"><w:startOverride w:val="1"/></w:lvlOverride>"#));
+        assert!(doc.contains(r#"<w:ilvl w:val="8"/><w:numId w:val="3"/>"#));
     }
 
     #[test]

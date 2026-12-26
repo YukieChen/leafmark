@@ -55,6 +55,7 @@ import {
   setupSplitter,
   applyMarkdownFormat,
 } from "./modules/editor.js";
+import { didChangeDirectory, hasRelativeLocalImage } from "./modules/save-as-hint.js";
 import {
   initSearch,
   updateFolderScope,
@@ -1002,11 +1003,17 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false, a
       return false;
     }
 
+    const prevPath = tabSummary.path;
     const seq = ++workspaceMutationSeq;
     const res = await invoke("save_tab_as", { tabId, path: chosenPath });
     state.externalChanges.delete(tabId);
     applyWorkspace(res.workspace, { seq });
-    setStatusMessage(t("status.savedAs", { path: res.path }));
+    const savedTab = res.workspace.activeTab;
+    if (didChangeDirectory(prevPath, res.path) && savedTab?.id === tabId && hasRelativeLocalImage(savedTab.content)) {
+      setStatusMessage(t("status.saveAsRelativeAssetsHint"), false);
+    } else {
+      setStatusMessage(t("status.savedAs", { path: res.path }));
+    }
     scheduleRecoverySnapshot(300);
     return true;
   } catch (err) {
