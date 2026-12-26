@@ -611,7 +611,7 @@ export async function handleToggleLineEnding() {
     setStatusMessage(t("largeFile.readOnlyNoEol"), true, 3500);
     return;
   }
-  await hooks.flushPendingEdit();
+  if (!(await hooks.flushPendingEdit())) return;
   const nextEol = active.lineEnding === "CRLF" ? "LF" : "CRLF";
   try {
     const seq = hooks.beginWorkspaceMutation();

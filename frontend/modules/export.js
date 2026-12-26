@@ -288,7 +288,7 @@ export async function openExportModal(preferredFormat = "pdf") {
   if (state.displayModalOpen) {
     hooks.closeDisplayModal();
   }
-  await hooks.flushPendingEdit();
+  if (!(await hooks.flushPendingEdit())) return;
   if (state.workspace.activeTabId == null) {
     setStatusMessage(t("export.openTabFirst"), true);
     return;
@@ -394,7 +394,7 @@ export async function handlePrintDocument(styleId = null) {
     }
     return;
   }
-  await hooks.flushPendingEdit();
+  if (!(await hooks.flushPendingEdit())) return;
   const activeId = state.workspace.activeTabId;
   if (activeId == null) {
     setStatusMessage(t("export.noPrintableTab"), true);
@@ -428,7 +428,7 @@ export async function handlePrintDocument(styleId = null) {
 }
 
 export async function handleExportTabToHtml() {
-  await hooks.flushPendingEdit();
+  if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
   const styleId = state.activeExportStyleId || "default";
@@ -454,7 +454,7 @@ export async function handleExportTabToHtml() {
 }
 
 export async function handleExportTabToDocx() {
-  await hooks.flushPendingEdit();
+  if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
   const styleId = state.activeExportStyleId || "default";
@@ -480,7 +480,7 @@ export async function handleExportTabToDocx() {
 }
 
 export async function handleExportTabToPdf() {
-  await hooks.flushPendingEdit();
+  if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
   const styleId = state.activeExportStyleId || "default";

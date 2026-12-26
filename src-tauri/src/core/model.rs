@@ -184,6 +184,7 @@ pub struct ExternalChange {
 #[derive(Debug, Clone)]
 pub struct DocumentTab {
     pub id: u64,
+    pub recovery_id: String,
     pub path: Option<PathBuf>,
     pub title: String,
     pub content: String,
@@ -199,12 +200,22 @@ pub struct DocumentTab {
     pub revision: u64,
 }
 
+fn new_recovery_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{}-{nanos}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 impl DocumentTab {
     pub fn new_untitled(id: u64, untitled_index: u64) -> Self {
         let content = String::new();
         let saved_content_hash = hash_content(&content);
         Self {
             id,
+            recovery_id: new_recovery_id(),
             path: None,
             title: format!("Untitled-{untitled_index}"),
             content,
@@ -247,6 +258,7 @@ impl DocumentTab {
             .unwrap_or(normalized_content.len() as u64);
         Self {
             id,
+            recovery_id: new_recovery_id(),
             path: Some(clean_path),
             title,
             content: normalized_content,
@@ -323,6 +335,7 @@ impl DocumentTab {
             self.title = extract_title(&clean);
             self.path = Some(clean);
         }
+        self.recovery_id = new_recovery_id();
         self.saved_content_hash = hash_content(&self.content);
         self.saved_line_ending = self.line_ending;
         self.disk_fingerprint = self.path.as_deref().and_then(read_disk_fingerprint);
@@ -592,7 +605,11 @@ impl WorkspaceState {
         id
     }
 
-    fn restore_as_untitled_draft(&mut self, content: String, line_ending: LineEnding) -> u64 {
+    fn restore_as_untitled_draft(
+        &mut self,
+        content: String,
+        entry: &crate::core::recovery::RecoveryEntry,
+    ) -> u64 {
         let target_id = if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
             self.tabs[0].id
         } else {
@@ -600,8 +617,11 @@ impl WorkspaceState {
         };
 
         if let Some(tab) = self.tab_mut(target_id) {
+            if let Some(id) = &entry.recovery_id {
+                tab.recovery_id.clone_from(id);
+            }
             tab.content = content;
-            tab.line_ending = line_ending;
+            tab.line_ending = entry.line_ending;
             tab.revision += 1;
         }
         self.active_tab_id = Some(target_id);
@@ -616,6 +636,23 @@ impl WorkspaceState {
         entry: &crate::core::recovery::RecoveryEntry,
     ) -> (u64, bool) {
         let normalized_content = entry.content.replace("\r\n", "\n").replace('\r', "\n");
+        let restore_baseline = |tab: &mut DocumentTab| {
+            if let Some(id) = &entry.recovery_id {
+                tab.recovery_id.clone_from(id);
+            }
+            if let Some(original) = entry.disk_fingerprint {
+                tab.disk_fingerprint = Some(original);
+            } else if tab.disk_fingerprint.is_some()
+                && (tab.saved_content_hash != hash_content(&normalized_content)
+                    || tab.saved_line_ending != entry.line_ending)
+            {
+                // Legacy snapshots cannot prove the differing disk copy is safe to replace.
+                tab.disk_fingerprint = Some(DiskFingerprint {
+                    modified_ms: Some(0),
+                    len: u64::MAX,
+                });
+            }
+        };
 
         if let Some(ref raw_path) = entry.path {
             let target_path = PathBuf::from(raw_path);
@@ -625,11 +662,11 @@ impl WorkspaceState {
                     .map(|t| t.read_only)
                     .unwrap_or(false);
                 if is_read_only {
-                    let draft_id =
-                        self.restore_as_untitled_draft(normalized_content, entry.line_ending);
+                    let draft_id = self.restore_as_untitled_draft(normalized_content, entry);
                     return (draft_id, true);
                 }
                 if let Some(tab) = self.tab_mut(existing_id) {
+                    restore_baseline(tab);
                     let changed =
                         tab.content != normalized_content || tab.line_ending != entry.line_ending;
                     tab.content = normalized_content;
@@ -665,6 +702,7 @@ impl WorkspaceState {
                     });
                     DocumentTab {
                         id,
+                        recovery_id: new_recovery_id(),
                         path: Some(clean_path.clone()),
                         title: extract_title(&clean_path),
                         content: String::new(),
@@ -681,6 +719,7 @@ impl WorkspaceState {
                     }
                 }
             };
+            restore_baseline(&mut restored_tab);
             restored_tab.content = normalized_content;
             restored_tab.line_ending = entry.line_ending;
             restored_tab.revision += 1;
@@ -694,7 +733,7 @@ impl WorkspaceState {
             return (id, true);
         }
 
-        let target_id = self.restore_as_untitled_draft(normalized_content, entry.line_ending);
+        let target_id = self.restore_as_untitled_draft(normalized_content, entry);
         (target_id, true)
     }
 

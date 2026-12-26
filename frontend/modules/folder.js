@@ -15,7 +15,7 @@ function report(err) {
 
 async function openPath(targetPath) {
   try {
-    await hooks.flushPendingEdit();
+    if (!(await hooks.flushPendingEdit())) return;
     const seq = hooks.beginWorkspaceMutation();
     const snapshot = await invoke("open_folder_file", { targetPath });
     if (!hooks.applyWorkspace(snapshot, { seq, preserveEditorFocus: true })) return;
@@ -166,7 +166,7 @@ function editName(parentRel, entry = null) {
     try {
       if (entry) {
         if (name === entry.name) return;
-        await hooks.flushPendingEdit();
+        if (!(await hooks.flushPendingEdit())) return;
         if (tree?.rootPath !== rootPath) return;
         const seq = hooks.beginWorkspaceMutation();
         const snapshot = await invoke("rename_folder_file", {

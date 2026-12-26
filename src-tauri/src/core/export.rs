@@ -5,12 +5,12 @@
 use crate::core::assets::inline_local_images_in_html;
 use crate::core::markdown::render_markdown_for_export;
 use crate::core::paths::resolve_app_data_dir;
-use crate::core::storage::atomic_write_bytes;
+use crate::core::storage;
 use crate::core::syntax::escape_html;
 use crate::core::theme::{strip_jsonc, validate_css_hex};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,27 @@ pub const DEFAULT_STYLE_ID: &str = "default";
 pub const PRINT_BW_STYLE_ID: &str = "print-bw";
 pub const EXPORT_STYLES_SUBDIR: &str = "export-styles";
 pub const EXPORT_STATE_FILE: &str = "export-state.json";
+
+pub(crate) fn ensure_export_extension_safe(path: &Path, ext: &str) -> Result<(PathBuf, bool), String> {
+    if path.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext)) {
+        return Ok((path.to_path_buf(), false));
+    }
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| "Missing export file name".to_string())?
+        .to_os_string();
+    name.push(".");
+    name.push(ext);
+    let target = path.with_file_name(name);
+    match target.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((target, true)),
+        Err(err) => Err(format!("Cannot check {}: {err}", target.display())),
+        Ok(_) => Err(format!(
+            "{} already exists. Select that file explicitly to confirm overwrite.",
+            target.display()
+        )),
+    }
+}
 
 pub const MIN_HEADING_SIZE_PT: f32 = 8.0;
 pub const MAX_HEADING_SIZE_PT: f32 = 48.0;
@@ -55,6 +76,60 @@ const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_bytes(target_path: &Path, content: &[u8]) -> Result<(), String> {
+    atomic_write_bytes_with_replace(target_path, content, true)
+}
+
+struct TempFileGuard<'a>(&'a Path);
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_file(self.0) {
+            eprintln!("Failed to remove '{}': {err}", self.0.display());
+        }
+    }
+}
+
+pub(crate) fn atomic_write_bytes_with_replace(
+    target_path: &Path,
+    content: &[u8],
+    allow_replace: bool,
+) -> Result<(), String> {
+    if allow_replace {
+        return storage::atomic_write_bytes(target_path, content);
+    }
+
+    let parent = target_path.parent().ok_or("Missing export file name")?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("Failed to create directory '{}': {err}", parent.display()))?;
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".leafmark-export-{}-{seq}", std::process::id()));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&temp_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Cannot create '{}': {err}", temp_path.display())),
+        };
+        let _guard = TempFileGuard(&temp_path);
+        let result = file.write_all(content).and_then(|()| file.sync_all());
+        drop(file);
+        result.map_err(|err| format!("Cannot write '{}': {err}", temp_path.display()))?;
+
+        // The inferred name must still be vacant when the complete file becomes visible.
+        return fs::hard_link(&temp_path, target_path).map_err(|err| {
+            if err.kind() == ErrorKind::AlreadyExists {
+                format!(
+                    "AlreadyExists: {} already exists. Select that file explicitly to confirm overwrite.",
+                    target_path.display()
+                )
+            } else {
+                format!("Cannot publish '{}': {err}", target_path.display())
+            }
+        });
+    }
+    Err(format!("Cannot allocate temporary file in '{}'", parent.display()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1411,9 +1486,10 @@ pub fn export_markdown_to_html_with_base_dir(
     style: &ExportStyle,
     base_dir: Option<&Path>,
     output_path: &Path,
+    allow_replace: bool,
 ) -> Result<(), String> {
     let html = build_export_html_with_base_dir(title, markdown, style, base_dir)?;
-    atomic_write_bytes(output_path, html.as_bytes())
+    atomic_write_bytes_with_replace(output_path, html.as_bytes(), allow_replace)
 }
 
 fn render_markdown_with_base_dir(markdown: &str, base_dir: Option<&Path>) -> String {
@@ -1677,6 +1753,46 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("leafmark_export_test_{tag}_{nanos}"))
+    }
+
+    #[test]
+    fn inferred_export_preserves_file_created_after_resolution() {
+        let dir = temp_dir("publish");
+        fs::create_dir(&dir).unwrap();
+        let (existing, inferred) = ensure_export_extension_safe(&dir.join("report"), "html").unwrap();
+        assert!(inferred);
+        fs::write(&existing, b"original").unwrap();
+
+        let err = atomic_write_bytes_with_replace(&existing, b"new", false).unwrap_err();
+        assert!(err.contains("AlreadyExists"), "{err}");
+        assert_eq!(fs::read(&existing).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        atomic_write_bytes(&existing, b"confirmed").unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"confirmed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_refuses_unconfirmed_extension_collision() {
+        let dir = temp_dir("extension");
+        fs::create_dir(&dir).unwrap();
+        for (name, ext) in [("report", "html"), ("report.v2", "docx")] {
+            let picked = dir.join(name);
+            let target = dir.join(format!("{name}.{ext}"));
+            assert_eq!(
+                ensure_export_extension_safe(&picked, ext).unwrap(),
+                (target.clone(), true)
+            );
+            fs::write(&target, "original").unwrap();
+            assert!(ensure_export_extension_safe(&picked, ext).is_err());
+            assert_eq!(
+                ensure_export_extension_safe(&target, &ext.to_ascii_uppercase()).unwrap(),
+                (target.clone(), false)
+            );
+            assert_eq!(fs::read_to_string(target).unwrap(), "original");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2284,6 +2400,7 @@ mod tests {
             &style,
             Some(&dir),
             &out_path,
+            false,
         )
         .expect("export standalone html");
 

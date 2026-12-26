@@ -139,30 +139,26 @@ fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), String>
     ))
 }
 
-pub(crate) fn rename_atomic(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        let mut last_err = None;
-        for attempt in 0..4 {
-            match fs::rename(tmp_path, target_path) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
-                {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                Err(e) => return Err(e),
-            }
+fn rename_atomic(
+    tmp_path: &Path,
+    target_path: &Path,
+    checked: Option<&crate::core::model::DocumentTab>,
+) -> Result<(), String> {
+    let mut retries = if cfg!(windows) { 3 } else { 0 };
+    loop {
+        // Revalidate after sync and before each rename. This narrows the TOCTOU
+        // window; filesystems don't provide a portable atomic compare-and-swap rename.
+        if checked.is_some_and(|tab| tab.has_external_conflict()) {
+            return Err("EXTERNAL_CONFLICT: File was modified or deleted externally".into());
         }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "atomic rename failed")
-        }))
-    }
-
-    #[cfg(not(windows))]
-    {
-        fs::rename(tmp_path, target_path)
+        match fs::rename(tmp_path, target_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => return Err(format!("Failed to atomically replace '{}': {e}", target_path.display())),
+        }
     }
 }
 
@@ -175,7 +171,8 @@ pub fn atomic_write_utf8(
     content: &str,
     line_ending: LineEnding,
 ) -> Result<(), String> {
-    write_utf8(path, content, line_ending, SaveMode::Overwrite)
+    let tmp_path = prepare_utf8(path, content, line_ending)?;
+    publish_replace(&tmp_path, path, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,12 +182,11 @@ pub enum SaveMode {
     RecreateDeleted,
 }
 
-fn write_utf8(
+fn prepare_utf8(
     path: &Path,
     content: &str,
     line_ending: LineEnding,
-    mode: SaveMode,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -217,10 +213,19 @@ fn write_utf8(
         ));
     }
 
+    Ok(tmp_path)
+}
+
+fn publish_document(
+    tmp_path: &Path,
+    path: &Path,
+    tab: &crate::core::model::DocumentTab,
+    mode: SaveMode,
+) -> Result<(), String> {
     if mode == SaveMode::RecreateDeleted {
         // Publish complete bytes only if the name is still vacant at commit time.
-        let published = fs::hard_link(&tmp_path, path);
-        if let Err(error) = fs::remove_file(&tmp_path) {
+        let published = fs::hard_link(tmp_path, path);
+        if let Err(error) = fs::remove_file(tmp_path) {
             eprintln!("Failed to remove '{}': {error}", tmp_path.display());
         }
         return published.map_err(|e| {
@@ -232,15 +237,21 @@ fn write_utf8(
         });
     }
 
-    if let Err(e) = rename_atomic(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to atomically replace '{}': {e}",
-            path.display()
-        ));
-    }
+    publish_replace(tmp_path, path, (mode == SaveMode::Checked).then_some(tab))
+}
 
-    Ok(())
+fn publish_replace(
+    tmp_path: &Path,
+    path: &Path,
+    checked: Option<&crate::core::model::DocumentTab>,
+) -> Result<(), String> {
+    let result = rename_atomic(tmp_path, path, checked);
+    if result.is_err() {
+        if let Err(error) = fs::remove_file(tmp_path) {
+            eprintln!("Failed to remove '{}': {error}", tmp_path.display());
+        }
+    }
+    result
 }
 
 /// Atomically write raw bytes to `path`, creating parent directories if needed.
@@ -272,15 +283,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
         ));
     }
 
-    if let Err(e) = rename_atomic(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to atomically replace '{}': {e}",
-            path.display()
-        ));
-    }
-
-    Ok(())
+    publish_replace(&tmp_path, path, None)
 }
 
 /// Read a single chunk from a file without loading the entire file into memory.
@@ -469,10 +472,8 @@ fn save_document(
     path: &Path,
     mode: SaveMode,
 ) -> Result<(), String> {
-    if mode == SaveMode::Checked && tab.has_external_conflict() {
-        return Err("EXTERNAL_CONFLICT: File was modified or deleted externally".into());
-    }
-    write_utf8(path, &tab.content, tab.line_ending, mode)?;
+    let tmp_path = prepare_utf8(path, &tab.content, tab.line_ending)?;
+    publish_document(&tmp_path, path, tab, mode)?;
     tab.mark_saved(None);
     Ok(())
 }
@@ -708,6 +709,25 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].tab_id, fail_id);
         assert!(ws.tab(fail_id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn checked_save_detects_change_during_preparation() {
+        let dir = TestDir::new("publish");
+        let path = dir.path.join("note.md");
+        fs::write(&path, "old").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        ws.update_tab_content(id, "draft".into()).unwrap();
+        let tab = ws.tab(id).unwrap();
+        let tmp = prepare_utf8(&path, &tab.content, tab.line_ending).unwrap();
+        fs::write(&path, "external edit").unwrap();
+
+        let err = publish_document(&tmp, &path, tab, SaveMode::Checked).unwrap_err();
+        assert!(err.starts_with("EXTERNAL_CONFLICT:"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "external edit");
+        assert!(!tmp.exists());
+        assert!(tab.is_dirty());
     }
 
     #[test]
