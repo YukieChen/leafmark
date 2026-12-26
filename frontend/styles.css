@@ -1047,6 +1047,12 @@ body:not(.focus-mode) #btn-exit-focus {
 @media (max-width: 820px) {
   #folder-sidebar:not(.hidden) ~ #outline-pane { width: 150px; }
 }
+@media (max-width: 759px) {
+  #folder-sidebar,
+  #outline-pane {
+    display: none;
+  }
+}
 
 /* Main Workspace */
 .workspace {
