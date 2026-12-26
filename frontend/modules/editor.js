@@ -219,13 +219,34 @@ function computeMinimalDiff(oldText, newText) {
   };
 }
 
-function buildSyntaxExtensions(disableSyntax) {
-  return disableSyntax
-    ? []
-    : [
-        markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
-        syntaxHighlighting(leafmarkHighlightStyle),
-      ];
+export function isMarkdownFilePath(filePath) {
+  return filePath == null || filePath === "" || /\.(md|markdown|mdown|mkd|mdx)$/i.test(filePath);
+}
+
+export function detectEditorLanguageKey(filePath) {
+  if (isMarkdownFilePath(filePath)) return "markdown";
+  switch (filePath.slice(filePath.lastIndexOf(".")).toLowerCase()) {
+    case ".py": return "python";
+    case ".rs": return "rust";
+    case ".js":
+    case ".mjs":
+    case ".cjs": return "javascript";
+    case ".json": return "json";
+    case ".htm":
+    case ".html": return "html";
+    case ".css": return "css";
+    default: return "plain";
+  }
+}
+
+const languageSupports = new Map(codeLanguages.map(lang => [lang.name.toLowerCase(), lang.support]));
+languageSupports.set("markdown", markdown({
+  base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt],
+}));
+
+function buildSyntaxExtensions({ disableSyntax, langKey = "markdown" }) {
+  const support = languageSupports.get(langKey);
+  return disableSyntax || !support ? [] : [support, syntaxHighlighting(leafmarkHighlightStyle)];
 }
 
 function buildReadOnlyExtensions(readOnly) {
@@ -236,7 +257,7 @@ function spellcheckAttributes(enabled) {
   return EditorView.contentAttributes.of({ spellcheck: String(Boolean(enabled)) });
 }
 
-function createEditorExtensions({ readOnly = false, isLargeFile = false } = {}) {
+function createEditorExtensions(config) {
   const leafmarkKeymap = Prec.high(
     keymap.of([
       {
@@ -283,8 +304,8 @@ function createEditorExtensions({ readOnly = false, isLargeFile = false } = {}) 
     indentUnit.of("  "),
     EditorState.tabSize.of(2),
     placeholderCompartment.of(placeholder(t("editor.placeholder"))),
-    syntaxHighlightCompartment.of(buildSyntaxExtensions(readOnly || isLargeFile)),
-    readOnlyCompartment.of(buildReadOnlyExtensions(readOnly)),
+    syntaxHighlightCompartment.of(buildSyntaxExtensions(config)),
+    readOnlyCompartment.of(buildReadOnlyExtensions(config.readOnly)),
     leafmarkEditorTheme,
     lineWrapCompartment.of(state.displayPrefs.wordWrap ? EditorView.lineWrapping : []),
     EditorView.updateListener.of((update) => {
@@ -323,10 +344,10 @@ function createEditorExtensions({ readOnly = false, isLargeFile = false } = {}) 
   ];
 }
 
-function createTabState(doc = "", { readOnly = false, isLargeFile = false } = {}) {
+function createTabState(doc = "", config = {}) {
   return EditorState.create({
     doc,
-    extensions: createEditorExtensions({ readOnly, isLargeFile }),
+    extensions: createEditorExtensions(config),
   });
 }
 
@@ -396,7 +417,7 @@ export function applyEditorContentDiff(text, { addToHistory = true, resetScroll 
 export function switchEditorTab(
   tabId,
   content = "",
-  { readOnly = false, isLargeFile = false, resetState = false, resetScroll = false } = {}
+  { path, readOnly = false, isLargeFile = false, resetState = false, resetScroll = false } = {}
 ) {
   if (!editorView) return;
 
@@ -425,6 +446,7 @@ export function switchEditorTab(
     const wantReadOnly = Boolean(readOnly);
     const wantDisableSyntax = Boolean(readOnly || isLargeFile);
     const nextConfig = {
+      langKey: detectEditorLanguageKey(path),
       wordWrap: wantWordWrap,
       spellcheck: state.displayPrefs.spellcheck,
       placeholder: wantPlaceholder,
@@ -433,7 +455,7 @@ export function switchEditorTab(
     };
     const shouldCreateFresh = resetState || !tabStates.has(tabId);
     const nextState = shouldCreateFresh
-      ? createTabState(content, { readOnly: wantReadOnly, isLargeFile })
+      ? createTabState(content, nextConfig)
       : tabStates.get(tabId);
 
     editorView.setState(nextState);
@@ -456,8 +478,8 @@ export function switchEditorTab(
       if (!prevConfig || prevConfig.readOnly !== wantReadOnly) {
         effects.push(readOnlyCompartment.reconfigure(buildReadOnlyExtensions(wantReadOnly)));
       }
-      if (!prevConfig || prevConfig.disableSyntax !== wantDisableSyntax) {
-        effects.push(syntaxHighlightCompartment.reconfigure(buildSyntaxExtensions(wantDisableSyntax)));
+      if (prevConfig?.langKey !== nextConfig.langKey || prevConfig.disableSyntax !== wantDisableSyntax) {
+        effects.push(syntaxHighlightCompartment.reconfigure(buildSyntaxExtensions(nextConfig)));
       }
       if (effects.length > 0) {
         editorView.dispatch({
@@ -539,6 +561,7 @@ function renumberSiblings(doc, startLine, prefix, delimiter, nextNumber, changes
 }
 
 export function handleListEnterCommand(view) {
+  if (currentTabId != null && tabCompartmentConfigs.get(currentTabId)?.langKey !== "markdown") return false;
   if (view.state.readOnly) return false;
   if (view.composing) return false;
   const { state: edState } = view;
@@ -993,13 +1016,15 @@ export function applyEditorPerformanceMode(active) {
     effects.push(readOnlyCompartment.reconfigure(buildReadOnlyExtensions(wantReadOnly)));
   }
 
-  if (wantDisableSyntax !== state.editorSyntaxDisabled) {
+  const langKey = detectEditorLanguageKey(active?.path);
+  if (wantDisableSyntax !== state.editorSyntaxDisabled || langKey !== tabCompartmentConfigs.get(currentTabId)?.langKey) {
     state.editorSyntaxDisabled = wantDisableSyntax;
-    effects.push(syntaxHighlightCompartment.reconfigure(buildSyntaxExtensions(wantDisableSyntax)));
+    effects.push(syntaxHighlightCompartment.reconfigure(buildSyntaxExtensions({ langKey, disableSyntax: wantDisableSyntax })));
   }
 
   if (effects.length > 0) {
     reconfigureActiveTab(effects, {
+      langKey,
       readOnly: wantReadOnly,
       disableSyntax: wantDisableSyntax,
     });
