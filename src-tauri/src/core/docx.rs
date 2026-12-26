@@ -5,7 +5,7 @@
 use crate::core::assets::{detect_image_format, resolve_safe_local_image, MAX_IMAGE_BYTES};
 use crate::core::export::{validate_export_style, ExportStyle};
 use crate::core::storage::atomic_write_bytes;
-use crate::core::syntax::highlight_code_html;
+use crate::core::syntax::{tokenize_code, HighlightToken, TokenKind};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 use std::fs;
@@ -169,102 +169,40 @@ fn line_spacing_twips(font_size_pt: f32, line_height: f32) -> u32 {
     (font_size_pt * line_height * 20.0).round().max(200.0) as u32
 }
 
-fn syntax_tok_color(class_name: Option<&str>, grayscale: bool, default_color: &str) -> (String, bool, bool) {
-    let is_keyword = class_name == Some("tok-keyword");
+fn syntax_tok_color(kind: TokenKind, grayscale: bool, default_color: &str) -> (String, bool, bool) {
+    let is_keyword = kind == TokenKind::Keyword;
     if grayscale {
         return ("000000".to_string(), is_keyword, false);
     }
-    match class_name {
-        Some("tok-comment") => ("6B7280".to_string(), false, true),
-        Some("tok-string") => ("065F46".to_string(), false, false),
-        Some("tok-keyword") => ("B91C1C".to_string(), true, false),
-        Some("tok-function") => ("6D28D9".to_string(), false, false),
-        Some("tok-number") => ("1D4ED8".to_string(), false, false),
-        Some("tok-type") => ("B45309".to_string(), false, false),
-        Some("tok-operator") => ("B91C1C".to_string(), false, false),
-        Some("tok-tag") => ("047857".to_string(), false, false),
-        Some("tok-attr") => ("1D4ED8".to_string(), false, false),
-        Some("tok-prop") => ("0369A1".to_string(), false, false),
-        _ => (default_color.to_string(), false, false),
-    }
-}
-
-fn unescape_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(stripped) = after.strip_prefix("&amp;") {
-            out.push('&');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&lt;") {
-            out.push('<');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&gt;") {
-            out.push('>');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&quot;") {
-            out.push('"');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&#39;") {
-            out.push('\'');
-            rest = stripped;
-        } else {
-            out.push('&');
-            rest = &after[1..];
+    match kind {
+        TokenKind::Comment => ("6B7280".to_string(), false, true),
+        TokenKind::String => ("065F46".to_string(), false, false),
+        TokenKind::Keyword => ("B91C1C".to_string(), true, false),
+        TokenKind::Function => ("6D28D9".to_string(), false, false),
+        TokenKind::Number => ("1D4ED8".to_string(), false, false),
+        TokenKind::Type => ("B45309".to_string(), false, false),
+        TokenKind::Operator => ("B91C1C".to_string(), false, false),
+        TokenKind::Tag => ("047857".to_string(), false, false),
+        TokenKind::Attribute => ("1D4ED8".to_string(), false, false),
+        TokenKind::Property => ("0369A1".to_string(), false, false),
+        TokenKind::Plain | TokenKind::Variable | TokenKind::Punctuation => {
+            (default_color.to_string(), false, false)
         }
     }
-    out.push_str(rest);
-    out
 }
 
-/// Parses the strictly controlled `<span class="tok-*">...</span>` output of `syntax::highlight_code_html`
-/// into `(Option<tok_class>, decoded_text)` segments.
-fn parse_highlighted_html(html: &str) -> Vec<(Option<String>, String)> {
-    let mut segments = Vec::new();
-    let mut rest = html;
-    let span_open = r#"<span class=""#;
-    let span_close = "</span>";
-
-    while let Some(idx) = rest.find(span_open) {
-        if idx > 0 {
-            segments.push((None, unescape_html_entities(&rest[..idx])));
-        }
-        let after_open = &rest[idx + span_open.len()..];
-        let Some(quote_end) = after_open.find(r#"">"#) else {
-            segments.push((None, unescape_html_entities(rest)));
-            return segments;
-        };
-        let cls = after_open[..quote_end].to_string();
-        let inner_start = &after_open[quote_end + 2..];
-        let Some(close_idx) = inner_start.find(span_close) else {
-            segments.push((Some(cls), unescape_html_entities(inner_start)));
-            return segments;
-        };
-        let text = unescape_html_entities(&inner_start[..close_idx]);
-        segments.push((Some(cls), text));
-        rest = &inner_start[close_idx + span_close.len()..];
-    }
-
-    if !rest.is_empty() {
-        segments.push((None, unescape_html_entities(rest)));
-    }
-    segments
-}
-
-fn split_segments_into_lines(segments: Vec<(Option<String>, String)>) -> Vec<Vec<(Option<String>, String)>> {
-    let mut lines: Vec<Vec<(Option<String>, String)>> = vec![Vec::new()];
-    for (cls, text) in segments {
+fn split_tokens_into_lines<'a>(tokens: Vec<HighlightToken<'a>>) -> Vec<Vec<(TokenKind, &'a str)>> {
+    let mut lines: Vec<Vec<(TokenKind, &'a str)>> = vec![Vec::new()];
+    for token in tokens {
         let mut first = true;
-        for part in text.split('\n') {
+        for part in token.text.split('\n') {
             if !first {
                 lines.push(Vec::new());
             }
             first = false;
             let clean = part.strip_suffix('\r').unwrap_or(part);
             if !clean.is_empty() {
-                lines.last_mut().unwrap().push((cls.clone(), clean.to_string()));
+                lines.last_mut().unwrap().push((token.kind, clean));
             }
         }
     }
@@ -1094,14 +1032,14 @@ impl<'a> DocxBuilder<'a> {
         let code_half_pt = pt_to_half_points((self.style.font_size_pt * 0.88).max(8.0));
         let f = escape_xml(self.code_font);
 
-        let highlighted = highlight_code_html(&lang, trimmed);
-        let lines = split_segments_into_lines(parse_highlighted_html(&highlighted));
+        let tokens = tokenize_code(&lang, trimmed);
+        let lines = split_tokens_into_lines(tokens);
 
         let mut cell_paras = String::new();
         for line in lines {
             let mut runs = String::new();
-            for (cls, text) in line {
-                let (color, bold, italic) = syntax_tok_color(cls.as_deref(), gray, &default_color);
+            for (kind, text) in line {
+                let (color, bold, italic) = syntax_tok_color(kind, gray, &default_color);
                 let mut rpr = format!(
                     r#"<w:rFonts w:ascii="{f}" w:hAnsi="{f}" w:eastAsia="{f}" w:cs="{f}"/>"#
                 );
@@ -1114,7 +1052,7 @@ impl<'a> DocxBuilder<'a> {
                 rpr.push_str(&format!(
                     r#"<w:color w:val="{color}"/><w:sz w:val="{code_half_pt}"/><w:szCs w:val="{code_half_pt}"/>"#
                 ));
-                let esc = escape_xml(&text);
+                let esc = escape_xml(text);
                 runs.push_str(&format!(
                     r#"<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space="preserve">{esc}</w:t></w:r>"#
                 ));
@@ -1678,5 +1616,30 @@ mod tests {
         fs::write(dir.path.join("a.png"), VALID_PNG_1X1).unwrap();
         builder.base_dir = Some(&dir.path);
         assert!(builder.register_or_get_image("a.png").is_none());
+    }
+
+    #[test]
+    fn code_block_highlights_directly_from_tokenize_code() {
+        let md = concat!(
+            "```rust\n",
+            "const MAX_SIZE: usize = 42;\n",
+            "let s = r#\"<tag>&amp;\"#;\n",
+            "/* outer /* inner */ end */\n",
+            "let v: MyStruct = Foo;\n",
+            "```\n",
+        );
+        let style = default_screen_color_style();
+        let bytes = build_docx_bytes(md, &style, None).expect("build docx");
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("open zip");
+        let doc_xml = read_zip_text(&mut archive, "word/document.xml");
+
+        // MAX_SIZE must use default code color (111827), NOT Type color (B45309)
+        assert!(doc_xml.contains(r#"<w:color w:val="111827"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr><w:t xml:space="preserve">MAX_SIZE</w:t>"#));
+        // MyStruct IS PascalCase so it uses Type color (B45309)
+        assert!(doc_xml.contains(r#"<w:color w:val="B45309"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr><w:t xml:space="preserve">MyStruct</w:t>"#));
+        // Raw string is XML-escaped and colored as string (065F46)
+        assert!(doc_xml.contains(r#"<w:color w:val="065F46"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr><w:t xml:space="preserve">r#&quot;&lt;tag&gt;&amp;amp;&quot;#</w:t>"#));
+        // Nested comment kept as single italic comment run (6B7280)
+        assert!(doc_xml.contains(r#"<w:i/><w:color w:val="6B7280"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr><w:t xml:space="preserve">/* outer /* inner */ end */</w:t>"#));
     }
 }

@@ -6,8 +6,9 @@ use crate::core::assets::{
 };
 use crate::core::docx::export_markdown_to_docx;
 use crate::core::export::{
-    build_print_document_with_base_dir, export_markdown_to_pdf_with_base_dir, ExportStyle,
-    ExportStyleStore, ExportStylesSnapshot, PrintDocument,
+    build_print_document_with_base_dir, export_markdown_to_html_with_base_dir,
+    export_markdown_to_pdf_with_base_dir, ExportStyle, ExportStyleStore, ExportStylesSnapshot,
+    PrintDocument,
 };
 use crate::core::markdown::render_markdown_preview_safe;
 use crate::core::theme::{InstallThemeResult, LeafmarkTheme, ThemeStore};
@@ -1137,6 +1138,115 @@ async fn pick_export_docx_path(
 }
 
 #[tauri::command]
+async fn pick_export_html_path(
+    default_name: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut builder = app.dialog().file().add_filter("HTML 文件", &["html", "htm"]);
+
+    if let Some(name) = default_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let html_name = if trimmed.to_ascii_lowercase().ends_with(".html")
+                || trimmed.to_ascii_lowercase().ends_with(".htm")
+            {
+                trimmed.to_string()
+            } else {
+                let stem = Path::new(trimmed)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed);
+                format!("{stem}.html")
+            };
+            builder = builder.set_file_name(html_name);
+        }
+    }
+
+    builder.save_file(move |file| {
+        let _ = tx.send(file);
+    });
+
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| format!("HTML save dialog task failed: {e}"))?
+        .map_err(|e| format!("HTML save dialog channel closed: {e}"))?;
+
+    Ok(picked
+        .and_then(|fp| fp.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+async fn export_markdown_html(
+    tab_id: u64,
+    style_id: String,
+    output_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let (title, markdown, doc_dir) = {
+        let ws = lock_workspace(&state)?;
+        let tab = ws
+            .tab(tab_id)
+            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
+        if tab.read_only {
+            return Err(READ_ONLY_ERROR_MSG.to_string());
+        }
+        let doc_dir = tab
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        (tab.title.clone(), tab.content.clone(), doc_dir)
+    };
+
+    let trimmed = output_path.trim();
+    if trimmed.is_empty() {
+        return Err("輸出檔案路徑不可為空白".to_string());
+    }
+    let mut target_path = PathBuf::from(trimmed);
+    let has_html_ext = target_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !has_html_ext {
+        let file_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("document");
+        target_path.set_file_name(format!("{file_name}.html"));
+    }
+
+    let style = {
+        let store = lock_export_styles(&state)?;
+        store
+            .get_style(&style_id)
+            .ok_or_else(|| format!("找不到匯出樣式：{style_id}"))?
+    };
+
+    let used_style_id = style.id.clone();
+    let result_path = target_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        export_markdown_to_html_with_base_dir(
+            &title,
+            &markdown,
+            &style,
+            doc_dir.as_deref(),
+            &target_path,
+        )
+    })
+    .await
+    .map_err(|e| format!("HTML 匯出執行緒錯誤：{e}"))??;
+
+    if let Ok(mut store) = lock_export_styles(&state) {
+        let _ = store.set_active_style(&used_style_id);
+    }
+
+    Ok(result_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 async fn export_tab_to_docx(
     tab_id: u64,
     style_id: String,
@@ -1387,8 +1497,10 @@ pub fn run() {
             build_print_document,
             pick_export_pdf_path,
             pick_export_docx_path,
+            pick_export_html_path,
             export_tab_to_pdf,
             export_tab_to_docx,
+            export_markdown_html,
             get_display_prefs,
             save_display_prefs,
             save_recovery_snapshot,

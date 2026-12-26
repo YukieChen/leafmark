@@ -1289,6 +1289,19 @@ pub fn build_export_html_with_base_dir(
     ))
 }
 
+/// Renders Markdown into a self-contained single-file UTF-8 HTML document (with embedded CSS and
+/// base64-inlined local images) and atomically writes it to `output_path`.
+pub fn export_markdown_to_html_with_base_dir(
+    title: &str,
+    markdown: &str,
+    style: &ExportStyle,
+    base_dir: Option<&Path>,
+    output_path: &Path,
+) -> Result<(), String> {
+    let html = build_export_html_with_base_dir(title, markdown, style, base_dir)?;
+    atomic_write_bytes(output_path, html.as_bytes())
+}
+
 fn render_markdown_with_base_dir(markdown: &str, base_dir: Option<&Path>) -> String {
     let html = render_markdown_safe(markdown);
     match base_dir {
@@ -2126,5 +2139,48 @@ mod tests {
         let legacy: ExportStyleFile = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
         assert_eq!(legacy.font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(legacy.code_font_family, DEFAULT_CODE_FONT_FAMILY);
+    }
+
+    #[test]
+    fn exports_standalone_html_with_inlined_images_and_style() {
+        let dir = temp_dir("html_export");
+        let assets = dir.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        fs::write(assets.join("pic.png"), png_1x1).unwrap();
+
+        let out_path = dir.join("nested").join("report.html");
+        let md = concat!(
+            "# Hello <World>\n\n",
+            "![pic](assets/pic.png)\n\n",
+            "```rust\n",
+            "fn main() { let MAX_SIZE = 1; }\n",
+            "```\n\n",
+            "<script>alert(1)</script>\n",
+        );
+        let style = default_screen_color_style();
+        export_markdown_to_html_with_base_dir(
+            "Doc <Title>",
+            md,
+            &style,
+            Some(&dir),
+            &out_path,
+        )
+        .expect("export standalone html");
+
+        assert!(out_path.is_file());
+        let html = fs::read_to_string(&out_path).unwrap();
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("<title>Doc &lt;Title&gt;</title>"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains(r#"<span class="tok-keyword">fn</span>"#));
+        assert!(!html.contains("<script>"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

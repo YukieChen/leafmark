@@ -17,7 +17,7 @@ Built with Rust, Tauri v2, and offline CodeMirror 6 for Windows 11 and Linux. Th
 - **Image Paste (`Ctrl+V`) & Drop**: Validates images by magic bytes (PNG / JPEG / GIF / WebP, max 15 MB, rejects SVG and unknown formats), saves them under `./assets/`, and inserts relative Markdown links.
 - **Offline CodeMirror 6 & Formatting Shortcuts**: Bundled locally with 4-space hanging indent on wrapped lines, `1.` ordered list continuation, and `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` formatting shortcuts.
 - **Built-in & Local VS Code Themes**: Includes Leafmark Light, Leafmark Dark, and built-in Bear Theme, plus local `.vsix` / `.json` theme import with matching syntax highlighting colors.
-- **Native PDF & Word (`.docx`) Export**: Customizable JSON export styles shared across PDF, printing (isolated from editor/app theme), and pure-Rust Microsoft Word `.docx` generation with syntax highlighting and embedded images.
+- **Native PDF, Word (`.docx`) & Single-File HTML Export**: Customizable JSON export styles shared across PDF, printing (isolated from editor/app theme), pure-Rust Microsoft Word `.docx` generation with syntax highlighting and embedded images, and standalone single-file `.html` export with embedded CSS and base64-inlined images.
 - **Desktop Integration & Atomic Saves**: Single-instance CLI file opening, external modification/deletion detection with save-conflict protection, recent files history (15 entries), optional session restore, and UTF-8 atomic writes preserving LF / CRLF line endings via temp file + `sync_all()` + atomic rename.
 - **Crash Recovery**: Unsaved dirty drafts are debounced and atomically backed up to `leafmark-data/recovery/recovery.json` (20 MB per-tab / 50 MB total cap, non-blocking background I/O). On restart after an unexpected exit, drafts are restored as dirty tabs and the file is cleared once all tabs are saved or the app closes cleanly.
 - **Large-File Protection**:
@@ -77,7 +77,7 @@ If the executable resides in a read-only directory, leafmark automatically falls
 | Click `LF` / `CRLF` in status bar | Toggle line ending for current tab |
 | `Ctrl+V` (clipboard image) | Save image to `./assets/` and insert Markdown link |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Undo / Redo |
-| `Ctrl+P` | Print (PDF / DOCX export available via `File → Export PDF… / Export DOCX…`) |
+| `Ctrl+P` | Print (PDF / DOCX / HTML export available via `File → Export PDF… / Export DOCX… / Export HTML…`) |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel` | Zoom in / Zoom out / Reset zoom |
 | `Enter` | Continue list (press again on empty item to exit) |
 | `Tab` / `Shift+Tab` | Indent / Outdent |

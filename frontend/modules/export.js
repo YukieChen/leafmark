@@ -304,6 +304,8 @@ export async function openExportModal(preferredFormat = "pdf") {
   dom.exportModalBackdrop.classList.remove("hidden");
   if (preferredFormat === "docx") {
     dom.btnExportRunDocx?.focus();
+  } else if (preferredFormat === "html") {
+    dom.btnExportRunHtml?.focus();
   } else {
     dom.exportStyleSelect?.focus();
   }
@@ -425,6 +427,32 @@ export async function handlePrintDocument(styleId = null) {
   }
 }
 
+export async function handleExportTabToHtml() {
+  await hooks.flushPendingEdit();
+  const activeTab = state.workspace.activeTab;
+  if (!activeTab) return;
+  const styleId = state.activeExportStyleId || "default";
+  try {
+    const outputPath = await invoke("pick_export_html_path", {
+      defaultName: activeTab.title || "document",
+    });
+    if (!outputPath) return;
+    setExportStatus(t("export.generatingHtml"));
+    if (dom.btnExportRunHtml) dom.btnExportRunHtml.disabled = true;
+    const savedPath = await invoke("export_markdown_html", {
+      tabId: activeTab.id,
+      styleId,
+      outputPath,
+    });
+    setExportStatus(t("export.htmlSaved", { path: savedPath }));
+    setStatusMessage(t("export.htmlSavedStatus", { path: savedPath }));
+  } catch (err) {
+    setExportStatus(t("export.htmlFailed", { err: String(err) }), true);
+  } finally {
+    if (dom.btnExportRunHtml) dom.btnExportRunHtml.disabled = false;
+  }
+}
+
 export async function handleExportTabToDocx() {
   await hooks.flushPendingEdit();
   const activeTab = state.workspace.activeTab;
@@ -531,6 +559,7 @@ export function bindExportEvents() {
   dom.btnExportPrintWithStyle.addEventListener("click", () =>
     handlePrintDocument(state.activeExportStyleId)
   );
+  dom.btnExportRunHtml?.addEventListener("click", handleExportTabToHtml);
   dom.btnExportRunDocx?.addEventListener("click", handleExportTabToDocx);
   dom.btnExportRunPdf.addEventListener("click", handleExportTabToPdf);
   for (const el of [
