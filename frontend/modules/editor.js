@@ -58,6 +58,7 @@ const tabStates = new Map();
 const tabScrollPositions = new Map();
 const tabCompartmentConfigs = new Map();
 const lineWrapCompartment = new Compartment();
+const spellcheckCompartment = new Compartment();
 const readOnlyCompartment = new Compartment();
 const syntaxHighlightCompartment = new Compartment();
 const placeholderCompartment = new Compartment();
@@ -231,6 +232,10 @@ function buildReadOnlyExtensions(readOnly) {
   return readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [];
 }
 
+function spellcheckAttributes(enabled) {
+  return EditorView.contentAttributes.of({ spellcheck: String(Boolean(enabled)) });
+}
+
 function createEditorExtensions({ readOnly = false, isLargeFile = false } = {}) {
   const leafmarkKeymap = Prec.high(
     keymap.of([
@@ -308,8 +313,8 @@ function createEditorExtensions({ readOnly = false, isLargeFile = false } = {}) 
         return false;
       },
     }),
+    spellcheckCompartment.of(spellcheckAttributes(state.displayPrefs.spellcheck)),
     EditorView.contentAttributes.of({
-      spellcheck: "false",
       autocapitalize: "off",
       autocomplete: "off",
       autocorrect: "off",
@@ -421,6 +426,7 @@ export function switchEditorTab(
     const wantDisableSyntax = Boolean(readOnly || isLargeFile);
     const nextConfig = {
       wordWrap: wantWordWrap,
+      spellcheck: state.displayPrefs.spellcheck,
       placeholder: wantPlaceholder,
       readOnly: wantReadOnly,
       disableSyntax: wantDisableSyntax,
@@ -438,6 +444,9 @@ export function switchEditorTab(
     if (!shouldCreateFresh) {
       const prevConfig = tabCompartmentConfigs.get(tabId);
       const effects = [];
+      if (prevConfig?.spellcheck !== nextConfig.spellcheck) {
+        effects.push(spellcheckCompartment.reconfigure(spellcheckAttributes(nextConfig.spellcheck)));
+      }
       if (!prevConfig || prevConfig.wordWrap !== wantWordWrap) {
         effects.push(lineWrapCompartment.reconfigure(wantWordWrap ? EditorView.lineWrapping : []));
       }
@@ -494,7 +503,42 @@ function flushPreEnterEdit(currentText) {
   }
 }
 
-function handleListEnterCommand(view) {
+const blockquotePrefix = /^(?:[ \t]*>)+[ \t]?/;
+
+function countBlockquoteDepth(str) {
+  return str.match(/>/g)?.length ?? 0;
+}
+
+function renumberSiblings(doc, startLine, prefix, delimiter, nextNumber, changes) {
+  const blockquoteDepth = countBlockquoteDepth(prefix);
+  const indent = prefix.replace(blockquotePrefix, "");
+  let blank = false;
+  for (let n = startLine; n <= doc.lines; n++) {
+    const { text, from } = doc.line(n);
+    const bqPrefix = blockquotePrefix.exec(text)?.[0] ?? "";
+    if (countBlockquoteDepth(bqPrefix) !== blockquoteDepth) break;
+    if (!text.slice(bqPrefix.length).trimEnd()) {
+      if (blank) break;
+      blank = true;
+      continue;
+    }
+    blank = false;
+    if (!text.startsWith(indent, bqPrefix.length)) break;
+    const startOffset = bqPrefix.length + indent.length;
+    const rest = text.slice(startOffset);
+    if (/^[ \t]/.test(rest)) continue; // Nested item or continuation.
+    const marker = /^(\d+)([.)])(?:[ \t]|$)/.exec(rest);
+    if (!marker || marker[2] !== delimiter) break;
+    const insert = String(nextNumber);
+    nextNumber += 1n;
+    if (marker[1] !== insert) {
+      const start = from + startOffset;
+      changes.push({ from: start, to: start + marker[1].length, insert });
+    }
+  }
+}
+
+export function handleListEnterCommand(view) {
   if (view.state.readOnly) return false;
   if (view.composing) return false;
   const { state: edState } = view;
@@ -530,23 +574,21 @@ function handleListEnterCommand(view) {
     return true;
   }
 
-  // Ordered list: ^(\s*)(\d+)([.)])(\s+)(.*)$ — always continue with fixed `1. ` / `1) `
-  const ordered = /^(\s*)(\d+)([.)])(\s+)(.*)$/.exec(beforeCursor);
+  const ordered = /^((?:[ \t]*>)*[ \t]*)(\d+)([.)])[ \t]+(.*)$/.exec(beforeCursor);
   if (ordered) {
-    const [, indent, , sep, , itemText] = ordered;
+    const [, prefix, number, sep, itemText] = ordered;
     flushPreEnterEdit(edState.doc.toString());
-    if (itemText.trim() === "" && afterCursor.trim() === "") {
-      view.dispatch({
-        changes: { from: line.from, to: line.to, insert: "" },
-        selection: { anchor: line.from },
-        scrollIntoView: true,
-      });
-      return true;
-    }
-    const insertion = `\n${indent}1${sep} `;
+    const exiting = itemText.trim() === "" && afterCursor.trim() === "";
+    const current = BigInt(number);
+    const from = exiting ? line.from : sel.head;
+    const quotePrefix = prefix.includes(">") ? prefix : "";
+    const insert = exiting ? quotePrefix : `\n${prefix}${current + 1n}${sep} `;
+    const changes = [{ from, to: exiting ? line.to : sel.head, insert }];
+    const firstSibling = exiting ? current : current + 2n;
+    renumberSiblings(edState.doc, line.number + 1, prefix, sep, firstSibling, changes);
     view.dispatch({
-      changes: { from: sel.head, to: sel.head, insert: insertion },
-      selection: { anchor: sel.head + insertion.length },
+      changes,
+      selection: { anchor: from + insert.length },
       scrollIntoView: true,
     });
     return true;
@@ -866,23 +908,79 @@ export function initEditor() {
 }
 
 
+const cjk = /[\p{Unified_Ideograph}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ーｰ]/u;
+const alphanumeric = /[\p{L}\p{N}]/u;
+
+export function countWordsAndReadingMinutes(text) {
+  let words = 0;
+  let inWord = false;
+  for (const char of text) {
+    if (cjk.test(char)) {
+      words++;
+      inWord = false;
+    } else if (alphanumeric.test(char)) {
+      if (!inWord) words++;
+      inWord = true;
+    } else if (!/\p{M}/u.test(char)) {
+      inWord = false;
+    }
+  }
+  return { words, minutes: Math.ceil(words / 250) };
+}
+
+// CM documents are immutable: moving the cursor need not rescan the text.
+const documentCounts = new WeakMap();
+
 export function updateCursorAndCounts() {
   if (!editorView) {
     dom.statusCursor.textContent = "Ln 1, Col 1";
-    dom.statusCounts.textContent = t("status.counts", { lines: 1, chars: 0 });
+    dom.statusCounts.textContent = t("status.counts", { lines: 1, words: 0, chars: 0, minutes: 0 });
     updateActiveOutlineItem(-1);
     return;
   }
   const doc = editorView.state.doc;
-  const pos = editorView.state.selection.main.head;
+  const sel = editorView.state.selection.main;
+  const pos = sel.head;
   const line = doc.lineAt(pos);
   const col = pos - line.from + 1;
 
   dom.statusCursor.textContent = `Ln ${line.number}, Col ${col}`;
-  dom.statusCounts.textContent = t("status.counts", { lines: doc.lines, chars: doc.length });
+  let counts;
+  const largeFile = state.workspace.activeTab?.isLargeFile || doc.length > 2 * 1024 * 1024;
+  if (largeFile) {
+    counts = t("status.largeCounts", { lines: doc.lines, chars: doc.length });
+  } else {
+    if (!documentCounts.has(doc)) {
+      documentCounts.set(doc, countWordsAndReadingMinutes(doc.toString()));
+    }
+    counts = t("status.counts", { lines: doc.lines, chars: doc.length, ...documentCounts.get(doc) });
+  }
+  if (!sel.empty) {
+    const chars = sel.to - sel.from;
+    if (chars > (largeFile ? 200_000 : 500_000)) {
+      // Keep the localized label and character unit, omitting the word-count segment.
+      counts += ` · ${t("status.selection", { chars }).replace(/\{words\}[^·]*·\s*/, "")}`;
+    } else {
+      const { words } = countWordsAndReadingMinutes(doc.sliceString(sel.from, sel.to));
+      counts += ` · ${t("status.selection", { words, chars })}`;
+    }
+  }
+  dom.statusCounts.textContent = counts;
+  dom.statusCounts.title = counts;
   updateActiveOutlineItem(line.number);
 }
 
+
+function reconfigureActiveTab(effects, settings) {
+  editorView.dispatch({
+    effects,
+    annotations: Transaction.addToHistory.of(false),
+  });
+  if (currentTabId === null) return;
+  tabStates.set(currentTabId, editorView.state);
+  const config = tabCompartmentConfigs.get(currentTabId);
+  if (config) Object.assign(config, settings);
+}
 
 export function applyEditorPerformanceMode(active) {
   if (!editorView) return;
@@ -901,17 +999,10 @@ export function applyEditorPerformanceMode(active) {
   }
 
   if (effects.length > 0) {
-    editorView.dispatch({
-      effects,
-      annotations: Transaction.addToHistory.of(false),
+    reconfigureActiveTab(effects, {
+      readOnly: wantReadOnly,
+      disableSyntax: wantDisableSyntax,
     });
-    if (currentTabId != null) {
-      const cfg = tabCompartmentConfigs.get(currentTabId);
-      if (cfg) {
-        cfg.readOnly = wantReadOnly;
-        cfg.disableSyntax = wantDisableSyntax;
-      }
-    }
     requestEditorMeasure();
   }
 }
@@ -1157,30 +1248,25 @@ export function isEditorReadOnly() {
 export function reconfigureWordWrap(enabled) {
   if (!editorView) return;
   const nextWordWrap = Boolean(enabled);
-  editorView.dispatch({
-    effects: lineWrapCompartment.reconfigure(nextWordWrap ? EditorView.lineWrapping : []),
-    annotations: Transaction.addToHistory.of(false),
+  reconfigureActiveTab(
+    lineWrapCompartment.reconfigure(nextWordWrap ? EditorView.lineWrapping : []),
+    { wordWrap: nextWordWrap }
+  );
+}
+
+export function reconfigureSpellcheck(enabled) {
+  if (!editorView) return;
+  const next = Boolean(enabled);
+  const cfg = tabCompartmentConfigs.get(currentTabId);
+  if (cfg?.spellcheck === next) return;
+  reconfigureActiveTab(spellcheckCompartment.reconfigure(spellcheckAttributes(next)), {
+    spellcheck: next,
   });
-  if (currentTabId != null) {
-    const cfg = tabCompartmentConfigs.get(currentTabId);
-    if (cfg) {
-      cfg.wordWrap = nextWordWrap;
-    }
-  }
 }
 
 export function reconfigurePlaceholder(text) {
   if (!editorView) return;
-  editorView.dispatch({
-    effects: placeholderCompartment.reconfigure(placeholder(text)),
-    annotations: Transaction.addToHistory.of(false),
-  });
-  if (currentTabId != null) {
-    const cfg = tabCompartmentConfigs.get(currentTabId);
-    if (cfg) {
-      cfg.placeholder = text;
-    }
-  }
+  reconfigureActiveTab(placeholderCompartment.reconfigure(placeholder(text)), { placeholder: text });
 }
 
 export function setupSplitter() {

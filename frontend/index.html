@@ -65,6 +65,7 @@
           <button id="mi-quick-open" class="menu-item" type="button" role="menuitem"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.view.quickOpen">Quick Open…</span><span class="menu-shortcut">Ctrl+E</span></button>
           <button id="mi-show-toolbar" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.showToolbar">Show Toolbar</span><span class="menu-shortcut"></span></button>
           <button id="mi-word-wrap" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.wordWrap">Word Wrap</span><span class="menu-shortcut"></span></button>
+          <button id="mi-spellcheck" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.spellcheck">Spell Check</span><span class="menu-shortcut"></span></button>
           <button id="mi-scroll-sync" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.scrollSync">Sync Scrolling</span><span class="menu-shortcut"></span></button>
           <div class="menu-sep" role="separator"></div>
           <button id="mi-zoom-in" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.zoomIn">Zoom In</span><span class="menu-shortcut">Ctrl++</span></button>
@@ -96,40 +97,46 @@
     <!-- Compact Single-Line Toolbar -->
     <header id="toolbar" class="toolbar" role="toolbar" aria-label="Main toolbar" data-i18n-aria-label="toolbar.aria">
       <div class="toolbar-group">
-        <button id="btn-new" class="tb-btn" type="button" title="New Tab (Ctrl+N)" data-i18n-title="toolbar.newTitle">
-          <span class="tb-icon">＋</span><span data-i18n="toolbar.new">New</span>
+        <button id="btn-new" class="toolbar-btn" type="button" title="New Tab (Ctrl+N)" data-i18n-title="toolbar.newTitle">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+          <span data-i18n="toolbar.new">New</span>
         </button>
-        <button id="btn-open" class="tb-btn" type="button" title="Open File (Ctrl+O)" data-i18n-title="toolbar.openTitle">
-          <span class="tb-icon">📂</span><span data-i18n="toolbar.open">Open</span>
+        <button id="btn-open" class="toolbar-btn" type="button" title="Open File (Ctrl+O)" data-i18n-title="toolbar.openTitle">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18V6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M2 18l3-7h17l-3 8H3z"/></svg>
+          <span data-i18n="toolbar.open">Open</span>
         </button>
-        <button id="btn-save" class="tb-btn" type="button" title="Save (Ctrl+S)" data-i18n-title="toolbar.saveTitle">
-          <span class="tb-icon">💾</span><span data-i18n="toolbar.save">Save</span>
-        </button>
-      </div>
-
-      <div class="toolbar-sep" aria-hidden="true"></div>
-
-      <div class="toolbar-group">
-        <button id="btn-undo" class="tb-btn" type="button" title="Undo (Ctrl+Z)" data-i18n-title="toolbar.undoTitle" disabled>
-          <span class="tb-icon">↶</span><span data-i18n="toolbar.undo">Undo</span>
-        </button>
-        <button id="btn-redo" class="tb-btn" type="button" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" data-i18n-title="toolbar.redoTitle" disabled>
-          <span class="tb-icon">↷</span><span data-i18n="toolbar.redo">Redo</span>
+        <button id="btn-save" class="toolbar-btn" type="button" title="Save (Ctrl+S)" data-i18n-title="toolbar.saveTitle">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 3v6h7V3M7 21v-7h10v7"/></svg>
+          <span data-i18n="toolbar.save">Save</span>
         </button>
       </div>
 
       <div class="toolbar-sep" aria-hidden="true"></div>
 
       <div class="toolbar-group">
-        <button id="btn-search" class="tb-btn" type="button" title="Search &amp; Replace (Ctrl+F / Ctrl+H / Ctrl+Shift+F)" data-i18n-title="toolbar.searchTitle">
-          <span class="tb-icon">🔍</span><span data-i18n="toolbar.search">Search</span>
+        <button id="btn-undo" class="toolbar-btn" type="button" title="Undo (Ctrl+Z)" data-i18n-title="toolbar.undoTitle" disabled>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4 4 9l5 5M4 9h11a5 5 0 0 1 0 10H9"/></svg>
+          <span data-i18n="toolbar.undo">Undo</span>
+        </button>
+        <button id="btn-redo" class="toolbar-btn" type="button" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" data-i18n-title="toolbar.redoTitle" disabled>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 4 5 5-5 5M20 9H9a5 5 0 0 0 0 10h6"/></svg>
+          <span data-i18n="toolbar.redo">Redo</span>
+        </button>
+      </div>
+
+      <div class="toolbar-sep" aria-hidden="true"></div>
+
+      <div class="toolbar-group">
+        <button id="btn-search" class="toolbar-btn" type="button" title="Search &amp; Replace (Ctrl+F / Ctrl+H / Ctrl+Shift+F)" data-i18n-title="toolbar.searchTitle">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+          <span data-i18n="toolbar.search">Search</span>
         </button>
       </div>
 
       <div class="toolbar-spacer"></div>
 
       <div class="toolbar-group">
-        <button id="btn-outline" class="tb-btn" type="button" title="Toggle Outline Sidebar" data-i18n-title="toolbar.outlineTitle" aria-pressed="false">
+        <button id="btn-outline" class="toolbar-btn" type="button" title="Toggle Outline Sidebar" data-i18n-title="toolbar.outlineTitle" aria-pressed="false">
           <span data-i18n="toolbar.outline">Outline</span>
         </button>
       </div>
@@ -229,7 +236,7 @@
       <div class="status-right">
         <button id="status-zoom" class="status-item status-zoom-btn" type="button" title="Click to reset zoom to 100% (Ctrl++ / Ctrl+- / Ctrl+0)" data-i18n-title="status.zoomTitle">100%</button>
         <button id="status-cursor" class="status-item status-action-btn" type="button" title="Click or press Ctrl+G to go to line" data-i18n-title="status.cursorTitle">Ln 1, Col 1</button>
-        <span id="status-counts" class="status-item">1 lines · 0 chars</span>
+        <span id="status-counts" class="status-item">1 line · 0 words · 0 chars · 0 min</span>
         <span id="status-encoding" class="status-item">UTF-8</span>
         <button id="status-eol" class="status-item status-action-btn" type="button" title="Click to toggle line ending (LF / CRLF)" data-i18n-title="status.eolTitle">LF</button>
       </div>
@@ -513,6 +520,10 @@
         <label class="export-check-row">
           <input id="ds-word-wrap" type="checkbox" checked />
           <span data-i18n="display.wordWrap">Word wrap (remove horizontal scrollbar, align line numbers)</span>
+        </label>
+        <label class="export-check-row">
+          <input id="ds-spellcheck" type="checkbox" />
+          <span data-i18n="display.spellcheck">Check spelling while typing</span>
         </label>
         <label class="export-check-row">
           <input id="ds-scroll-sync" type="checkbox" checked />

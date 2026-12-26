@@ -25,6 +25,7 @@ const MIN_VISIBLE_HEIGHT: i64 = 32;
 const DISPLAY_PREF_KEYS: &[&str] = &[
     "language",
     "wordWrap",
+    "spellcheck",
     "scrollSync",
     "outlineOpen",
     "lastFolderPath",
@@ -104,6 +105,8 @@ pub struct DisplayPrefs {
     #[serde(default = "default_language")]
     pub language: String,
     pub word_wrap: bool,
+    #[serde(default)]
+    pub spellcheck: bool,
     #[serde(default = "default_scroll_sync")]
     pub scroll_sync: bool,
     #[serde(default = "default_outline_open")]
@@ -126,6 +129,7 @@ impl Default for DisplayPrefs {
         Self {
             language: default_language(),
             word_wrap: default_word_wrap(),
+            spellcheck: false,
             scroll_sync: default_scroll_sync(),
             outline_open: default_outline_open(),
             last_folder_path: None,
@@ -1167,6 +1171,34 @@ mod tests {
         assert_eq!(DisplayPrefsStore::load_in_dir(dir.path.clone()).get().prefs, prefs);
         fs::write(&path, br#"{"showFolderSidebar":true}"#).unwrap();
         assert!(DisplayPrefsStore::load_in_dir(dir.path.clone()).get().prefs.show_folder_sidebar);
+    }
+
+    #[test]
+    fn spellcheck_defaults_off_and_loads_legacy_preferences() {
+        assert!(!DisplayPrefs::default().spellcheck);
+        let legacy: DisplayPrefs = serde_json::from_str(r#"{"wordWrap":false}"#).unwrap();
+        assert!(!legacy.spellcheck);
+        assert!(!legacy.word_wrap);
+    }
+
+    #[test]
+    fn spellcheck_roundtrip_and_standalone_key() {
+        let dir = TestDir::new("spellcheck");
+        let path = dir.path.join(PREFERENCES_FILE);
+        fs::write(&path, br#"{"spellcheck":true}"#).unwrap();
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(store.get().exists);
+        assert!(store.get().prefs.spellcheck);
+        for enabled in [false, true] {
+            let mut prefs = store.get().prefs;
+            prefs.spellcheck = enabled;
+            store.save(prefs).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(json["spellcheck"], enabled);
+            store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+            assert_eq!(store.get().prefs.spellcheck, enabled);
+        }
     }
 
     #[test]

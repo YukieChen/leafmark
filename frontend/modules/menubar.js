@@ -24,6 +24,7 @@ let hooks = {
   setOutlineOpen: () => {},
   setShowToolbar: () => {},
   setWordWrap: () => {},
+  setSpellcheck: () => {},
   setScrollSync: () => {},
   adjustZoom: () => {},
   setZoomPercent: () => {},
@@ -317,6 +318,9 @@ export function bindMenubar() {
   );
   dom.miWordWrap.addEventListener("click", () =>
     runMenuAction(() => hooks.setWordWrap(!state.displayPrefs.wordWrap))
+  );
+  dom.miSpellcheck.addEventListener("click", () =>
+    runMenuAction(() => hooks.setSpellcheck(!state.displayPrefs.spellcheck))
   );
   dom.miScrollSync.addEventListener("click", () =>
     runMenuAction(() => hooks.setScrollSync(!state.displayPrefs.scrollSync))

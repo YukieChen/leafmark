@@ -15,6 +15,7 @@ const DISPLAY_PREFS_KEY = "leafmark.displayPrefs.v1";
 const DEFAULT_DISPLAY_PREFS = {
   language: DEFAULT_LANGUAGE,
   wordWrap: true,
+  spellcheck: false,
   scrollSync: true,
   outlineOpen: false,
   lastFolderPath: null,
@@ -144,6 +145,7 @@ const dom = {
   miOutline: document.getElementById("mi-outline"),
   miShowToolbar: document.getElementById("mi-show-toolbar"),
   miWordWrap: document.getElementById("mi-word-wrap"),
+  miSpellcheck: document.getElementById("mi-spellcheck"),
   miScrollSync: document.getElementById("mi-scroll-sync"),
   miZoomIn: document.getElementById("mi-zoom-in"),
   miZoomOut: document.getElementById("mi-zoom-out"),
@@ -305,6 +307,7 @@ const dom = {
   dsPreviewSize: document.getElementById("ds-preview-size"),
   dsZoomPercent: document.getElementById("ds-zoom-percent"),
   dsWordWrap: document.getElementById("ds-word-wrap"),
+  dsSpellcheck: document.getElementById("ds-spellcheck"),
   dsScrollSync: document.getElementById("ds-scroll-sync"),
   dsShowToolbar: document.getElementById("ds-show-toolbar"),
   dsRestoreSession: document.getElementById("ds-restore-session"),
