@@ -21,6 +21,7 @@ let hooks = {
   openGotoLineDialog: () => {},
   applyMarkdownFormat: () => {},
   setViewMode: () => {},
+  toggleFocusMode: () => {},
   setOutlineOpen: () => {},
   setShowToolbar: () => {},
   setWordWrap: () => {},
@@ -301,6 +302,7 @@ export function bindMenubar() {
   dom.miFmtLink?.addEventListener("click", () => runMenuAction(() => hooks.applyMarkdownFormat("link")));
 
   // View menu
+  dom.miFocusMode.addEventListener("click", () => runMenuAction(hooks.toggleFocusMode));
   dom.miFolderSidebar.addEventListener("click", () =>
     runMenuAction(() => hooks.setFolderVisible(!state.displayPrefs.showFolderSidebar))
   );

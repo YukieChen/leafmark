@@ -636,8 +636,24 @@ export function handleListEnterCommand(view) {
   return false;
 }
 
-const bracketPairs = { "(": ")", "[": "]", "{": "}" };
+const bracketPairs = { "(": ")", "[": "]", "{": "}", "`": "`", '"': '"' };
 const closingBrackets = Object.values(bracketPairs);
+
+function followsTwoBackticks(doc, from) {
+  return doc.sliceString(Math.max(0, from - 2), from) === "``";
+}
+
+function isEscaped(doc, from) {
+  let start = from;
+  while (start > 0 && doc.sliceString(start - 1, start) === "\\") start--;
+  return (from - start) % 2 === 1;
+}
+
+function shouldPairQuote(doc, from, text, after) {
+  if (/\w/.test(after)) return false;
+  if (text === "`") return !followsTwoBackticks(doc, from);
+  return !/\w/.test(doc.sliceString(Math.max(0, from - 1), from));
+}
 
 export function handleAutoCloseBracketInput(view, from, to, text) {
   const { state } = view;
@@ -649,26 +665,31 @@ export function handleAutoCloseBracketInput(view, from, to, text) {
   const EditorSelection = state.selection.constructor;
   let handled = false;
   const change = state.changeByRange(({ from, to, anchor, head, empty }) => {
-    if (!close) {
-      const range = EditorSelection.cursor(from + 1);
-      if (empty && state.sliceDoc(from, from + 1) === text) {
-        handled = true;
-        return { range };
-      }
-      return { changes: { from, to, insert: text }, range };
-    }
-    if (!empty) {
+    if (close && !empty) {
       handled = true;
       return {
         changes: [{ from, insert: text }, { from: to, insert: close }],
         range: EditorSelection.range(anchor + 1, head + 1),
       };
     }
-    const pair = !/[a-zA-Z0-9]/.test(state.sliceDoc(from, from + 1));
-    handled ||= pair;
+    const range = EditorSelection.cursor(from + 1);
+    if (close === text && isEscaped(state.doc, from)) {
+      handled = true;
+      return { changes: { from, insert: text }, range };
+    }
+    const after = state.sliceDoc(from, from + 1);
+    if (empty && (!close || close === text) && after === text) {
+      handled = true;
+      return { range };
+    }
+    if (!close) return { changes: { from, to, insert: text }, range };
+    const pair = close === text
+      ? shouldPairQuote(state.doc, from, text, after)
+      : !/[a-zA-Z0-9]/.test(after);
+    handled ||= pair || close === text;
     return {
       changes: { from, insert: pair ? text + close : text },
-      range: EditorSelection.cursor(from + 1),
+      range,
     };
   });
   if (!handled) return false;
@@ -695,8 +716,12 @@ export function handleAutoCloseBracketBackspace(view) {
   if (view.state.readOnly || view.composing) return false;
   const { state } = view;
 
-  const inPair = ({ empty, from }) => empty && from > 0 &&
-    bracketPairs[state.sliceDoc(from - 1, from)] === state.sliceDoc(from, from + 1);
+  const inPair = ({ empty, from }) => {
+    if (!empty || !from) return false;
+    const before = state.sliceDoc(from - 1, from);
+    return bracketPairs[before] === state.sliceDoc(from, from + 1) &&
+      !(before === "`" && followsTwoBackticks(state.doc, from));
+  };
   if (!state.selection.ranges.some(inPair)) return false;
 
   const EditorSelection = state.selection.constructor;
