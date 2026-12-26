@@ -104,7 +104,9 @@ const state = {
   renderSeq: 0,
   externalChanges: new Map(),
   lastExternalCheckAt: 0,
+  activeMenu: null,
   recentMenuOpen: false,
+  recentMenuSeq: 0,
   editorReadOnly: false,
   editorSyntaxDisabled: false,
 };
@@ -117,25 +119,46 @@ const syntaxHighlightCompartment = new Compartment();
 let suppressEditorChange = false;
 
 const dom = {
+  menubar: document.getElementById("menubar"),
+  menuTriggers: Array.from(document.querySelectorAll(".menubar-trigger[data-menu]")),
+  menuDropdowns: Array.from(document.querySelectorAll(".menubar-dropdown[data-menu]")),
+  miNew: document.getElementById("mi-new"),
+  miOpen: document.getElementById("mi-open"),
+  recentSubmenuWrap: document.getElementById("recent-submenu-wrap"),
+  miRecentFiles: document.getElementById("mi-recent-files"),
+  recentFilesMenu: document.getElementById("recent-files-menu"),
+  miSave: document.getElementById("mi-save"),
+  miSaveAs: document.getElementById("mi-save-as"),
+  miSaveAll: document.getElementById("mi-save-all"),
+  miExportPdf: document.getElementById("mi-export-pdf"),
+  miPrint: document.getElementById("mi-print"),
+  miCloseTab: document.getElementById("mi-close-tab"),
+  miUndo: document.getElementById("mi-undo"),
+  miRedo: document.getElementById("mi-redo"),
+  miFind: document.getElementById("mi-find"),
+  miReplace: document.getElementById("mi-replace"),
+  miFindAll: document.getElementById("mi-find-all"),
+  miGotoLine: document.getElementById("mi-goto-line"),
+  miModeButtons: Array.from(document.querySelectorAll(".menu-item[data-mode]")),
+  miOutline: document.getElementById("mi-outline"),
+  miWordWrap: document.getElementById("mi-word-wrap"),
+  miScrollSync: document.getElementById("mi-scroll-sync"),
+  miZoomIn: document.getElementById("mi-zoom-in"),
+  miZoomOut: document.getElementById("mi-zoom-out"),
+  miZoomReset: document.getElementById("mi-zoom-reset"),
+  miDisplaySettings: document.getElementById("mi-display-settings"),
+  miThemeManager: document.getElementById("mi-theme-manager"),
+  miToggleTheme: document.getElementById("mi-toggle-theme"),
+  miToggleThemeLabel: document.getElementById("mi-toggle-theme-label"),
+
   toolbar: document.getElementById("toolbar"),
   btnNew: document.getElementById("btn-new"),
   btnOpen: document.getElementById("btn-open"),
-  btnRecentFiles: document.getElementById("btn-recent-files"),
-  recentFilesMenu: document.getElementById("recent-files-menu"),
   btnSave: document.getElementById("btn-save"),
-  btnSaveAs: document.getElementById("btn-save-as"),
-  btnSaveAll: document.getElementById("btn-save-all"),
   btnUndo: document.getElementById("btn-undo"),
   btnRedo: document.getElementById("btn-redo"),
   btnSearch: document.getElementById("btn-search"),
-  btnExportPdf: document.getElementById("btn-export-pdf"),
-  btnPrint: document.getElementById("btn-print"),
   btnOutline: document.getElementById("btn-outline"),
-  btnWordWrap: document.getElementById("btn-word-wrap"),
-  btnScrollSync: document.getElementById("btn-scroll-sync"),
-  btnDisplaySettings: document.getElementById("btn-display-settings"),
-  btnThemeManager: document.getElementById("btn-theme-manager"),
-  btnTheme: document.getElementById("btn-theme"),
   modeButtons: Array.from(document.querySelectorAll(".seg-btn[data-mode]")),
 
   tabList: document.getElementById("tab-list"),
@@ -531,7 +554,10 @@ function applyLeafmarkTheme(theme) {
   state.activeTheme = theme;
   state.theme = theme.isDark ? "dark" : "light";
   document.documentElement.dataset.theme = state.theme;
-  dom.btnTheme.textContent = state.theme === "dark" ? "☀️" : "🌙";
+  if (dom.miToggleThemeLabel) {
+    dom.miToggleThemeLabel.textContent =
+      state.theme === "dark" ? "切換淺色主題" : "切換深色主題";
+  }
 
   const u = theme.ui;
   setCssVar("--bg", u.bg);
@@ -594,7 +620,10 @@ function applyTheme(theme) {
   }
   state.theme = theme === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = state.theme;
-  dom.btnTheme.textContent = state.theme === "dark" ? "☀️" : "🌙";
+  if (dom.miToggleThemeLabel) {
+    dom.miToggleThemeLabel.textContent =
+      state.theme === "dark" ? "切換淺色主題" : "切換深色主題";
+  }
   try {
     localStorage.setItem("leafmark.theme", state.theme);
   } catch {
@@ -1316,6 +1345,13 @@ function initEditor() {
   });
 }
 
+function setMenuItemChecked(el, checked) {
+  if (!el) return;
+  const val = Boolean(checked);
+  el.classList.toggle("checked", val);
+  el.setAttribute("aria-checked", String(val));
+}
+
 function setViewMode(mode, { isUserAction = false } = {}) {
   state.viewMode = mode;
   if (isUserAction) {
@@ -1325,6 +1361,9 @@ function setViewMode(mode, { isUserAction = false } = {}) {
   dom.workspace.classList.add(`mode-${mode}`);
   for (const btn of dom.modeButtons) {
     btn.classList.toggle("active", btn.dataset.mode === mode);
+  }
+  for (const item of dom.miModeButtons) {
+    setMenuItemChecked(item, item.dataset.mode === mode);
   }
   if (mode === "split") {
     applySplitRatio(state.splitRatio);
@@ -1497,14 +1536,9 @@ function applyDisplayPrefs({ persist = true, immediate = false } = {}) {
   document.documentElement.style.setProperty("--preview-font-size", previewFontSize);
 
   dom.editorPane.classList.toggle("no-wrap", !prefs.wordWrap);
-  if (dom.btnWordWrap) {
-    dom.btnWordWrap.classList.toggle("active", prefs.wordWrap);
-    dom.btnWordWrap.setAttribute("aria-pressed", String(prefs.wordWrap));
-  }
-  if (dom.btnScrollSync) {
-    dom.btnScrollSync.classList.toggle("active", prefs.scrollSync);
-    dom.btnScrollSync.setAttribute("aria-pressed", String(prefs.scrollSync));
-  }
+  setMenuItemChecked(dom.miWordWrap, prefs.wordWrap);
+  setMenuItemChecked(dom.miScrollSync, prefs.scrollSync);
+  setMenuItemChecked(dom.miOutline, prefs.outlineOpen);
   if (dom.btnOutline) {
     dom.btnOutline.classList.toggle("active", prefs.outlineOpen);
     dom.btnOutline.setAttribute("aria-pressed", String(prefs.outlineOpen));
@@ -1853,12 +1887,12 @@ function renderTabs() {
 function updateUndoRedoButtons() {
   const active = state.workspace.activeTab;
   const isReadOnly = Boolean(active?.readOnly);
-  if (dom.btnUndo) {
-    dom.btnUndo.disabled = isReadOnly || !(active && active.canUndo);
-  }
-  if (dom.btnRedo) {
-    dom.btnRedo.disabled = isReadOnly || !(active && active.canRedo);
-  }
+  const undoDisabled = isReadOnly || !(active && active.canUndo);
+  const redoDisabled = isReadOnly || !(active && active.canRedo);
+  if (dom.btnUndo) dom.btnUndo.disabled = undoDisabled;
+  if (dom.miUndo) dom.miUndo.disabled = undoDisabled;
+  if (dom.btnRedo) dom.btnRedo.disabled = redoDisabled;
+  if (dom.miRedo) dom.miRedo.disabled = redoDisabled;
 }
 
 function formatBytes(bytes) {
@@ -1914,17 +1948,21 @@ function updateToolbarForActiveTab(active) {
     dom.btnSave.disabled = isReadOnly;
     dom.btnSave.title = isReadOnly ? roTitle : "存檔 (Ctrl+S)";
   }
-  if (dom.btnSaveAs) {
-    dom.btnSaveAs.disabled = isReadOnly;
-    dom.btnSaveAs.title = isReadOnly ? roTitle : "另存新檔 (Ctrl+Shift+S)";
+  if (dom.miSave) {
+    dom.miSave.disabled = isReadOnly;
+    dom.miSave.title = isReadOnly ? roTitle : "";
   }
-  if (dom.btnExportPdf) {
-    dom.btnExportPdf.disabled = isReadOnly;
-    dom.btnExportPdf.title = isReadOnly ? roTitle : "匯出 PDF 與樣式設定";
+  if (dom.miSaveAs) {
+    dom.miSaveAs.disabled = isReadOnly;
+    dom.miSaveAs.title = isReadOnly ? roTitle : "";
   }
-  if (dom.btnPrint) {
-    dom.btnPrint.disabled = isReadOnly;
-    dom.btnPrint.title = isReadOnly ? roTitle : "列印 (Ctrl+P)";
+  if (dom.miExportPdf) {
+    dom.miExportPdf.disabled = isReadOnly;
+    dom.miExportPdf.title = isReadOnly ? roTitle : "";
+  }
+  if (dom.miPrint) {
+    dom.miPrint.disabled = isReadOnly;
+    dom.miPrint.title = isReadOnly ? roTitle : "";
   }
   for (const btn of dom.modeButtons) {
     if (btn.dataset.mode === "split" || btn.dataset.mode === "preview") {
@@ -1934,6 +1972,12 @@ function updateToolbarForActiveTab(active) {
         : btn.dataset.mode === "split"
           ? "雙欄即時預覽"
           : "純預覽模式";
+    }
+  }
+  for (const item of dom.miModeButtons) {
+    if (item.dataset.mode === "split" || item.dataset.mode === "preview") {
+      item.disabled = isReadOnly;
+      item.title = isReadOnly ? roTitle : "";
     }
   }
   updateUndoRedoButtons();
@@ -2505,17 +2549,50 @@ async function checkExternalChanges({ force = false } = {}) {
   }
 }
 
-// ---------- Recent Files Dropdown (Issue #19) ----------
+// ---------- Desktop Menubar & Recent Files Submenu ----------
 
 function closeRecentFilesMenu() {
+  state.recentMenuSeq += 1;
   if (!state.recentMenuOpen) return;
   state.recentMenuOpen = false;
   if (dom.recentFilesMenu) {
     dom.recentFilesMenu.classList.add("hidden");
   }
-  if (dom.btnRecentFiles) {
-    dom.btnRecentFiles.setAttribute("aria-expanded", "false");
+  if (dom.miRecentFiles) {
+    dom.miRecentFiles.setAttribute("aria-expanded", "false");
   }
+}
+
+function closeMenubar() {
+  closeRecentFilesMenu();
+  if (!state.activeMenu) return;
+  state.activeMenu = null;
+  for (const dd of dom.menuDropdowns) {
+    dd.classList.add("hidden");
+  }
+  for (const tr of dom.menuTriggers) {
+    tr.setAttribute("aria-expanded", "false");
+  }
+}
+
+function openMenubarMenu(name) {
+  if (!name) {
+    closeMenubar();
+    return;
+  }
+  closeRecentFilesMenu();
+  state.activeMenu = name;
+  for (const dd of dom.menuDropdowns) {
+    dd.classList.toggle("hidden", dd.dataset.menu !== name);
+  }
+  for (const tr of dom.menuTriggers) {
+    tr.setAttribute("aria-expanded", String(tr.dataset.menu === name));
+  }
+}
+
+function runMenuAction(fn) {
+  closeMenubar();
+  fn();
 }
 
 function splitFileDisplay(fullPath) {
@@ -2534,9 +2611,8 @@ function shortenPathForDisplay(dirPath, maxLen = 48) {
   return "…" + dirPath.slice(-(maxLen - 1));
 }
 
-async function renderRecentFilesMenu() {
-  if (!dom.recentFilesMenu) return;
-  dom.recentFilesMenu.textContent = "";
+async function renderRecentFilesMenu(seq) {
+  if (!dom.recentFilesMenu) return false;
 
   let files = [];
   try {
@@ -2546,12 +2622,18 @@ async function renderRecentFilesMenu() {
     files = [];
   }
 
+  if (seq !== state.recentMenuSeq || !state.recentMenuOpen || state.activeMenu !== "file") {
+    return false;
+  }
+
+  dom.recentFilesMenu.textContent = "";
+
   if (files.length === 0) {
     const empty = document.createElement("div");
     empty.className = "recent-menu-empty";
     empty.textContent = "尚無近期檔案";
     dom.recentFilesMenu.appendChild(empty);
-    return;
+    return true;
   }
 
   const frag = document.createDocumentFragment();
@@ -2576,7 +2658,7 @@ async function renderRecentFilesMenu() {
     }
 
     btn.addEventListener("click", () => {
-      closeRecentFilesMenu();
+      closeMenubar();
       openFilePaths([fullPath]);
     });
     frag.appendChild(btn);
@@ -2598,26 +2680,27 @@ async function renderRecentFilesMenu() {
     } catch (err) {
       setStatusMessage(`清除失敗：${err}`, true);
     }
-    closeRecentFilesMenu();
+    closeMenubar();
   });
   frag.appendChild(clearBtn);
 
   dom.recentFilesMenu.appendChild(frag);
+  return true;
 }
 
-async function toggleRecentFilesMenu() {
-  if (state.recentMenuOpen) {
-    closeRecentFilesMenu();
+async function openRecentFilesSubmenu() {
+  if (state.recentMenuOpen) return;
+  const seq = ++state.recentMenuSeq;
+  state.recentMenuOpen = true;
+  const rendered = await renderRecentFilesMenu(seq);
+  if (!rendered || seq !== state.recentMenuSeq || !state.recentMenuOpen || state.activeMenu !== "file") {
     return;
   }
-  state.recentMenuOpen = true;
-  await renderRecentFilesMenu();
-  if (!state.recentMenuOpen) return;
   if (dom.recentFilesMenu) {
     dom.recentFilesMenu.classList.remove("hidden");
   }
-  if (dom.btnRecentFiles) {
-    dom.btnRecentFiles.setAttribute("aria-expanded", "true");
+  if (dom.miRecentFiles) {
+    dom.miRecentFiles.setAttribute("aria-expanded", "true");
   }
 }
 
@@ -3953,9 +4036,9 @@ function setupShortcuts() {
       } else {
         handleUndo();
       }
-    } else if (e.key === "Escape" && state.recentMenuOpen) {
+    } else if (e.key === "Escape" && (state.activeMenu || state.recentMenuOpen)) {
       e.preventDefault();
-      closeRecentFilesMenu();
+      closeMenubar();
     } else if (e.key === "Escape" && state.gotoLineOpen && !state.modalOpen) {
       e.preventDefault();
       closeGotoLineDialog();
@@ -4070,31 +4153,126 @@ async function setupTauriEvents() {
   });
 }
 
+function bindMenubar() {
+  for (const trigger of dom.menuTriggers) {
+    const name = trigger.dataset.menu;
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (state.activeMenu === name) {
+        closeMenubar();
+      } else {
+        openMenubarMenu(name);
+      }
+    });
+    trigger.addEventListener("mouseenter", () => {
+      if (state.activeMenu && state.activeMenu !== name) {
+        openMenubarMenu(name);
+      }
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    if (state.activeMenu && dom.menubar && !dom.menubar.contains(e.target)) {
+      closeMenubar();
+    }
+  });
+  window.addEventListener("blur", closeMenubar);
+
+  // Recent files submenu hover/click
+  dom.recentSubmenuWrap.addEventListener("mouseenter", openRecentFilesSubmenu);
+  dom.miRecentFiles.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.recentMenuOpen) {
+      closeRecentFilesMenu();
+    } else {
+      openRecentFilesSubmenu();
+    }
+  });
+  for (const dd of dom.menuDropdowns) {
+    if (dd.dataset.menu !== "file") continue;
+    for (const item of dd.querySelectorAll(":scope > .menu-item")) {
+      item.addEventListener("mouseenter", closeRecentFilesMenu);
+    }
+  }
+
+  // File menu
+  dom.miNew.addEventListener("click", () => runMenuAction(handleNewTab));
+  dom.miOpen.addEventListener("click", () => runMenuAction(handleOpenFiles));
+  dom.miSave.addEventListener("click", () => runMenuAction(handleSaveActive));
+  dom.miSaveAs.addEventListener("click", () => runMenuAction(handleSaveAsActive));
+  dom.miSaveAll.addEventListener("click", () => runMenuAction(handleSaveAll));
+  dom.miExportPdf.addEventListener("click", () => runMenuAction(openExportModal));
+  dom.miPrint.addEventListener("click", () => runMenuAction(() => handlePrintDocument()));
+  dom.miCloseTab.addEventListener("click", () =>
+    runMenuAction(() => {
+      if (state.workspace.activeTabId != null) {
+        handleCloseTab(state.workspace.activeTabId);
+      }
+    })
+  );
+
+  // Edit menu
+  dom.miUndo.addEventListener("click", () => runMenuAction(handleUndo));
+  dom.miRedo.addEventListener("click", () => runMenuAction(handleRedo));
+  dom.miFind.addEventListener("click", () =>
+    runMenuAction(() => openSearchPanel("currentTab", "search"))
+  );
+  dom.miReplace.addEventListener("click", () =>
+    runMenuAction(() => openSearchPanel(null, "replace"))
+  );
+  dom.miFindAll.addEventListener("click", () =>
+    runMenuAction(() => openSearchPanel("allOpenTabs", "search"))
+  );
+  dom.miGotoLine.addEventListener("click", () => runMenuAction(openGotoLineDialog));
+
+  // View menu
+  for (const item of dom.miModeButtons) {
+    item.addEventListener("click", () =>
+      runMenuAction(() => setViewMode(item.dataset.mode, { isUserAction: true }))
+    );
+  }
+  dom.miOutline.addEventListener("click", () =>
+    runMenuAction(() => setOutlineOpen(!state.displayPrefs.outlineOpen))
+  );
+  dom.miWordWrap.addEventListener("click", () =>
+    runMenuAction(() => setWordWrap(!state.displayPrefs.wordWrap))
+  );
+  dom.miScrollSync.addEventListener("click", () =>
+    runMenuAction(() => setScrollSync(!state.displayPrefs.scrollSync))
+  );
+  dom.miZoomIn.addEventListener("click", () => runMenuAction(() => adjustZoom(10)));
+  dom.miZoomOut.addEventListener("click", () => runMenuAction(() => adjustZoom(-10)));
+  dom.miZoomReset.addEventListener("click", () =>
+    runMenuAction(() => setZoomPercent(100, { immediate: true }))
+  );
+
+  // Settings menu
+  dom.miDisplaySettings.addEventListener("click", () => runMenuAction(openDisplayModal));
+  dom.miThemeManager.addEventListener("click", () => runMenuAction(openThemeModal));
+  dom.miToggleTheme.addEventListener("click", () =>
+    runMenuAction(async () => {
+      const targetId = state.theme === "dark" ? "builtin-light" : "builtin-dark";
+      try {
+        const applied = await invoke("set_active_theme", { themeId: targetId });
+        applyLeafmarkTheme(applied);
+      } catch {
+        applyTheme(state.theme === "dark" ? "light" : "dark");
+      }
+    })
+  );
+}
+
 function bindUI() {
+  bindMenubar();
+
   dom.btnNew.addEventListener("click", handleNewTab);
   dom.btnAddTab.addEventListener("click", handleNewTab);
   dom.btnEmptyNew.addEventListener("click", handleNewTab);
 
   dom.btnOpen.addEventListener("click", handleOpenFiles);
   dom.btnEmptyOpen.addEventListener("click", handleOpenFiles);
-  dom.btnRecentFiles?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    toggleRecentFilesMenu();
-  });
-  document.addEventListener("click", (e) => {
-    if (
-      state.recentMenuOpen &&
-      dom.recentFilesMenu &&
-      !dom.recentFilesMenu.contains(e.target) &&
-      !dom.btnRecentFiles?.contains(e.target)
-    ) {
-      closeRecentFilesMenu();
-    }
-  });
 
   dom.btnSave.addEventListener("click", handleSaveActive);
-  dom.btnSaveAs.addEventListener("click", handleSaveAsActive);
-  dom.btnSaveAll.addEventListener("click", handleSaveAll);
   dom.btnUndo.addEventListener("click", handleUndo);
   dom.btnRedo.addEventListener("click", handleRedo);
 
@@ -4106,12 +4284,8 @@ function bindUI() {
     }
   });
 
-  dom.btnThemeManager.addEventListener("click", openThemeModal);
   dom.btnOutline?.addEventListener("click", () => setOutlineOpen(!state.displayPrefs.outlineOpen));
   dom.btnCloseOutline?.addEventListener("click", () => setOutlineOpen(false));
-  dom.btnWordWrap.addEventListener("click", () => setWordWrap(!state.displayPrefs.wordWrap));
-  dom.btnScrollSync.addEventListener("click", () => setScrollSync(!state.displayPrefs.scrollSync));
-  dom.btnDisplaySettings.addEventListener("click", openDisplayModal);
   dom.btnCloseDisplayModal.addEventListener("click", closeDisplayModal);
   dom.btnDisplayClose.addEventListener("click", closeDisplayModal);
   dom.btnDisplayReset.addEventListener("click", () => {
@@ -4179,8 +4353,6 @@ function bindUI() {
   window.addEventListener("resize", requestEditorMeasure);
   window.addEventListener("focus", () => checkExternalChanges());
 
-  dom.btnExportPdf.addEventListener("click", openExportModal);
-  dom.btnPrint.addEventListener("click", () => handlePrintDocument());
   dom.btnCloseExportModal.addEventListener("click", closeExportModal);
   dom.btnExportCancel.addEventListener("click", closeExportModal);
   dom.btnExportOpenDir.addEventListener("click", handleOpenExportStylesDir);
@@ -4280,16 +4452,6 @@ function bindUI() {
     }
   });
   dom.btnImportThemeFile.addEventListener("click", handleImportThemeFile);
-
-  dom.btnTheme.addEventListener("click", async () => {
-    const targetId = state.theme === "dark" ? "builtin-light" : "builtin-dark";
-    try {
-      const applied = await invoke("set_active_theme", { themeId: targetId });
-      applyLeafmarkTheme(applied);
-    } catch {
-      applyTheme(state.theme === "dark" ? "light" : "dark");
-    }
-  });
 
   for (const btn of dom.modeButtons) {
     btn.addEventListener("click", () => setViewMode(btn.dataset.mode, { isUserAction: true }));

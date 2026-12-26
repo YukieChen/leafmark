@@ -8,7 +8,71 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Top Toolbar -->
+    <!-- Classic Desktop Menu Bar -->
+    <nav id="menubar" class="menubar" role="menubar" aria-label="主選單">
+      <div class="menubar-item">
+        <button id="menu-file-btn" class="menubar-trigger" type="button" data-menu="file" role="menuitem" aria-haspopup="menu" aria-expanded="false">檔案</button>
+        <div id="menu-file" class="menubar-dropdown hidden" data-menu="file" role="menu" aria-label="檔案">
+          <button id="mi-new" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">新增頁籤</span><span class="menu-shortcut">Ctrl+N</span></button>
+          <button id="mi-open" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">開啟檔案…</span><span class="menu-shortcut">Ctrl+O</span></button>
+          <div id="recent-submenu-wrap" class="menu-submenu-wrap">
+            <button id="mi-recent-files" class="menu-item" type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">近期檔案</span><span class="menu-shortcut">▸</span></button>
+            <div id="recent-files-menu" class="menubar-submenu hidden" role="menu" aria-label="近期開啟的檔案"></div>
+          </div>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-save" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">存檔</span><span class="menu-shortcut">Ctrl+S</span></button>
+          <button id="mi-save-as" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">另存新檔…</span><span class="menu-shortcut">Ctrl+Shift+S</span></button>
+          <button id="mi-save-all" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">全部存檔</span><span class="menu-shortcut">Ctrl+Alt+S</span></button>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-export-pdf" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">匯出 PDF…</span><span class="menu-shortcut"></span></button>
+          <button id="mi-print" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">列印</span><span class="menu-shortcut">Ctrl+P</span></button>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-close-tab" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">關閉頁籤</span><span class="menu-shortcut">Ctrl+W</span></button>
+        </div>
+      </div>
+
+      <div class="menubar-item">
+        <button id="menu-edit-btn" class="menubar-trigger" type="button" data-menu="edit" role="menuitem" aria-haspopup="menu" aria-expanded="false">編輯</button>
+        <div id="menu-edit" class="menubar-dropdown hidden" data-menu="edit" role="menu" aria-label="編輯">
+          <button id="mi-undo" class="menu-item" type="button" role="menuitem" disabled><span class="menu-check" aria-hidden="true"></span><span class="menu-label">復原</span><span class="menu-shortcut">Ctrl+Z</span></button>
+          <button id="mi-redo" class="menu-item" type="button" role="menuitem" disabled><span class="menu-check" aria-hidden="true"></span><span class="menu-label">重做</span><span class="menu-shortcut">Ctrl+Y</span></button>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-find" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">尋找</span><span class="menu-shortcut">Ctrl+F</span></button>
+          <button id="mi-replace" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">取代</span><span class="menu-shortcut">Ctrl+H</span></button>
+          <button id="mi-find-all" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">跨頁籤搜尋</span><span class="menu-shortcut">Ctrl+Shift+F</span></button>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-goto-line" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">跳至行號…</span><span class="menu-shortcut">Ctrl+G</span></button>
+        </div>
+      </div>
+
+      <div class="menubar-item">
+        <button id="menu-view-btn" class="menubar-trigger" type="button" data-menu="view" role="menuitem" aria-haspopup="menu" aria-expanded="false">檢視</button>
+        <div id="menu-view" class="menubar-dropdown hidden" data-menu="view" role="menu" aria-label="檢視">
+          <button id="mi-mode-edit" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="edit"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">純編輯模式</span><span class="menu-shortcut"></span></button>
+          <button id="mi-mode-split" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true" data-mode="split"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">雙欄即時預覽</span><span class="menu-shortcut"></span></button>
+          <button id="mi-mode-preview" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="preview"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">純預覽模式</span><span class="menu-shortcut"></span></button>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-outline" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">大綱側欄</span><span class="menu-shortcut"></span></button>
+          <button id="mi-word-wrap" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">自動折行</span><span class="menu-shortcut"></span></button>
+          <button id="mi-scroll-sync" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">同步捲動</span><span class="menu-shortcut"></span></button>
+          <div class="menu-sep" role="separator"></div>
+          <button id="mi-zoom-in" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">放大</span><span class="menu-shortcut">Ctrl++</span></button>
+          <button id="mi-zoom-out" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">縮小</span><span class="menu-shortcut">Ctrl+-</span></button>
+          <button id="mi-zoom-reset" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">重設縮放</span><span class="menu-shortcut">Ctrl+0</span></button>
+        </div>
+      </div>
+
+      <div class="menubar-item">
+        <button id="menu-settings-btn" class="menubar-trigger" type="button" data-menu="settings" role="menuitem" aria-haspopup="menu" aria-expanded="false">設定</button>
+        <div id="menu-settings" class="menubar-dropdown hidden" data-menu="settings" role="menu" aria-label="設定">
+          <button id="mi-display-settings" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">顯示設定…</span><span class="menu-shortcut"></span></button>
+          <button id="mi-theme-manager" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">主題管理…</span><span class="menu-shortcut"></span></button>
+          <button id="mi-toggle-theme" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span id="mi-toggle-theme-label" class="menu-label">切換深淺色主題</span><span class="menu-shortcut"></span></button>
+        </div>
+      </div>
+    </nav>
+
+    <!-- Compact Single-Line Toolbar -->
     <header id="toolbar" class="toolbar" role="toolbar" aria-label="主工具列">
       <div class="toolbar-group">
         <button id="btn-new" class="tb-btn" type="button" title="新增頁籤 (Ctrl+N)">
@@ -17,20 +81,8 @@
         <button id="btn-open" class="tb-btn" type="button" title="開啟檔案 (Ctrl+O)">
           <span class="tb-icon">📂</span><span>開啟</span>
         </button>
-        <div class="recent-dropdown-wrap">
-          <button id="btn-recent-files" class="tb-btn" type="button" title="近期開啟的檔案" aria-haspopup="menu" aria-expanded="false">
-            <span>近期 ▾</span>
-          </button>
-          <div id="recent-files-menu" class="recent-files-menu hidden" role="menu" aria-label="近期開啟的檔案"></div>
-        </div>
         <button id="btn-save" class="tb-btn" type="button" title="存檔 (Ctrl+S)">
           <span class="tb-icon">💾</span><span>存檔</span>
-        </button>
-        <button id="btn-save-as" class="tb-btn" type="button" title="另存新檔 (Ctrl+Shift+S)">
-          <span>另存</span>
-        </button>
-        <button id="btn-save-all" class="tb-btn" type="button" title="全部存檔 (Ctrl+Alt+S)">
-          <span>全部存檔</span>
         </button>
       </div>
 
@@ -49,43 +101,22 @@
 
       <div class="toolbar-group">
         <button id="btn-search" class="tb-btn" type="button" title="搜尋與取代 (Ctrl+F / Ctrl+H / Ctrl+Shift+F)">
-          <span class="tb-icon">🔍</span><span>搜尋取代</span>
-        </button>
-        <button id="btn-export-pdf" class="tb-btn" type="button" title="匯出 PDF 與樣式設定">
-          <span class="tb-icon">📄</span><span>匯出 PDF</span>
-        </button>
-        <button id="btn-print" class="tb-btn" type="button" title="列印 (Ctrl+P)">
-          <span class="tb-icon">🖨️</span><span>列印</span>
+          <span class="tb-icon">🔍</span><span>搜尋</span>
         </button>
       </div>
 
       <div class="toolbar-spacer"></div>
 
-      <div class="toolbar-group segmented" role="group" aria-label="檢視模式">
-        <button id="btn-mode-edit" class="seg-btn" data-mode="edit" type="button" title="純編輯模式">編輯</button>
-        <button id="btn-mode-split" class="seg-btn active" data-mode="split" type="button" title="雙欄即時預覽">雙欄</button>
-        <button id="btn-mode-preview" class="seg-btn" data-mode="preview" type="button" title="純預覽模式">預覽</button>
-      </div>
-
       <div class="toolbar-group">
         <button id="btn-outline" class="tb-btn" type="button" title="切換大綱側欄" aria-pressed="false">
           <span>大綱</span>
         </button>
-        <button id="btn-word-wrap" class="tb-btn active" type="button" title="切換自動折行" aria-pressed="true">
-          <span>自動折行</span>
-        </button>
-        <button id="btn-scroll-sync" class="tb-btn" type="button" title="切換編輯區與預覽區同步捲動" aria-pressed="false">
-          <span>同步捲動</span>
-        </button>
-        <button id="btn-display-settings" class="tb-btn" type="button" title="顯示設定（字體、字級、自動折行、縮放）" aria-label="開啟顯示設定">
-          <span class="tb-icon">⚙</span><span>顯示設定</span>
-        </button>
-        <button id="btn-theme-manager" class="tb-btn" type="button" title="主題管理（Bear Theme / VS Code Marketplace）" aria-label="開啟主題管理">
-          <span class="tb-icon">🎨</span><span>主題</span>
-        </button>
-        <button id="btn-theme" class="tb-btn icon-only" type="button" title="切換深淺色主題" aria-label="切換深淺色主題">
-          🌙
-        </button>
+      </div>
+
+      <div class="toolbar-group segmented" role="group" aria-label="檢視模式">
+        <button id="btn-mode-edit" class="seg-btn" data-mode="edit" type="button" title="純編輯模式">編輯</button>
+        <button id="btn-mode-split" class="seg-btn active" data-mode="split" type="button" title="雙欄即時預覽">雙欄</button>
+        <button id="btn-mode-preview" class="seg-btn" data-mode="preview" type="button" title="純預覽模式">預覽</button>
       </div>
     </header>
 

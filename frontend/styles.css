@@ -145,27 +145,170 @@ body {
   height: 100vh;
 }
 
-/* Toolbar */
-.toolbar {
+/* Desktop Menu Bar */
+.menubar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  row-gap: 4px;
-  column-gap: 6px;
-  padding: 5px 10px;
+  align-items: stretch;
+  height: 28px;
+  padding: 0 6px;
+  gap: 2px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   user-select: none;
+  position: relative;
+  z-index: 85;
+}
+
+.menubar-item {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.menubar-trigger {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  padding: 0 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 4px;
+  margin: 2px 0;
+  white-space: nowrap;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.menubar-trigger:hover,
+.menubar-trigger[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+
+.menubar-trigger[aria-expanded="true"] {
+  color: var(--accent);
+}
+
+.menubar-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  min-width: 220px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+  padding: 4px 0;
+  z-index: 85;
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.3;
+  padding: 5px 12px 5px 8px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.menu-item:disabled {
+  opacity: 0.42;
+  cursor: default;
+  pointer-events: none;
+}
+
+.menu-check {
+  width: 14px;
+  flex-shrink: 0;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.menu-item.checked .menu-check::before {
+  content: "✓";
+}
+
+.menu-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.menu-shortcut {
+  margin-left: 18px;
+  font-size: 11px;
+  color: var(--text-subtle);
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
+.menu-sep {
+  height: 1px;
+  margin: 4px 8px;
+  background: var(--border-subtle);
+}
+
+.menu-submenu-wrap {
+  position: relative;
+}
+
+.menubar-submenu {
+  position: absolute;
+  top: -4px;
+  left: calc(100% - 2px);
+  min-width: min(260px, calc(100vw - 236px));
+  max-width: min(420px, calc(100vw - 236px));
+  max-height: 360px;
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+  padding: 4px 0;
+  z-index: 86;
+}
+
+/* Compact Single-Line Toolbar */
+.toolbar {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 3px 8px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  user-select: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.toolbar::-webkit-scrollbar {
+  display: none;
 }
 
 .toolbar-group {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 3px;
   flex-shrink: 0;
-  max-width: 100%;
 }
 
 .toolbar-sep {
@@ -225,11 +368,6 @@ body {
   pointer-events: none;
 }
 
-.tb-btn.icon-only {
-  padding: 4px 7px;
-  font-size: 14px;
-}
-
 .tb-icon {
   font-size: 12px;
   line-height: 1;
@@ -255,6 +393,12 @@ body {
 .seg-btn.active {
   background: var(--accent);
   color: var(--accent-fg);
+}
+
+.seg-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+  pointer-events: none;
 }
 
 :root[data-theme="dark"] .seg-btn.active {
@@ -925,28 +1069,7 @@ body {
   flex-shrink: 0;
 }
 
-/* Recent Files Dropdown (Issue #19) */
-.recent-dropdown-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
-.recent-files-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  min-width: 280px;
-  max-width: min(440px, 90vw);
-  max-height: 380px;
-  overflow-y: auto;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: var(--shadow);
-  padding: 4px 0;
-  z-index: 80;
-}
+/* Recent Files Submenu Items */
 
 .recent-file-item {
   display: flex;
@@ -2020,6 +2143,7 @@ body {
   }
 
   body > *:not(#print-sheet),
+  #menubar,
   #search-dialog,
   #outline-pane,
   #large-file-banner {
