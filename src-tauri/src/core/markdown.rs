@@ -17,7 +17,142 @@ const SOURCE_LINE_TAGS: &[&str] = &[
     "pre",
     "hr",
     "div",
+    "details",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    pub fn as_class_slug(self) -> &'static str {
+        match self {
+            AlertKind::Note => "note",
+            AlertKind::Tip => "tip",
+            AlertKind::Important => "important",
+            AlertKind::Warning => "warning",
+            AlertKind::Caution => "caution",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AlertKind::Note => "Note",
+            AlertKind::Tip => "Tip",
+            AlertKind::Important => "Important",
+            AlertKind::Warning => "Warning",
+            AlertKind::Caution => "Caution",
+        }
+    }
+
+    pub fn border_hex(self) -> &'static str {
+        match self {
+            AlertKind::Note => "0969DA",
+            AlertKind::Tip => "1A7F37",
+            AlertKind::Important => "8250DF",
+            AlertKind::Warning => "9A6700",
+            AlertKind::Caution => "CF222E",
+        }
+    }
+
+    pub fn bg_hex(self) -> &'static str {
+        match self {
+            AlertKind::Note => "F0F6FC",
+            AlertKind::Tip => "F0FDF4",
+            AlertKind::Important => "F5F3FF",
+            AlertKind::Warning => "FFFBEB",
+            AlertKind::Caution => "FEF2F2",
+        }
+    }
+}
+
+/// Parses a standalone GFM alert marker line (e.g. `[!NOTE]`, `[!tip]`, `[!WARNING]`).
+pub fn parse_alert_marker(text: &str) -> Option<AlertKind> {
+    let trimmed = text.trim_matches([' ', '\t', '\r']);
+    if trimmed.eq_ignore_ascii_case("[!NOTE]") {
+        Some(AlertKind::Note)
+    } else if trimmed.eq_ignore_ascii_case("[!TIP]") {
+        Some(AlertKind::Tip)
+    } else if trimmed.eq_ignore_ascii_case("[!IMPORTANT]") {
+        Some(AlertKind::Important)
+    } else if trimmed.eq_ignore_ascii_case("[!WARNING]") {
+        Some(AlertKind::Warning)
+    } else if trimmed.eq_ignore_ascii_case("[!CAUTION]") {
+        Some(AlertKind::Caution)
+    } else {
+        None
+    }
+}
+
+/// Inspects the events immediately following `Event::Start(Tag::BlockQuote(_))`.
+/// Because `pulldown-cmark` splits `[` and `]` into separate `Event::Text` tokens,
+/// this collects consecutive `Event::Text` events inside the first paragraph until
+/// `SoftBreak`, `HardBreak`, or `End(TagEnd::Paragraph)`.
+/// Returns `Some((kind, skip_count, drop_empty_para))` where `skip_count` is the
+/// number of events to skip AFTER the `Start(BlockQuote)` event (including `Start(Paragraph)`,
+/// all marker `Text` events, and any trailing `SoftBreak`/`HardBreak` or `End(Paragraph)`).
+pub fn match_alert_blockquote<'a>(
+    mut events: impl Iterator<Item = &'a Event<'a>>,
+) -> Option<(AlertKind, usize, bool)> {
+    match events.next()? {
+        Event::Start(Tag::Paragraph) => {}
+        _ => return None,
+    }
+    let mut marker = String::new();
+    let mut consumed = 1usize; // Start(Paragraph)
+    loop {
+        match events.next()? {
+            Event::Text(text) => {
+                marker.push_str(text);
+                consumed += 1;
+                if marker.len() > 32 {
+                    return None;
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                let kind = parse_alert_marker(&marker)?;
+                return Some((kind, consumed + 1, false));
+            }
+            Event::End(TagEnd::Paragraph) => {
+                let kind = parse_alert_marker(&marker)?;
+                return Some((kind, consumed + 1, true));
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn is_allowed_alert_blockquote_class(value: &str) -> bool {
+    matches!(
+        value,
+        "md-alert md-alert-note"
+            | "md-alert md-alert-tip"
+            | "md-alert md-alert-important"
+            | "md-alert md-alert-warning"
+            | "md-alert md-alert-caution"
+    )
+}
+
+const FOOTNOTE_PREFIX: &str = "lm-fn-";
+
+fn footnote_id(label: &str) -> String {
+    use std::fmt::Write;
+    let mut id = String::from(FOOTNOTE_PREFIX);
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            id.push(char::from(byte));
+        } else {
+            // Escape '_' too so literal labels cannot collide with encoded bytes.
+            write!(id, "_{byte:02x}").expect("writing to a String is infallible");
+        }
+    }
+    id
+}
 
 fn is_source_line_tag(tag: &str) -> bool {
     SOURCE_LINE_TAGS.contains(&tag)
@@ -60,24 +195,63 @@ pub struct OutlineHeading {
     pub line: usize, // 1-based source line
 }
 
-fn yaml_frontmatter_end_offset(markdown: &str) -> usize {
-    let bytes = markdown.as_bytes();
-    let Some(first_nl) = bytes.iter().position(|&b| b == b'\n') else {
-        return 0;
+fn is_yaml_kv_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+        return false;
+    }
+    let Some((key, rest)) = trimmed.split_once(':') else {
+        return false;
     };
-    let first_line = markdown[..first_nl].trim_end_matches('\r');
+    if key.is_empty() || key != key.trim_end() {
+        return false;
+    }
+    if !key
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+    {
+        return false;
+    }
+    rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')
+}
+
+/// Extracts a leading YAML frontmatter block if present at the very start of `markdown`.
+/// Allows an optional UTF-8 BOM, requires opening `---` and closing `---` or `...` on
+/// standalone lines, and requires at least one YAML `key: value` line so a leading
+/// horizontal rule followed by a Setext H2 heading is not misclassified as frontmatter.
+/// Returns `(raw_yaml_without_delimiters, body_start_byte_offset)`.
+pub fn extract_yaml_frontmatter(markdown: &str) -> Option<(&str, usize)> {
+    let bytes = markdown.as_bytes();
+    let start = if markdown.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let rest = &bytes[start..];
+    let first_nl = rest.iter().position(|&b| b == b'\n')?;
+    let first_line = markdown[start..start + first_nl].trim_end_matches('\r');
     if first_line != "---" {
-        return 0;
+        return None;
     }
 
-    let mut pos = first_nl + 1;
+    let content_start = start + first_nl + 1;
+    let mut pos = content_start;
+    let mut has_kv = false;
     while pos <= bytes.len() {
         let next_nl = bytes[pos..].iter().position(|&b| b == b'\n');
         let line_end = next_nl.map_or(bytes.len(), |rel| pos + rel);
         let line = markdown[pos..line_end].trim_end_matches('\r');
         let trimmed = line.trim_end_matches([' ', '\t']);
         if trimmed == "---" || trimmed == "..." {
-            return next_nl.map_or(bytes.len(), |rel| pos + rel + 1);
+            if !has_kv {
+                return None;
+            }
+            let body_start = next_nl.map_or(bytes.len(), |rel| pos + rel + 1);
+            let raw_yaml = markdown[content_start..pos].trim_end_matches(['\r', '\n']);
+            return Some((raw_yaml, body_start));
+        }
+        if is_yaml_kv_line(line) {
+            has_kv = true;
         }
         let Some(rel) = next_nl else {
             break;
@@ -85,7 +259,7 @@ fn yaml_frontmatter_end_offset(markdown: &str) -> usize {
         pos += rel + 1;
     }
 
-    0
+    None
 }
 
 /// Extract document outline headings using `pulldown-cmark` as the single source of truth.
@@ -96,9 +270,10 @@ pub fn extract_outline(markdown: &str) -> Vec<OutlineHeading> {
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
 
     let line_starts = compute_line_starts(markdown);
-    let fm_end = yaml_frontmatter_end_offset(markdown);
+    let fm_end = extract_yaml_frontmatter(markdown).map_or(0, |(_, end)| end);
     let body = &markdown[fm_end..];
 
     let mut headings = Vec::new();
@@ -140,25 +315,106 @@ struct CodeBlockState {
     start_line: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    Standard,
+    Preview,
+    Export,
+}
+
+// Neutralize reserved attribute names, leaving tag boundaries and values intact.
+// The document-wide sanitizer drops the renamed attributes. Never parse a
+// fragment as a DOM: its closing tag may follow intervening Markdown.
+fn strip_raw_ids(mut raw: String) -> String {
+    let mut cursor = 0;
+    while let Some(offset) = raw[cursor..].find('<') {
+        cursor += offset + 1;
+        if !raw.as_bytes().get(cursor).is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        let delimiter = |c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>');
+        let Some(len) = raw[cursor..].find(|c| delimiter(c) || c == '<') else {
+            break;
+        };
+        let mut pos = cursor + len;
+        loop {
+            let attr = raw[pos..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+            pos = raw.len() - attr.len();
+            if attr.starts_with('>') {
+                // Only resume after the real tag end, never inside a quoted value.
+                cursor = pos + 1;
+                break;
+            }
+            if attr.is_empty() {
+                // An unmatched quote in a comment may hide a later real tag.
+                break;
+            }
+            // A stray '<' or leading '=' can be part of a malformed name.
+            // A new tag candidate will already be scanned by the outer loop.
+            if attr.starts_with('<') && attr.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
+                break;
+            }
+            let start = usize::from(attr.starts_with('='));
+            let end = attr[start..]
+                .find(|c| delimiter(c) || c == '=')
+                .map_or(attr.len(), |n| start + n);
+            let name = &attr[..end];
+            let rest = attr[end..].trim_ascii_start();
+            let Some(value) = rest.strip_prefix('=') else {
+                pos += end;
+                continue;
+            };
+            let value = value.trim_ascii_start();
+            let (value, tail) = match value.chars().next() {
+                Some(quote @ ('\'' | '"')) => {
+                    value[1..].split_once(quote).unwrap_or((&value[1..], ""))
+                }
+                _ => {
+                    let end = value
+                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                        .unwrap_or(value.len());
+                    value.split_at(end)
+                }
+            };
+            let next = raw.len() - tail.len();
+            // Only md-table-wrap is shared with raw HTML; footnote classes
+            // (including on inline sup) must still be renderer-owned.
+            if name.eq_ignore_ascii_case("id")
+                || (name.eq_ignore_ascii_case("class") && value != "md-table-wrap")
+            {
+                raw.replace_range(pos..pos + 1, "x");
+            }
+            pos = next;
+        }
+    }
+    raw
+}
+
 /// Render Markdown (with GFM tables, strikethrough, task lists, and syntax-highlighted
 /// fenced code blocks) into strictly sanitized HTML.
 /// Blocks `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`, `on*` event handlers,
 /// unsafe URL schemes, and non-checkbox `<input>` elements.
 pub fn render_markdown_safe(markdown: &str) -> String {
-    render_markdown_inner(markdown, false)
+    render_markdown_inner(markdown, RenderMode::Standard)
+}
+
+pub(super) fn render_markdown_for_export(markdown: &str) -> String {
+    render_markdown_inner(markdown, RenderMode::Export)
 }
 
 /// Render Markdown for live preview with 1-based `data-source-line` anchors injected
 /// on block-level elements for bidirectional synchronized scrolling.
 pub fn render_markdown_preview_safe(markdown: &str) -> String {
-    render_markdown_inner(markdown, true)
+    render_markdown_inner(markdown, RenderMode::Preview)
 }
 
-fn render_markdown_inner(markdown: &str, with_source_lines: bool) -> String {
+fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
+    let with_source_lines = mode == RenderMode::Preview;
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
 
     let line_starts = if with_source_lines {
         Some(compute_line_starts(markdown))
@@ -166,18 +422,74 @@ fn render_markdown_inner(markdown: &str, with_source_lines: bool) -> String {
         None
     };
 
-    let parser = Parser::new_ext(markdown, options).into_offset_iter();
-    let mut events = Vec::new();
+    let frontmatter = extract_yaml_frontmatter(markdown);
+    let fm_end = frontmatter.map_or(0, |(_, end)| end);
+    let body = &markdown[fm_end..];
+
+    let raw_events: Vec<(Event<'_>, std::ops::Range<usize>)> =
+        Parser::new_ext(body, options).into_offset_iter().collect();
+    let mut events = Vec::with_capacity(raw_events.len() + 8);
     let mut in_code_block: Option<CodeBlockState> = None;
     let mut code_buf = String::new();
+    let mut i = 0usize;
 
-    for (event, range) in parser {
+    while i < raw_events.len() {
+        let (event, range) = raw_events[i].clone();
         let line = line_starts
             .as_deref()
-            .map(|starts| byte_offset_to_line(starts, range.start))
+            .map(|starts| byte_offset_to_line(starts, fm_end + range.start))
             .unwrap_or(1);
 
+        if let Event::Start(Tag::BlockQuote(_)) = &event {
+            if let Some((kind, skip_count, drop_empty_para)) =
+                match_alert_blockquote(raw_events[i + 1..].iter().map(|(ev, _)| ev))
+            {
+                let slug = kind.as_class_slug();
+                let label = kind.label();
+                let open_tag = if with_source_lines {
+                    format!(
+                        r#"<blockquote class="md-alert md-alert-{slug}" data-source-line="{line}">"#
+                    )
+                } else {
+                    format!(r#"<blockquote class="md-alert md-alert-{slug}">"#)
+                };
+                events.push(Event::Html(
+                    format!("{open_tag}\n<p class=\"md-alert-title\">{label}</p>\n").into(),
+                ));
+                i += 1 + skip_count;
+                if !drop_empty_para {
+                    if let Some(starts) = &line_starts {
+                        let p_line = byte_offset_to_line(starts, fm_end + raw_events[i].1.start);
+                        events.push(Event::Html(
+                            format!(r#"<p data-source-line="{p_line}">"#).into(),
+                        ));
+                    } else {
+                        events.push(Event::Start(Tag::Paragraph));
+                    }
+                }
+                continue;
+            }
+        }
+
         match event {
+            Event::Html(raw) => {
+                // A single HTML block may span several parser events.
+                let mut block = raw.into_string();
+                while let Some((Event::Html(next), _)) = raw_events.get(i + 1) {
+                    block.push_str(next);
+                    i += 1;
+                }
+                events.push(Event::Html(strip_raw_ids(block).into()));
+            }
+            Event::InlineHtml(raw) if raw.contains('=') => {
+                events.push(Event::InlineHtml(strip_raw_ids(raw.into_string()).into()));
+            }
+            Event::FootnoteReference(label) => {
+                events.push(Event::FootnoteReference(footnote_id(&label).into()));
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                events.push(Event::Start(Tag::FootnoteDefinition(footnote_id(&label).into())));
+            }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) => {
                 in_code_block = Some(CodeBlockState {
                     lang: Some(lang.into_string()),
@@ -254,7 +566,7 @@ fn render_markdown_inner(markdown: &str, with_source_lines: bool) -> String {
                 ));
                 events.push(Event::Html("\n".into()));
             }
-            Event::End(TagEnd::BlockQuote(_)) if with_source_lines => {
+            Event::End(TagEnd::BlockQuote(_)) => {
                 events.push(Event::Html("</blockquote>\n".into()));
             }
             Event::Rule if with_source_lines => {
@@ -276,35 +588,59 @@ fn render_markdown_inner(markdown: &str, with_source_lines: bool) -> String {
             }
             other => events.push(other),
         }
+
+        i += 1;
     }
 
     let mut raw_html = String::with_capacity(markdown.len() * 2);
+    if let Some((yaml, _)) = frontmatter {
+        let escaped_yaml = escape_html(yaml);
+        let attributes = match mode {
+            RenderMode::Standard => "",
+            RenderMode::Preview => r#" data-source-line="1""#,
+            RenderMode::Export => " open",
+        };
+        raw_html.push_str(&format!(
+            r#"<details class="md-frontmatter"{attributes}><summary>Frontmatter</summary><pre class="md-frontmatter-body">{escaped_yaml}</pre></details>"#
+        ));
+        raw_html.push('\n');
+    }
     html::push_html(&mut raw_html, events.into_iter());
 
-    sanitize_html_inner(&raw_html, with_source_lines)
+    sanitize_html_inner(&raw_html, mode)
 }
 
 pub fn sanitize_html(raw_html: &str) -> String {
-    sanitize_html_inner(raw_html, false)
+    sanitize_html_inner(raw_html, RenderMode::Standard)
 }
 
-fn sanitize_html_inner(raw_html: &str, allow_source_lines: bool) -> String {
+fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
+    let allow_source_lines = mode == RenderMode::Preview;
     let mut builder = Builder::default();
     builder
-        .add_tags(&["input"])
+        .add_tags(&["input", "details", "summary", "section"])
         .add_tag_attributes("input", &["type", "checked", "disabled"])
         // Task-list checkboxes are read-only; force every `<input>` to a disabled checkbox
         // so raw HTML like `<input type="password">` or bare `<input>` cannot inject text fields.
         .set_tag_attribute_value("input", "type", "checkbox")
         .set_tag_attribute_value("input", "disabled", "")
         .add_tag_attributes("code", &["class"])
-        .add_tag_attributes("span", &["class"]);
+        .add_tag_attributes("span", &["class"])
+        .add_tag_attributes("sup", &["class"])
+        .add_tag_attributes("div", &["class", "id"])
+        .add_tag_attributes("section", &["class"])
+        .add_tag_attributes("blockquote", &["class"])
+        .add_tag_attributes("p", &["class"])
+        .add_tag_attributes("details", &["class"])
+        .add_tag_attributes("pre", &["class"]);
 
+    if mode == RenderMode::Export {
+        builder.add_tag_attributes("details", &["open"]);
+    }
     if allow_source_lines {
         for tag in SOURCE_LINE_TAGS {
             builder.add_tag_attributes(tag, &["data-source-line"]);
         }
-        builder.add_tag_attributes("div", &["class"]);
     }
 
     builder
@@ -332,11 +668,32 @@ fn sanitize_html_inner(raw_html: &str, allow_source_lines: bool) -> String {
                     None
                 }
             } else if element == "div" && attribute == "class" {
-                if allow_source_lines && value == "md-table-wrap" {
-                    Some(Cow::Borrowed("md-table-wrap"))
+                if value == "footnote-definition"
+                    || (allow_source_lines && value == "md-table-wrap")
+                {
+                    Some(Cow::Borrowed(value))
                 } else {
                     None
                 }
+            } else if element == "section" && attribute == "class" {
+                (value == "footnotes").then_some(Cow::Borrowed("footnotes"))
+            } else if element == "sup" && attribute == "class" {
+                matches!(value, "footnote-reference" | "footnote-definition-label")
+                    .then_some(Cow::Borrowed(value))
+            } else if attribute == "id" {
+                let suffix = value.strip_prefix(FOOTNOTE_PREFIX)?;
+                (element == "div"
+                    && !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+                    .then_some(Cow::Borrowed(value))
+            } else if element == "blockquote" && attribute == "class" {
+                is_allowed_alert_blockquote_class(value).then_some(Cow::Borrowed(value))
+            } else if element == "p" && attribute == "class" {
+                (value == "md-alert-title").then_some(Cow::Borrowed("md-alert-title"))
+            } else if element == "details" && attribute == "class" {
+                (value == "md-frontmatter").then_some(Cow::Borrowed("md-frontmatter"))
+            } else if element == "pre" && attribute == "class" {
+                (value == "md-frontmatter-body").then_some(Cow::Borrowed("md-frontmatter-body"))
             } else {
                 Some(Cow::Borrowed(value))
             }
@@ -601,5 +958,239 @@ fn main() {}
                 },
             ]
         );
+    }
+
+    #[test]
+    fn renders_footnotes_and_preserves_safe_attributes_while_blocking_xss() {
+        let md = concat!(
+            "Here is a note[^1], html[^xss], and link[^js].\n\n",
+            "[^1]: Footnote body with [link](https://example.com).\n",
+            "[^xss]: <script>alert(1)</script><img src=x onerror=alert(2)>\n",
+            "[^js]: [bad](javascript:alert(3))\n",
+        );
+
+        let html = render_markdown_safe(md);
+        let preview = render_markdown_preview_safe(md);
+
+        for out in [&html, &preview] {
+            let lower = out.to_lowercase();
+            assert!(out.contains(r#"<sup class="footnote-reference"><a href=""#), "out:\n{out}");
+            assert!(out.contains(r##"href="#lm-fn-1""##), "out:\n{out}");
+            assert!(out.contains(r#">1</a></sup>"#), "out:\n{out}");
+            assert!(out.contains(r#"class="footnote-definition""#), "out:\n{out}");
+            assert!(out.contains(r#"id="lm-fn-1""#), "out:\n{out}");
+            assert!(out.contains(r#"class="footnote-definition-label""#), "out:\n{out}");
+            assert!(out.contains(r#"href="https://example.com""#), "out:\n{out}");
+            assert!(!lower.contains("<script"), "out:\n{out}");
+            assert!(!lower.contains("onerror"), "out:\n{out}");
+            assert!(!lower.contains("javascript:"), "out:\n{out}");
+            assert!(out.contains(">bad</a>"), "out:\n{out}");
+        }
+    }
+
+    #[test]
+    fn raw_container_keeps_markdown_across_blank_lines_without_accepting_ids() {
+        let md = "<div>\n\n**正文**\n\n</div>\n\n<div id=\"lm-fn-1\">spoofed</div>";
+        for html in [
+            render_markdown_safe(md),
+            render_markdown_preview_safe(md),
+            render_markdown_for_export(md),
+        ] {
+            let (body, rest) = html
+                .strip_prefix("<div>")
+                .unwrap()
+                .split_once("</div>")
+                .unwrap();
+            assert!(body.contains("<strong>正文</strong>"), "{html}");
+            assert_eq!(rest.trim(), "<div>spoofed</div>");
+        }
+    }
+
+    #[test]
+    fn raw_ids_are_removed_without_rewriting_quoted_values_or_text() {
+        let md = concat!(
+            "<div title=\"a > id=literal\"\n",
+            " Id = lm-fn-1 id='lm-fn-2'>id=literal</div>\n",
+            "<!-- <div title=\" --> <div id=lm-fn-3>spoofed</div>\n",
+            "<div < id=lm-fn-4>malformed</div>",
+        );
+        let html = render_markdown_safe(md);
+        assert!(html.contains(" id=literal\">id=literal</div>"), "{html}");
+        assert!(html.contains("<div>spoofed</div>"), "{html}");
+        assert!(!html.contains("lm-fn-"), "{html}");
+    }
+
+    #[test]
+    fn raw_ids_inside_quoted_titles_are_literal_text() {
+        let plain = r#"<div title="<span id=literal>">正文</div>"#;
+        let with_id = r#"<div id="lm-fn-1" title="<span id=literal>">正文</div>"#;
+        let single = "<div title='<span id=literal>' id='lm-fn-1'>正文</div>";
+        assert_eq!(strip_raw_ids(plain.into()), plain);
+        let expected = render_markdown_safe(plain);
+        assert!(expected.contains("id=literal"), "{expected}");
+        for input in [with_id, single] {
+            assert_eq!(render_markdown_safe(input), expected);
+        }
+    }
+
+    #[test]
+    fn raw_html_cannot_shadow_a_generated_footnote() {
+        let md = "<div id=\"lm-fn-1\">spoofed</div>\n\nBody[^1]\n\n[^1]: Real footnote";
+        for html in [
+            render_markdown_safe(md),
+            render_markdown_preview_safe(md),
+            render_markdown_for_export(md),
+        ] {
+            assert_eq!(html.matches(r#"id="lm-fn-1""#).count(), 1, "{html}");
+            assert!(html.contains("<div>spoofed</div>"), "{html}");
+            let (_, definition) = html
+                .split_once(r#"<div class="footnote-definition" id="lm-fn-1">"#)
+                .expect("the real definition owns the target");
+            let (body, _) = definition.split_once("</div>").unwrap();
+            assert!(body.contains("Real footnote"), "{html}");
+        }
+    }
+
+    #[test]
+    fn inline_html_cannot_impersonate_footnote_markup() {
+        let md = r#"Text <sup class="footnote-reference">fake</sup> and <div ID='lm-fn-1' class='footnote-definition'>spoofed</div>"#;
+        let html = render_markdown_preview_safe(md);
+        assert!(html.contains("<sup>fake</sup>"), "{html}");
+        assert!(html.contains("<div>spoofed</div>"), "{html}");
+    }
+
+    #[test]
+    fn strips_application_ids_and_keeps_distinct_footnote_targets() {
+        let md = concat!(
+            "<div id=\"print-style-sheet\">evil</div>\n\n",
+            "<section id=\"preview\"><a id=\"editor\">text</a></section>\n\n",
+            "See[^a&b] and [^a-b].\n\n[^a&b]: One\n[^a-b]: Two\n",
+        );
+        for html in [render_markdown_safe(md), render_markdown_preview_safe(md)] {
+            assert!(html.contains("<div>evil</div>"), "{html}");
+            assert_eq!(html.matches(" id=\"").count(), 2, "{html}");
+            let targets: Vec<_> = html
+                .split("href=\"#")
+                .skip(1)
+                .map(|s| s.split_once('"').unwrap().0)
+                .collect();
+            assert_eq!(targets.len(), 2);
+            assert_ne!(targets[0], targets[1]);
+            for id in targets {
+                assert!(id.starts_with("lm-fn-"));
+                assert!(html.contains(&format!("id=\"{id}\"")));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_alert_body_starts_after_marker_for_lf_and_crlf() {
+        for newline in ["\n", "\r\n"] {
+            let md = "---\ntitle: Test\n---\n> [!TIP]\n> **Body**\n\n> [!NOTE]  \n> More"
+                .replace('\n', newline);
+            let html = render_markdown_preview_safe(&md);
+            assert!(html.contains(r#"md-alert-tip" data-source-line="4""#), "{html}");
+            assert!(html.contains(r#"<p data-source-line="5"><strong>Body"#), "{html}");
+            assert!(html.contains(r#"<p data-source-line="8">More"#), "{html}");
+        }
+    }
+
+    #[test]
+    fn extract_yaml_frontmatter_rejects_setext_hr_and_handles_bom_and_dots() {
+        let basic = "---\ntitle: Leafmark\nauthor: Coder\n---\n\n# Heading\n";
+        let (yaml, end) = extract_yaml_frontmatter(basic).expect("basic frontmatter");
+        assert!(yaml.contains("title: Leafmark"));
+        assert!(yaml.contains("author: Coder"));
+        assert_eq!(&basic[end..], "\n# Heading\n");
+
+        let crlf_dots = "\u{feff}---\r\ntitle: CRLF\r\ntags:\r\n  - rust\r\n...\r\n# H1\r\n";
+        let (yaml_dots, end_dots) = extract_yaml_frontmatter(crlf_dots).expect("bom+crlf+dots");
+        assert!(yaml_dots.contains("title: CRLF"));
+        assert_eq!(&crlf_dots[end_dots..], "# H1\r\n");
+
+        // Horizontal rule + Setext H2 MUST NOT be misclassified as frontmatter
+        let hr_setext = "---\nSetext Heading\n---\n\nBody\n";
+        assert!(extract_yaml_frontmatter(hr_setext).is_none());
+        let outline = extract_outline(hr_setext);
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].level, 2);
+        assert_eq!(outline[0].text, "Setext Heading");
+
+        // Empty or comment-only block MUST NOT be misclassified
+        assert!(extract_yaml_frontmatter("---\n\n---\n").is_none());
+        assert!(extract_yaml_frontmatter("---\n# just a comment\n---\n").is_none());
+        assert!(extract_yaml_frontmatter("---\nhttps://example.com\n---\n").is_none());
+    }
+
+    #[test]
+    fn renders_frontmatter_details_escapes_xss_and_keeps_source_lines_aligned() {
+        let md = concat!(
+            "---\n",
+            "title: <script>alert(1)</script>\n",
+            "note: \"a\" onclick=\"evil()\"\n",
+            "---\n",
+            "\n",
+            "# Real Heading\n",
+            "\n",
+            "Body paragraph\n",
+        );
+
+        let html = render_markdown_safe(md);
+        assert!(html.contains(r#"<details class="md-frontmatter"><summary>Frontmatter</summary><pre class="md-frontmatter-body">"#), "html:\n{html}");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "html:\n{html}");
+        assert!(!html.to_lowercase().contains("<script"), "html:\n{html}");
+        assert!(!html.contains("data-source-line"), "html:\n{html}");
+
+        let preview = render_markdown_preview_safe(md);
+        assert!(preview.contains(r#"<details class="md-frontmatter" data-source-line="1"><summary>Frontmatter</summary><pre class="md-frontmatter-body">"#), "preview:\n{preview}");
+        assert!(preview.contains(r#"<h1 data-source-line="6">Real Heading</h1>"#), "preview:\n{preview}");
+        assert!(preview.contains(r#"<p data-source-line="8">Body paragraph</p>"#), "preview:\n{preview}");
+    }
+
+    #[test]
+    fn renders_all_five_gfm_alerts_case_insensitively_and_preserves_content() {
+        let md = concat!(
+            "> [!NOTE]\n",
+            "> Useful info.\n\n",
+            "> [!tip]\n",
+            "> Helpful tip.\n\n",
+            "> [!Important]\n",
+            "> Critical detail.\n\n",
+            "> [!WARNING]\n",
+            "> Careful here.\n\n",
+            "> [!caution]\n",
+            "> Danger zone.\n",
+            "> \n",
+            "> - item 1\n",
+            "> - item 2\n\n",
+            "> Regular quote with [link](https://example.com)\n",
+        );
+
+        let html = render_markdown_safe(md);
+        let preview = render_markdown_preview_safe(md);
+
+        for (kind, label, snippet) in [
+            ("note", "Note", "Useful info."),
+            ("tip", "Tip", "Helpful tip."),
+            ("important", "Important", "Critical detail."),
+            ("warning", "Warning", "Careful here."),
+            ("caution", "Caution", "Danger zone."),
+        ] {
+            let open = format!(r#"<blockquote class="md-alert md-alert-{kind}""#);
+            let title = format!(r#"<p class="md-alert-title">{label}</p>"#);
+            assert!(html.contains(&open), "missing {open} in:\n{html}");
+            assert!(html.contains(&title), "missing {title} in:\n{html}");
+            assert!(html.contains(snippet), "missing {snippet} in:\n{html}");
+            assert!(preview.contains(&open), "missing {open} in preview:\n{preview}");
+            assert!(preview.contains(&title), "missing {title} in preview:\n{preview}");
+        }
+
+        assert!(html.contains("<li>item 1</li>"), "html:\n{html}");
+        assert!(html.contains("Regular quote"), "html:\n{html}");
+        assert!(!html.contains("[!NOTE]"), "html:\n{html}");
+        assert!(!html.contains("[!tip]"), "html:\n{html}");
+        assert!(!html.contains("[!Important]"), "html:\n{html}");
+        assert!(!html.contains("[!WARNING]"), "html:\n{html}");
+        assert!(!html.contains("[!caution]"), "html:\n{html}");
     }
 }

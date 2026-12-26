@@ -3,7 +3,7 @@
 //! Never inherits the screen dark editor theme; all colors come strictly from validated `ExportStyle`.
 
 use crate::core::assets::inline_local_images_in_html;
-use crate::core::markdown::render_markdown_safe;
+use crate::core::markdown::render_markdown_for_export;
 use crate::core::paths::resolve_app_data_dir;
 use crate::core::storage::atomic_write_bytes;
 use crate::core::syntax::escape_html;
@@ -1208,6 +1208,52 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
   max-width: 100%;
   height: auto;
 }}
+{fm} {{
+  margin: 0 0 1em;
+  border: 1px solid {code_border};
+  border-radius: 5px;
+  background: {code_bg};
+  padding: 0.45em 0.75em;
+  font-size: 0.9em;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}}
+{fm_summary} {{
+  cursor: pointer;
+  font-weight: 600;
+  color: {bq_text};
+}}
+{fm_body} {{
+  margin: 0.45em 0 0;
+  padding: 0.4em 0.55em;
+  border: none;
+  background: transparent;
+  font-size: 0.88em;
+  white-space: pre-wrap;
+}}
+{fn_ref} a {{
+  text-decoration: none;
+  font-weight: 600;
+  padding: 0 0.1em;
+}}
+{fn_def} {{
+  display: flex;
+  gap: 0.5em;
+  align-items: baseline;
+  margin: 0.35em 0;
+  padding-top: 0.3em;
+  border-top: 1px dashed {code_border};
+  font-size: 0.9em;
+  color: {bq_text};
+}}
+{fn_def_p} {{
+  margin: 0;
+}}
+{fn_def_label} {{
+  font-weight: 700;
+  flex-shrink: 0;
+}}
+{alert_rules}
 {tok_rules}
 "#,
         margin_mm = s.margin_mm,
@@ -1243,6 +1289,74 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
         td = sel("td"),
         hr = sel("hr"),
         img = sel("img"),
+        fm = sel(".md-frontmatter"),
+        fm_summary = sel(".md-frontmatter > summary"),
+        fm_body = sel(".md-frontmatter-body"),
+        fn_ref = sel(".footnote-reference"),
+        fn_def = sel(".footnote-definition"),
+        fn_def_p = sel(".footnote-definition p"),
+        fn_def_label = sel(".footnote-definition-label"),
+        alert_rules = if s.grayscale_print {
+            format!(
+                r#"{alert} {{
+  border-left: 3px solid #444444;
+  background: transparent;
+  color: #000000;
+  padding: 0.45em 0.9em;
+}}
+{alert_title} {{
+  font-weight: 700;
+  margin: 0 0 0.25em;
+  color: #000000;
+}}
+{alert_note} {{ border-left-color: #444444; }}
+{alert_tip} {{ border-left-color: #444444; }}
+{alert_important} {{ border-left-color: #444444; }}
+{alert_warning} {{ border-left-color: #444444; }}
+{alert_caution} {{ border-left-color: #444444; }}"#,
+                alert = sel(".md-alert"),
+                alert_title = sel(".md-alert-title"),
+                alert_note = sel(".md-alert-note"),
+                alert_tip = sel(".md-alert-tip"),
+                alert_important = sel(".md-alert-important"),
+                alert_warning = sel(".md-alert-warning"),
+                alert_caution = sel(".md-alert-caution"),
+            )
+        } else {
+            format!(
+                r#"{alert} {{
+  border-left: 4px solid {bq_border};
+  border-radius: 0 4px 4px 0;
+  padding: 0.5em 0.95em;
+}}
+{alert_title} {{
+  font-weight: 700;
+  margin: 0 0 0.25em;
+}}
+{alert_note} {{ border-left-color: #0969da; background: #f0f6fc; }}
+{alert_note_t} {{ color: #0969da; }}
+{alert_tip} {{ border-left-color: #1a7f37; background: #f0fdf4; }}
+{alert_tip_t} {{ color: #1a7f37; }}
+{alert_important} {{ border-left-color: #8250df; background: #f5f3ff; }}
+{alert_important_t} {{ color: #8250df; }}
+{alert_warning} {{ border-left-color: #9a6700; background: #fffbeb; }}
+{alert_warning_t} {{ color: #9a6700; }}
+{alert_caution} {{ border-left-color: #cf222e; background: #fef2f2; }}
+{alert_caution_t} {{ color: #cf222e; }}"#,
+                alert = sel(".md-alert"),
+                alert_title = sel(".md-alert-title"),
+                alert_note = sel(".md-alert-note"),
+                alert_note_t = sel(".md-alert-note .md-alert-title"),
+                alert_tip = sel(".md-alert-tip"),
+                alert_tip_t = sel(".md-alert-tip .md-alert-title"),
+                alert_important = sel(".md-alert-important"),
+                alert_important_t = sel(".md-alert-important .md-alert-title"),
+                alert_warning = sel(".md-alert-warning"),
+                alert_warning_t = sel(".md-alert-warning .md-alert-title"),
+                alert_caution = sel(".md-alert-caution"),
+                alert_caution_t = sel(".md-alert-caution .md-alert-title"),
+            )
+        },
     );
 
     Ok(css)
@@ -1303,7 +1417,7 @@ pub fn export_markdown_to_html_with_base_dir(
 }
 
 fn render_markdown_with_base_dir(markdown: &str, base_dir: Option<&Path>) -> String {
-    let html = render_markdown_safe(markdown);
+    let html = render_markdown_for_export(markdown);
     match base_dir {
         Some(dir) => inline_local_images_in_html(&html, dir),
         None => html,
@@ -2182,5 +2296,40 @@ mod tests {
         assert!(!html.contains("<script>"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_html_and_css_include_footnotes_frontmatter_and_alerts_styles() {
+        let md = concat!(
+            "---\n",
+            "title: Spec\n",
+            "---\n\n",
+            "> [!NOTE]\n",
+            "> Remember this[^1].\n\n",
+            "[^1]: Details here.\n",
+        );
+
+        let color_html = build_export_html("Spec", md, &default_screen_color_style()).unwrap();
+        assert!(color_html.contains(".footnote-definition"));
+        assert!(color_html.contains(".footnote-reference"));
+        assert!(color_html.contains(".md-frontmatter"));
+        assert!(color_html.contains(".md-alert-note"));
+        assert!(color_html.contains(".md-alert-tip"));
+        assert!(color_html.contains(".md-alert-important"));
+        assert!(color_html.contains(".md-alert-warning"));
+        assert!(color_html.contains(".md-alert-caution"));
+        let print = build_print_document("Spec", md, &default_print_bw_style()).unwrap();
+        for html in [&color_html, &print.html] {
+            assert!(html.contains(r#"<details class="md-frontmatter" open="">"#));
+            assert!(html.contains(r#"class="md-frontmatter-body">title: Spec</pre>"#));
+        }
+        assert!(color_html.contains(r#"class="md-alert md-alert-note""#));
+        assert!(color_html.contains(r#"class="footnote-reference""#));
+        assert!(color_html.contains(r#"class="footnote-definition""#));
+
+        let bw_css = build_export_css(&default_print_bw_style(), Some("#print-sheet")).unwrap();
+        assert!(bw_css.contains("#print-sheet .md-frontmatter"));
+        assert!(bw_css.contains("#print-sheet .md-alert"));
+        assert!(bw_css.contains("#print-sheet .footnote-definition"));
     }
 }

@@ -1301,6 +1301,14 @@ function bindUI() {
     if (link) {
       e.preventDefault();
       const href = link.getAttribute("href");
+      if (e.type === "click" && href?.startsWith("#")) {
+        const targetId = href.slice(1);
+        if (targetId) {
+          const target = dom.preview.querySelector(`#${CSS.escape(targetId)}`);
+          target?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        return;
+      }
       if (href) {
         setStatusMessage(t("status.linkClicked", { href }));
       }

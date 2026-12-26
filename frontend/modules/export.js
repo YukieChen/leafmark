@@ -405,7 +405,7 @@ export async function handlePrintDocument(styleId = null) {
       tabId: activeId,
       styleId: styleId || null,
     });
-    let styleEl = document.getElementById("print-style-sheet");
+    let styleEl = document.head.querySelector("style#print-style-sheet");
     if (!styleEl) {
       styleEl = document.createElement("style");
       styleEl.id = "print-style-sheet";
