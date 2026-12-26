@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,121 +9,131 @@
 <body>
   <div id="app" class="app-shell">
     <!-- Classic Desktop Menu Bar -->
-    <nav id="menubar" class="menubar" role="menubar" aria-label="主選單">
+    <nav id="menubar" class="menubar" role="menubar" aria-label="Main menu" data-i18n-aria-label="menu.barAria">
       <div class="menubar-item">
-        <button id="menu-file-btn" class="menubar-trigger" type="button" data-menu="file" role="menuitem" aria-haspopup="menu" aria-expanded="false">檔案</button>
-        <div id="menu-file" class="menubar-dropdown hidden" data-menu="file" role="menu" aria-label="檔案">
-          <button id="mi-new" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">新增頁籤</span><span class="menu-shortcut">Ctrl+N</span></button>
-          <button id="mi-open" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">開啟檔案…</span><span class="menu-shortcut">Ctrl+O</span></button>
+        <button id="menu-file-btn" class="menubar-trigger" type="button" data-menu="file" role="menuitem" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.file">File</button>
+        <div id="menu-file" class="menubar-dropdown hidden" data-menu="file" role="menu" aria-label="File" data-i18n-aria-label="menu.file">
+          <button id="mi-new" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.new">New Tab</span><span class="menu-shortcut">Ctrl+N</span></button>
+          <button id="mi-open" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.open">Open File…</span><span class="menu-shortcut">Ctrl+O</span></button>
           <div id="recent-submenu-wrap" class="menu-submenu-wrap">
-            <button id="mi-recent-files" class="menu-item" type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">近期檔案</span><span class="menu-shortcut">▸</span></button>
-            <div id="recent-files-menu" class="menubar-submenu hidden" role="menu" aria-label="近期開啟的檔案"></div>
+            <button id="mi-recent-files" class="menu-item" type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.recent">Recent Files</span><span class="menu-shortcut">▸</span></button>
+            <div id="recent-files-menu" class="menubar-submenu hidden" role="menu" aria-label="Recently opened files" data-i18n-aria-label="menu.file.recentAria"></div>
           </div>
           <div class="menu-sep" role="separator"></div>
-          <button id="mi-save" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">存檔</span><span class="menu-shortcut">Ctrl+S</span></button>
-          <button id="mi-save-as" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">另存新檔…</span><span class="menu-shortcut">Ctrl+Shift+S</span></button>
-          <button id="mi-save-all" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">全部存檔</span><span class="menu-shortcut">Ctrl+Alt+S</span></button>
+          <button id="mi-save" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.save">Save</span><span class="menu-shortcut">Ctrl+S</span></button>
+          <button id="mi-save-as" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.saveAs">Save As…</span><span class="menu-shortcut">Ctrl+Shift+S</span></button>
+          <button id="mi-save-all" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.saveAll">Save All</span><span class="menu-shortcut">Ctrl+Alt+S</span></button>
           <div class="menu-sep" role="separator"></div>
-          <button id="mi-export-pdf" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">匯出 PDF…</span><span class="menu-shortcut"></span></button>
-          <button id="mi-print" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">列印</span><span class="menu-shortcut">Ctrl+P</span></button>
+          <button id="mi-export-pdf" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.exportPdf">Export PDF…</span><span class="menu-shortcut"></span></button>
+          <button id="mi-print" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.print">Print</span><span class="menu-shortcut">Ctrl+P</span></button>
           <div class="menu-sep" role="separator"></div>
-          <button id="mi-close-tab" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">關閉頁籤</span><span class="menu-shortcut">Ctrl+W</span></button>
+          <button id="mi-close-tab" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.file.closeTab">Close Tab</span><span class="menu-shortcut">Ctrl+W</span></button>
         </div>
       </div>
 
       <div class="menubar-item">
-        <button id="menu-edit-btn" class="menubar-trigger" type="button" data-menu="edit" role="menuitem" aria-haspopup="menu" aria-expanded="false">編輯</button>
-        <div id="menu-edit" class="menubar-dropdown hidden" data-menu="edit" role="menu" aria-label="編輯">
-          <button id="mi-undo" class="menu-item" type="button" role="menuitem" disabled><span class="menu-check" aria-hidden="true"></span><span class="menu-label">復原</span><span class="menu-shortcut">Ctrl+Z</span></button>
-          <button id="mi-redo" class="menu-item" type="button" role="menuitem" disabled><span class="menu-check" aria-hidden="true"></span><span class="menu-label">重做</span><span class="menu-shortcut">Ctrl+Y</span></button>
+        <button id="menu-edit-btn" class="menubar-trigger" type="button" data-menu="edit" role="menuitem" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.edit">Edit</button>
+        <div id="menu-edit" class="menubar-dropdown hidden" data-menu="edit" role="menu" aria-label="Edit" data-i18n-aria-label="menu.edit">
+          <button id="mi-undo" class="menu-item" type="button" role="menuitem" disabled><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.undo">Undo</span><span class="menu-shortcut">Ctrl+Z</span></button>
+          <button id="mi-redo" class="menu-item" type="button" role="menuitem" disabled><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.redo">Redo</span><span class="menu-shortcut">Ctrl+Y</span></button>
           <div class="menu-sep" role="separator"></div>
-          <button id="mi-find" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">尋找</span><span class="menu-shortcut">Ctrl+F</span></button>
-          <button id="mi-replace" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">取代</span><span class="menu-shortcut">Ctrl+H</span></button>
-          <button id="mi-find-all" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">跨頁籤搜尋</span><span class="menu-shortcut">Ctrl+Shift+F</span></button>
+          <button id="mi-find" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.find">Find</span><span class="menu-shortcut">Ctrl+F</span></button>
+          <button id="mi-replace" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.replace">Replace</span><span class="menu-shortcut">Ctrl+H</span></button>
+          <button id="mi-find-all" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.findAll">Find in All Tabs</span><span class="menu-shortcut">Ctrl+Shift+F</span></button>
           <div class="menu-sep" role="separator"></div>
-          <button id="mi-goto-line" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">跳至行號…</span><span class="menu-shortcut">Ctrl+G</span></button>
+          <button id="mi-goto-line" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.edit.gotoLine">Go to Line…</span><span class="menu-shortcut">Ctrl+G</span></button>
         </div>
       </div>
 
       <div class="menubar-item">
-        <button id="menu-view-btn" class="menubar-trigger" type="button" data-menu="view" role="menuitem" aria-haspopup="menu" aria-expanded="false">檢視</button>
-        <div id="menu-view" class="menubar-dropdown hidden" data-menu="view" role="menu" aria-label="檢視">
-          <button id="mi-mode-edit" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="edit"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">純編輯模式</span><span class="menu-shortcut"></span></button>
-          <button id="mi-mode-split" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true" data-mode="split"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">雙欄即時預覽</span><span class="menu-shortcut"></span></button>
-          <button id="mi-mode-preview" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="preview"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">純預覽模式</span><span class="menu-shortcut"></span></button>
+        <button id="menu-view-btn" class="menubar-trigger" type="button" data-menu="view" role="menuitem" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.view">View</button>
+        <div id="menu-view" class="menubar-dropdown hidden" data-menu="view" role="menu" aria-label="View" data-i18n-aria-label="menu.view">
+          <button id="mi-mode-edit" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="edit"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modeEdit">Editor Only</span><span class="menu-shortcut"></span></button>
+          <button id="mi-mode-split" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true" data-mode="split"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modeSplit">Split Live Preview</span><span class="menu-shortcut"></span></button>
+          <button id="mi-mode-preview" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" data-mode="preview"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.modePreview">Preview Only</span><span class="menu-shortcut"></span></button>
           <div class="menu-sep" role="separator"></div>
-          <button id="mi-outline" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">大綱側欄</span><span class="menu-shortcut"></span></button>
-          <button id="mi-word-wrap" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">自動折行</span><span class="menu-shortcut"></span></button>
-          <button id="mi-scroll-sync" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">同步捲動</span><span class="menu-shortcut"></span></button>
+          <button id="mi-outline" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.outline">Outline Sidebar</span><span class="menu-shortcut"></span></button>
+          <button id="mi-word-wrap" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.wordWrap">Word Wrap</span><span class="menu-shortcut"></span></button>
+          <button id="mi-scroll-sync" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.scrollSync">Sync Scrolling</span><span class="menu-shortcut"></span></button>
           <div class="menu-sep" role="separator"></div>
-          <button id="mi-zoom-in" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">放大</span><span class="menu-shortcut">Ctrl++</span></button>
-          <button id="mi-zoom-out" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">縮小</span><span class="menu-shortcut">Ctrl+-</span></button>
-          <button id="mi-zoom-reset" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">重設縮放</span><span class="menu-shortcut">Ctrl+0</span></button>
+          <button id="mi-zoom-in" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.zoomIn">Zoom In</span><span class="menu-shortcut">Ctrl++</span></button>
+          <button id="mi-zoom-out" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.zoomOut">Zoom Out</span><span class="menu-shortcut">Ctrl+-</span></button>
+          <button id="mi-zoom-reset" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.zoomReset">Reset Zoom</span><span class="menu-shortcut">Ctrl+0</span></button>
         </div>
       </div>
 
       <div class="menubar-item">
-        <button id="menu-settings-btn" class="menubar-trigger" type="button" data-menu="settings" role="menuitem" aria-haspopup="menu" aria-expanded="false">設定</button>
-        <div id="menu-settings" class="menubar-dropdown hidden" data-menu="settings" role="menu" aria-label="設定">
-          <button id="mi-display-settings" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">顯示設定…</span><span class="menu-shortcut"></span></button>
-          <button id="mi-theme-manager" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">主題管理…</span><span class="menu-shortcut"></span></button>
-          <button id="mi-toggle-theme" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span id="mi-toggle-theme-label" class="menu-label">切換深淺色主題</span><span class="menu-shortcut"></span></button>
+        <button id="menu-settings-btn" class="menubar-trigger" type="button" data-menu="settings" role="menuitem" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.settings">Settings</button>
+        <div id="menu-settings" class="menubar-dropdown hidden" data-menu="settings" role="menu" aria-label="Settings" data-i18n-aria-label="menu.settings">
+          <button id="mi-display-settings" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.settings.display">Display Settings…</span><span class="menu-shortcut"></span></button>
+          <button id="mi-theme-manager" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.settings.themeManager">Theme Manager…</span><span class="menu-shortcut"></span></button>
+          <button id="mi-toggle-theme" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span id="mi-toggle-theme-label" class="menu-label" data-i18n="menu.settings.toggleTheme">Toggle Light/Dark Theme</span><span class="menu-shortcut"></span></button>
+          <div class="menu-sep" role="separator"></div>
+          <div id="language-submenu-wrap" class="menu-submenu-wrap">
+            <button id="mi-language" class="menu-item" type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.settings.language">Language</span><span class="menu-shortcut">▸</span></button>
+            <div id="language-menu" class="menubar-submenu language-submenu hidden" role="menu" aria-label="Interface language" data-i18n-aria-label="menu.settings.languageAria">
+              <button class="menu-item checked" type="button" role="menuitemradio" aria-checked="true" data-lang="en"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">English</span></button>
+              <button class="menu-item" type="button" role="menuitemradio" aria-checked="false" data-lang="zh-TW"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">繁體中文</span></button>
+              <button class="menu-item" type="button" role="menuitemradio" aria-checked="false" data-lang="zh-CN"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">简体中文</span></button>
+              <button class="menu-item" type="button" role="menuitemradio" aria-checked="false" data-lang="ja"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">日本語</span></button>
+            </div>
+          </div>
         </div>
       </div>
     </nav>
 
     <!-- Compact Single-Line Toolbar -->
-    <header id="toolbar" class="toolbar" role="toolbar" aria-label="主工具列">
+    <header id="toolbar" class="toolbar" role="toolbar" aria-label="Main toolbar" data-i18n-aria-label="toolbar.aria">
       <div class="toolbar-group">
-        <button id="btn-new" class="tb-btn" type="button" title="新增頁籤 (Ctrl+N)">
-          <span class="tb-icon">＋</span><span>新增</span>
+        <button id="btn-new" class="tb-btn" type="button" title="New Tab (Ctrl+N)" data-i18n-title="toolbar.newTitle">
+          <span class="tb-icon">＋</span><span data-i18n="toolbar.new">New</span>
         </button>
-        <button id="btn-open" class="tb-btn" type="button" title="開啟檔案 (Ctrl+O)">
-          <span class="tb-icon">📂</span><span>開啟</span>
+        <button id="btn-open" class="tb-btn" type="button" title="Open File (Ctrl+O)" data-i18n-title="toolbar.openTitle">
+          <span class="tb-icon">📂</span><span data-i18n="toolbar.open">Open</span>
         </button>
-        <button id="btn-save" class="tb-btn" type="button" title="存檔 (Ctrl+S)">
-          <span class="tb-icon">💾</span><span>存檔</span>
+        <button id="btn-save" class="tb-btn" type="button" title="Save (Ctrl+S)" data-i18n-title="toolbar.saveTitle">
+          <span class="tb-icon">💾</span><span data-i18n="toolbar.save">Save</span>
         </button>
       </div>
 
       <div class="toolbar-sep" aria-hidden="true"></div>
 
       <div class="toolbar-group">
-        <button id="btn-undo" class="tb-btn" type="button" title="復原 (Ctrl+Z)" disabled>
-          <span class="tb-icon">↶</span><span>復原</span>
+        <button id="btn-undo" class="tb-btn" type="button" title="Undo (Ctrl+Z)" data-i18n-title="toolbar.undoTitle" disabled>
+          <span class="tb-icon">↶</span><span data-i18n="toolbar.undo">Undo</span>
         </button>
-        <button id="btn-redo" class="tb-btn" type="button" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" disabled>
-          <span class="tb-icon">↷</span><span>重做</span>
+        <button id="btn-redo" class="tb-btn" type="button" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" data-i18n-title="toolbar.redoTitle" disabled>
+          <span class="tb-icon">↷</span><span data-i18n="toolbar.redo">Redo</span>
         </button>
       </div>
 
       <div class="toolbar-sep" aria-hidden="true"></div>
 
       <div class="toolbar-group">
-        <button id="btn-search" class="tb-btn" type="button" title="搜尋與取代 (Ctrl+F / Ctrl+H / Ctrl+Shift+F)">
-          <span class="tb-icon">🔍</span><span>搜尋</span>
+        <button id="btn-search" class="tb-btn" type="button" title="Search &amp; Replace (Ctrl+F / Ctrl+H / Ctrl+Shift+F)" data-i18n-title="toolbar.searchTitle">
+          <span class="tb-icon">🔍</span><span data-i18n="toolbar.search">Search</span>
         </button>
       </div>
 
       <div class="toolbar-spacer"></div>
 
       <div class="toolbar-group">
-        <button id="btn-outline" class="tb-btn" type="button" title="切換大綱側欄" aria-pressed="false">
-          <span>大綱</span>
+        <button id="btn-outline" class="tb-btn" type="button" title="Toggle Outline Sidebar" data-i18n-title="toolbar.outlineTitle" aria-pressed="false">
+          <span data-i18n="toolbar.outline">Outline</span>
         </button>
       </div>
 
-      <div class="toolbar-group segmented" role="group" aria-label="檢視模式">
-        <button id="btn-mode-edit" class="seg-btn" data-mode="edit" type="button" title="純編輯模式">編輯</button>
-        <button id="btn-mode-split" class="seg-btn active" data-mode="split" type="button" title="雙欄即時預覽">雙欄</button>
-        <button id="btn-mode-preview" class="seg-btn" data-mode="preview" type="button" title="純預覽模式">預覽</button>
+      <div class="toolbar-group segmented" role="group" aria-label="View mode" data-i18n-aria-label="toolbar.viewModeAria">
+        <button id="btn-mode-edit" class="seg-btn" data-mode="edit" type="button" title="Editor Only" data-i18n-title="toolbar.modeEditTitle" data-i18n="toolbar.modeEdit">Edit</button>
+        <button id="btn-mode-split" class="seg-btn active" data-mode="split" type="button" title="Split Live Preview" data-i18n-title="toolbar.modeSplitTitle" data-i18n="toolbar.modeSplit">Split</button>
+        <button id="btn-mode-preview" class="seg-btn" data-mode="preview" type="button" title="Preview Only" data-i18n-title="toolbar.modePreviewTitle" data-i18n="toolbar.modePreview">Preview</button>
       </div>
     </header>
 
     <!-- Tab Bar -->
-    <nav id="tab-bar" class="tab-bar" aria-label="已開啟文件頁籤">
+    <nav id="tab-bar" class="tab-bar" aria-label="Open document tabs" data-i18n-aria-label="tab.barAria">
       <div id="tab-list" class="tab-list" role="tablist"></div>
-      <button id="btn-add-tab" class="tab-add-btn" type="button" title="新增頁籤 (Ctrl+N)" aria-label="新增頁籤">＋</button>
+      <button id="btn-add-tab" class="tab-add-btn" type="button" title="New Tab (Ctrl+N)" data-i18n-title="tab.addTitle" aria-label="New Tab" data-i18n-aria-label="tab.addAria">＋</button>
     </nav>
 
     <!-- Main Editor & Preview Split Area -->
@@ -132,20 +142,20 @@
       <div id="empty-state" class="empty-state hidden">
         <div class="empty-card">
           <h2>leafmark</h2>
-          <p>輕巧跨平台多頁籤 Markdown 編輯器</p>
+          <p data-i18n="empty.subtitle">Lightweight cross-platform multi-tab Markdown editor</p>
           <div class="empty-actions">
-            <button id="btn-empty-new" class="action-btn primary" type="button">新增空白文件 (Ctrl+N)</button>
-            <button id="btn-empty-open" class="action-btn" type="button">開啟 Markdown 檔案 (Ctrl+O)</button>
+            <button id="btn-empty-new" class="action-btn primary" type="button" data-i18n="empty.newBtn">New Blank Document (Ctrl+N)</button>
+            <button id="btn-empty-open" class="action-btn" type="button" data-i18n="empty.openBtn">Open Markdown File (Ctrl+O)</button>
           </div>
-          <p class="empty-hint">或直接拖放檔案至此視窗開啟</p>
+          <p class="empty-hint" data-i18n="empty.hint">Or drag and drop files into this window to open</p>
         </div>
       </div>
 
       <!-- Collapsible Markdown Outline Sidebar -->
-      <aside id="outline-pane" class="outline-pane hidden" aria-label="文件大綱">
+      <aside id="outline-pane" class="outline-pane hidden" aria-label="Document outline" data-i18n-aria-label="outline.aria">
         <div class="outline-header">
-          <span class="outline-title">大綱</span>
-          <button id="btn-close-outline" class="mini-btn close-x outline-close-btn" type="button" title="關閉大綱" aria-label="關閉大綱">×</button>
+          <span class="outline-title" data-i18n="outline.title">Outline</span>
+          <button id="btn-close-outline" class="mini-btn close-x outline-close-btn" type="button" title="Close Outline" data-i18n-title="outline.closeTitle" aria-label="Close Outline" data-i18n-aria-label="outline.closeTitle">×</button>
         </div>
         <div id="outline-list" class="outline-list" role="list"></div>
       </aside>
@@ -153,12 +163,12 @@
       <!-- Editor & Preview Split Container -->
       <div id="editor-split-wrap" class="editor-split-wrap">
         <!-- Editor Pane -->
-        <section id="editor-pane" class="pane editor-pane" aria-label="Markdown 編輯器">
+        <section id="editor-pane" class="pane editor-pane" aria-label="Markdown editor" data-i18n-aria-label="editor.aria">
           <div id="external-change-banner" class="external-change-banner hidden" role="alert">
             <span id="external-change-text" class="external-change-text"></span>
             <div id="external-change-actions" class="external-change-actions"></div>
           </div>
-          <div id="large-file-banner" class="large-file-banner hidden" role="region" aria-label="大檔模式與唯讀分段檢視">
+          <div id="large-file-banner" class="large-file-banner hidden" role="region" aria-label="Large file mode and read-only chunk viewer" data-i18n-aria-label="largeFile.bannerAria">
             <span id="large-file-text" class="large-file-text"></span>
             <div id="large-file-controls" class="large-file-controls"></div>
           </div>
@@ -166,10 +176,10 @@
         </section>
 
         <!-- Draggable Splitter -->
-        <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="調整編輯與預覽寬度"></div>
+        <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize editor and preview panes" data-i18n-aria-label="splitter.aria"></div>
 
         <!-- Preview Pane -->
-        <section id="preview-pane" class="pane preview-pane" aria-label="即時預覽">
+        <section id="preview-pane" class="pane preview-pane" aria-label="Live preview" data-i18n-aria-label="preview.aria">
           <article id="preview" class="markdown-body"></article>
         </section>
       </div>
@@ -178,72 +188,72 @@
     <!-- Status Bar -->
     <footer id="status-bar" class="status-bar" role="status">
       <div class="status-left">
-        <span id="status-path" class="status-item status-path" title="">未命名檔案</span>
-        <span id="status-readonly" class="status-item status-readonly hidden">唯讀</span>
+        <span id="status-path" class="status-item status-path" title="" data-i18n="status.untitled">Untitled</span>
+        <span id="status-readonly" class="status-item status-readonly hidden" data-i18n="status.readonly">Read-only</span>
         <span id="status-file-size" class="status-item status-file-size hidden"></span>
         <span id="status-message" class="status-item status-message"></span>
       </div>
       <div class="status-right">
-        <button id="status-zoom" class="status-item status-zoom-btn" type="button" title="點擊重設縮放為 100%（Ctrl++ / Ctrl+- / Ctrl+0）">100%</button>
-        <button id="status-cursor" class="status-item status-action-btn" type="button" title="點擊或按 Ctrl+G 跳至指定行號">Ln 1, Col 1</button>
-        <span id="status-counts" class="status-item">1 行 · 0 字</span>
+        <button id="status-zoom" class="status-item status-zoom-btn" type="button" title="Click to reset zoom to 100% (Ctrl++ / Ctrl+- / Ctrl+0)" data-i18n-title="status.zoomTitle">100%</button>
+        <button id="status-cursor" class="status-item status-action-btn" type="button" title="Click or press Ctrl+G to go to line" data-i18n-title="status.cursorTitle">Ln 1, Col 1</button>
+        <span id="status-counts" class="status-item">1 lines · 0 chars</span>
         <span id="status-encoding" class="status-item">UTF-8</span>
-        <button id="status-eol" class="status-item status-action-btn" type="button" title="點擊切換換行符 (LF / CRLF)">LF</button>
+        <button id="status-eol" class="status-item status-action-btn" type="button" title="Click to toggle line ending (LF / CRLF)" data-i18n-title="status.eolTitle">LF</button>
       </div>
     </footer>
   </div>
 
   <!-- Floating Draggable Search & Replace Dialog -->
-  <section id="search-dialog" class="search-dialog hidden" role="dialog" aria-modal="false" aria-label="搜尋與取代">
+  <section id="search-dialog" class="search-dialog hidden" role="dialog" aria-modal="false" aria-label="Search and Replace" data-i18n-aria-label="search.dialogAria">
     <div id="search-dialog-header" class="search-dialog-header">
-      <span class="search-dialog-title">搜尋與取代</span>
-      <div class="scope-switch" role="group" aria-label="搜尋範圍">
-        <button id="scope-current" class="scope-btn active" type="button" data-scope="currentTab">目前頁籤</button>
-        <button id="scope-all" class="scope-btn" type="button" data-scope="allOpenTabs">全部頁籤</button>
+      <span class="search-dialog-title" data-i18n="search.title">Search &amp; Replace</span>
+      <div class="scope-switch" role="group" aria-label="Search scope" data-i18n-aria-label="search.scopeAria">
+        <button id="scope-current" class="scope-btn active" type="button" data-scope="currentTab" data-i18n="search.scopeCurrent">Current Tab</button>
+        <button id="scope-all" class="scope-btn" type="button" data-scope="allOpenTabs" data-i18n="search.scopeAll">All Tabs</button>
       </div>
-      <button id="btn-close-search" class="mini-btn close-x search-dialog-close" type="button" title="關閉搜尋視窗 (Esc)" aria-label="關閉搜尋視窗">×</button>
+      <button id="btn-close-search" class="mini-btn close-x search-dialog-close" type="button" title="Close Search (Esc)" data-i18n-title="search.closeTitle" aria-label="Close Search" data-i18n-aria-label="search.closeAria">×</button>
     </div>
 
     <div class="search-dialog-body">
       <div class="search-row">
-        <label class="search-row-label" for="search-input">尋找</label>
-        <input id="search-input" class="search-field" type="text" placeholder="搜尋內容..." autocomplete="off" spellcheck="false" />
-        <button id="btn-search-prev" class="mini-btn" type="button" title="上一筆 (Shift+F3 / Shift+Enter)">↑</button>
-        <button id="btn-search-next" class="mini-btn" type="button" title="下一筆 (F3 / Enter)">↓</button>
+        <label class="search-row-label" for="search-input" data-i18n="search.findLabel">Find</label>
+        <input id="search-input" class="search-field" type="text" placeholder="Search text..." data-i18n-placeholder="search.findPlaceholder" autocomplete="off" spellcheck="false" />
+        <button id="btn-search-prev" class="mini-btn" type="button" title="Previous (Shift+F3 / Shift+Enter)" data-i18n-title="search.prevTitle">↑</button>
+        <button id="btn-search-next" class="mini-btn" type="button" title="Next (F3 / Enter)" data-i18n-title="search.nextTitle">↓</button>
         <span id="search-summary" class="search-summary">0 / 0</span>
       </div>
 
       <div class="search-row">
-        <label class="search-row-label" for="replace-input">取代</label>
-        <input id="replace-input" class="search-field" type="text" placeholder="取代文字..." autocomplete="off" spellcheck="false" />
-        <button id="btn-replace-one" class="action-btn" type="button" title="取代目前選中匹配">取代</button>
-        <button id="btn-replace-all" class="action-btn primary" type="button" title="取代範圍內所有匹配（僅修改記憶體並標記未存）">全部取代</button>
+        <label class="search-row-label" for="replace-input" data-i18n="search.replaceLabel">Replace</label>
+        <input id="replace-input" class="search-field" type="text" placeholder="Replacement text..." data-i18n-placeholder="search.replacePlaceholder" autocomplete="off" spellcheck="false" />
+        <button id="btn-replace-one" class="action-btn" type="button" title="Replace selected match" data-i18n-title="search.replaceOneTitle" data-i18n="search.replaceOne">Replace</button>
+        <button id="btn-replace-all" class="action-btn primary" type="button" title="Replace all matches in scope (marks tabs unsaved)" data-i18n-title="search.replaceAllTitle" data-i18n="search.replaceAll">Replace All</button>
       </div>
 
       <div class="search-row search-options-row">
-        <div class="search-flags" role="group" aria-label="搜尋選項">
-          <button id="opt-case" class="flag-btn" type="button" title="區分大小寫 (Aa)" aria-pressed="false">Aa</button>
-          <button id="opt-word" class="flag-btn" type="button" title="全字匹配 (W)" aria-pressed="false">W</button>
-          <button id="opt-regex" class="flag-btn" type="button" title="正規表示式 (.*)" aria-pressed="false">.*</button>
+        <div class="search-flags" role="group" aria-label="Search options" data-i18n-aria-label="search.optionsAria">
+          <button id="opt-case" class="flag-btn" type="button" title="Match Case (Aa)" data-i18n-title="search.optCaseTitle" aria-pressed="false">Aa</button>
+          <button id="opt-word" class="flag-btn" type="button" title="Whole Word (W)" data-i18n-title="search.optWordTitle" aria-pressed="false">W</button>
+          <button id="opt-regex" class="flag-btn" type="button" title="Regular Expression (.*)" data-i18n-title="search.optRegexTitle" aria-pressed="false">.*</button>
         </div>
-        <span class="search-hint">F3 下一筆 · Shift+F3 上一筆 · Esc 關閉</span>
+        <span class="search-hint" data-i18n="search.hint">F3 Next · Shift+F3 Prev · Esc Close</span>
       </div>
 
       <div id="search-error" class="search-error hidden" role="alert"></div>
     </div>
 
-    <div id="search-results" class="search-results hidden" aria-label="匹配結果清單"></div>
+    <div id="search-results" class="search-results hidden" aria-label="Match results" data-i18n-aria-label="search.resultsAria"></div>
   </section>
 
   <!-- Go To Line Dialog -->
   <div id="goto-line-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="goto-line-title">
     <form id="goto-line-form" class="modal-card goto-line-card" novalidate>
-      <h3 id="goto-line-title" class="modal-title">跳至指定行號</h3>
-      <label id="goto-line-label" class="goto-line-label" for="goto-line-input">行號 (1..1)</label>
+      <h3 id="goto-line-title" class="modal-title" data-i18n="goto.title">Go to Line</h3>
+      <label id="goto-line-label" class="goto-line-label" for="goto-line-input">Line (1..1)</label>
       <input id="goto-line-input" class="search-field goto-line-input" type="number" min="1" step="1" inputmode="numeric" autocomplete="off" />
       <div class="modal-actions">
-        <button id="btn-goto-cancel" class="action-btn" type="button">取消</button>
-        <button id="btn-goto-confirm" class="action-btn primary" type="submit">跳轉</button>
+        <button id="btn-goto-cancel" class="action-btn" type="button" data-i18n="goto.cancel">Cancel</button>
+        <button id="btn-goto-confirm" class="action-btn primary" type="submit" data-i18n="goto.confirm">Go</button>
       </div>
     </form>
   </div>
@@ -252,7 +262,7 @@
   <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
     <div class="drop-overlay-box">
       <div class="drop-overlay-icon">📄</div>
-      <div class="drop-overlay-text">放開以在 leafmark 中開啟檔案</div>
+      <div class="drop-overlay-text" data-i18n="drop.text">Drop to open files in leafmark</div>
     </div>
   </div>
 
@@ -260,40 +270,40 @@
   <div id="theme-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="theme-modal-title">
     <div class="modal-card theme-modal-card">
       <div class="theme-modal-header">
-        <h3 id="theme-modal-title" class="modal-title">主題管理（VS Code 主題相容）</h3>
-        <button id="btn-close-theme-modal" class="mini-btn close-x" type="button" title="關閉 (Esc)" aria-label="關閉主題管理">×</button>
+        <h3 id="theme-modal-title" class="modal-title" data-i18n="theme.title">Theme Manager (VS Code Compatible)</h3>
+        <button id="btn-close-theme-modal" class="mini-btn close-x" type="button" title="Close (Esc)" data-i18n-title="theme.closeTitle" aria-label="Close Theme Manager" data-i18n-aria-label="theme.closeAria">×</button>
       </div>
 
       <div class="theme-section">
-        <div class="theme-section-title">已安裝主題</div>
+        <div class="theme-section-title" data-i18n="theme.installedTitle">Installed Themes</div>
         <div id="theme-installed-list" class="theme-installed-list"></div>
       </div>
 
       <div class="theme-section">
-        <div class="theme-section-title">一鍵安裝推薦主題</div>
+        <div class="theme-section-title" data-i18n="theme.recommendedTitle">Quick Install Recommended Theme</div>
         <div class="theme-quick-row">
           <div class="theme-quick-info">
             <strong>Bear Theme</strong>
             <span class="theme-meta">dahong.theme-bear · VS Code Marketplace</span>
           </div>
-          <button id="btn-install-bear" class="action-btn primary" type="button">安裝並套用 Bear Theme</button>
+          <button id="btn-install-bear" class="action-btn primary" type="button" data-i18n="theme.installBear">Install &amp; Apply Bear Theme</button>
         </div>
       </div>
 
       <div class="theme-section">
-        <div class="theme-section-title">VS Code Marketplace 搜尋或直接安裝</div>
+        <div class="theme-section-title" data-i18n="theme.marketTitle">Search or Install from VS Code Marketplace</div>
         <div class="theme-input-row">
-          <input id="theme-market-query" class="search-field theme-field" type="text" placeholder="搜尋關鍵字，或貼上 publisher.name / Marketplace 網址..." autocomplete="off" spellcheck="false" />
-          <button id="btn-theme-search" class="action-btn" type="button">搜尋</button>
-          <button id="btn-theme-direct-install" class="action-btn primary" type="button">依 ID/網址安裝</button>
+          <input id="theme-market-query" class="search-field theme-field" type="text" placeholder="Search keywords, or paste publisher.name / Marketplace URL..." data-i18n-placeholder="theme.marketPlaceholder" autocomplete="off" spellcheck="false" />
+          <button id="btn-theme-search" class="action-btn" type="button" data-i18n="theme.searchBtn">Search</button>
+          <button id="btn-theme-direct-install" class="action-btn primary" type="button" data-i18n="theme.directInstallBtn">Install by ID/URL</button>
         </div>
         <div id="theme-status" class="theme-status hidden" role="status"></div>
         <div id="theme-market-results" class="theme-market-results hidden"></div>
       </div>
 
       <div class="theme-modal-footer">
-        <button id="btn-import-theme-file" class="action-btn" type="button">匯入本機 .vsix / .json 檔案</button>
-        <button id="btn-theme-done" class="action-btn" type="button">完成</button>
+        <button id="btn-import-theme-file" class="action-btn" type="button" data-i18n="theme.importBtn">Import Local .vsix / .json</button>
+        <button id="btn-theme-done" class="action-btn" type="button" data-i18n="theme.doneBtn">Done</button>
       </div>
     </div>
   </div>
@@ -302,132 +312,132 @@
   <div id="export-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
     <div class="modal-card export-modal-card">
       <div class="theme-modal-header">
-        <h3 id="export-modal-title" class="modal-title">匯出 PDF / 匯出樣式設定</h3>
-        <button id="btn-close-export-modal" class="mini-btn close-x" type="button" title="關閉 (Esc)" aria-label="關閉匯出視窗">×</button>
+        <h3 id="export-modal-title" class="modal-title" data-i18n="export.title">Export PDF / Style Settings</h3>
+        <button id="btn-close-export-modal" class="mini-btn close-x" type="button" title="Close (Esc)" data-i18n-title="export.closeTitle" aria-label="Close Export Dialog" data-i18n-aria-label="export.closeAria">×</button>
       </div>
 
       <div class="export-dir-bar">
-        <span class="export-dir-label">設定檔資料夾：</span>
+        <span class="export-dir-label" data-i18n="export.dirLabel">Styles folder:</span>
         <code id="export-styles-dir" class="export-styles-dir" title="">—</code>
-        <button id="btn-export-open-dir" class="action-btn" type="button" title="以檔案總管開啟 export-styles 資料夾">開啟資料夾</button>
-        <button id="btn-export-reload-styles" class="action-btn" type="button" title="重新掃描 export-styles/*.json">重新掃描</button>
+        <button id="btn-export-open-dir" class="action-btn" type="button" title="Open export-styles folder in file explorer" data-i18n-title="export.openDirTitle" data-i18n="export.openDir">Open Folder</button>
+        <button id="btn-export-reload-styles" class="action-btn" type="button" title="Rescan export-styles/*.json" data-i18n-title="export.reloadTitle" data-i18n="export.reload">Rescan</button>
       </div>
 
       <div id="export-warnings" class="export-warnings hidden" role="alert"></div>
 
       <div class="export-section">
-        <label class="export-label" for="export-style-select">匯出樣式（自動記憶上次選取）</label>
+        <label class="export-label" for="export-style-select" data-i18n="export.styleLabel">Export style (remembers last selection)</label>
         <div class="export-select-row">
           <select id="export-style-select" class="export-select"></select>
-          <button id="btn-export-new-style" class="action-btn" type="button">新增設定檔</button>
-          <button id="btn-export-edit-style" class="action-btn" type="button">編輯樣式</button>
-          <button id="btn-export-delete-style" class="action-btn danger" type="button">刪除</button>
+          <button id="btn-export-new-style" class="action-btn" type="button" data-i18n="export.newStyle">New Profile</button>
+          <button id="btn-export-edit-style" class="action-btn" type="button" data-i18n="export.editStyle">Edit Style</button>
+          <button id="btn-export-delete-style" class="action-btn danger" type="button" data-i18n="export.deleteStyle">Delete</button>
         </div>
       </div>
 
       <div class="export-section">
-        <div class="theme-section-title">即時樣式預覽</div>
+        <div class="theme-section-title" data-i18n="export.previewTitle">Live Style Preview</div>
         <div id="export-preview-box" class="export-preview-box">
-          <h1 id="ep-h1">H1 主標題（文件標題）</h1>
-          <h2 id="ep-h2">H2 區段標題</h2>
-          <h3 id="ep-h3">H3 小標題</h3>
-          <p id="ep-p">這是內文範例，包含 <a id="ep-link" href="#preview" tabindex="-1">超連結文字</a> 與 <code id="ep-inline-code">inline_code</code>。</p>
-          <blockquote id="ep-blockquote">這是引用區塊範例文字。</blockquote>
+          <h1 id="ep-h1" data-i18n="export.previewH1">H1 Main Heading (Document Title)</h1>
+          <h2 id="ep-h2" data-i18n="export.previewH2">H2 Section Heading</h2>
+          <h3 id="ep-h3" data-i18n="export.previewH3">H3 Subsection Heading</h3>
+          <p id="ep-p"><span data-i18n="export.previewPBefore">Sample body text with </span><a id="ep-link" href="#preview" tabindex="-1" data-i18n="export.previewLink">hyperlink text</a><span data-i18n="export.previewPMid"> and </span><code id="ep-inline-code">inline_code</code><span data-i18n="export.previewPAfter">.</span></p>
+          <blockquote id="ep-blockquote" data-i18n="export.previewQuote">Sample blockquote text.</blockquote>
           <pre id="ep-pre"><code id="ep-code">fn main() { println!("Hello Leafmark"); }</code></pre>
         </div>
       </div>
 
       <div id="export-editor-panel" class="export-editor-panel hidden">
-        <div class="theme-section-title" id="export-editor-title">編輯樣式設定檔</div>
+        <div class="theme-section-title" id="export-editor-title" data-i18n="export.editorTitle">Edit Style Profile</div>
         <div class="export-form-row">
-          <label for="es-id">檔名 ID</label>
-          <input id="es-id" class="search-field" type="text" placeholder="例如：screen-blue（自動加上 .json）" maxlength="64" spellcheck="false" />
+          <label for="es-id" data-i18n="export.idLabel">File ID</label>
+          <input id="es-id" class="search-field" type="text" placeholder="e.g., screen-blue (.json added automatically)" data-i18n-placeholder="export.idPlaceholder" maxlength="64" spellcheck="false" />
         </div>
         <div class="export-form-row">
-          <label for="es-name">顯示名稱</label>
-          <input id="es-name" class="search-field" type="text" placeholder="例如：報告專用藍色" maxlength="64" />
+          <label for="es-name" data-i18n="export.nameLabel">Display Name</label>
+          <input id="es-name" class="search-field" type="text" placeholder="e.g., Report Blue" data-i18n-placeholder="export.namePlaceholder" maxlength="64" />
         </div>
-        <div class="theme-section-title">標題層級（H1–H6 獨立字級與色彩）</div>
+        <div class="theme-section-title" data-i18n="export.headingsTitle">Heading Levels (Independent H1–H6 size &amp; color)</div>
         <div class="export-heading-grid">
           <div class="heading-field">
             <span class="heading-tag">H1</span>
-            <input id="es-h1-size" type="number" min="8" max="48" step="0.5" title="H1 字級 (pt)" />
+            <input id="es-h1-size" type="number" min="8" max="48" step="0.5" title="H1 size (pt)" />
             <span class="heading-unit">pt</span>
-            <input id="es-h1-color" type="color" title="H1 顏色" />
+            <input id="es-h1-color" type="color" title="H1 color" />
           </div>
           <div class="heading-field">
             <span class="heading-tag">H2</span>
-            <input id="es-h2-size" type="number" min="8" max="48" step="0.5" title="H2 字級 (pt)" />
+            <input id="es-h2-size" type="number" min="8" max="48" step="0.5" title="H2 size (pt)" />
             <span class="heading-unit">pt</span>
-            <input id="es-h2-color" type="color" title="H2 顏色" />
+            <input id="es-h2-color" type="color" title="H2 color" />
           </div>
           <div class="heading-field">
             <span class="heading-tag">H3</span>
-            <input id="es-h3-size" type="number" min="8" max="48" step="0.5" title="H3 字級 (pt)" />
+            <input id="es-h3-size" type="number" min="8" max="48" step="0.5" title="H3 size (pt)" />
             <span class="heading-unit">pt</span>
-            <input id="es-h3-color" type="color" title="H3 顏色" />
+            <input id="es-h3-color" type="color" title="H3 color" />
           </div>
           <div class="heading-field">
             <span class="heading-tag">H4</span>
-            <input id="es-h4-size" type="number" min="8" max="48" step="0.5" title="H4 字級 (pt)" />
+            <input id="es-h4-size" type="number" min="8" max="48" step="0.5" title="H4 size (pt)" />
             <span class="heading-unit">pt</span>
-            <input id="es-h4-color" type="color" title="H4 顏色" />
+            <input id="es-h4-color" type="color" title="H4 color" />
           </div>
           <div class="heading-field">
             <span class="heading-tag">H5</span>
-            <input id="es-h5-size" type="number" min="8" max="48" step="0.5" title="H5 字級 (pt)" />
+            <input id="es-h5-size" type="number" min="8" max="48" step="0.5" title="H5 size (pt)" />
             <span class="heading-unit">pt</span>
-            <input id="es-h5-color" type="color" title="H5 顏色" />
+            <input id="es-h5-color" type="color" title="H5 color" />
           </div>
           <div class="heading-field">
             <span class="heading-tag">H6</span>
-            <input id="es-h6-size" type="number" min="8" max="48" step="0.5" title="H6 字級 (pt)" />
+            <input id="es-h6-size" type="number" min="8" max="48" step="0.5" title="H6 size (pt)" />
             <span class="heading-unit">pt</span>
-            <input id="es-h6-color" type="color" title="H6 顏色" />
+            <input id="es-h6-color" type="color" title="H6 color" />
           </div>
         </div>
-        <div class="theme-section-title">頁面與區塊色彩</div>
+        <div class="theme-section-title" data-i18n="export.colorsTitle">Page &amp; Block Colors</div>
         <div class="export-color-grid">
-          <label class="color-field"><span>頁面底色</span><input id="es-page-bg" type="color" /></label>
-          <label class="color-field"><span>內文文字</span><input id="es-text" type="color" /></label>
-          <label class="color-field"><span>連結顏色</span><input id="es-link" type="color" /></label>
-          <label class="color-field"><span>程式碼底色</span><input id="es-code-bg" type="color" /></label>
-          <label class="color-field"><span>程式碼文字</span><input id="es-code-text" type="color" /></label>
-          <label class="color-field"><span>程式碼框線</span><input id="es-code-border" type="color" /></label>
-          <label class="color-field"><span>引用邊框</span><input id="es-bq-border" type="color" /></label>
-          <label class="color-field"><span>引用文字</span><input id="es-bq-text" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorPageBg">Page BG</span><input id="es-page-bg" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorText">Body Text</span><input id="es-text" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorLink">Link Color</span><input id="es-link" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorCodeBg">Code BG</span><input id="es-code-bg" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorCodeText">Code Text</span><input id="es-code-text" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorCodeBorder">Code Border</span><input id="es-code-border" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorBqBorder">Quote Border</span><input id="es-bq-border" type="color" /></label>
+          <label class="color-field"><span data-i18n="export.colorBqText">Quote Text</span><input id="es-bq-text" type="color" /></label>
         </div>
         <div class="export-num-grid">
-          <label class="num-field"><span>內文字級 (pt)</span><input id="es-font-size" type="number" min="8" max="24" step="0.5" /></label>
-          <label class="num-field"><span>行高</span><input id="es-line-height" type="number" min="1.1" max="2.5" step="0.05" /></label>
-          <label class="num-field"><span>邊距 (mm)</span><input id="es-margin" type="number" min="5" max="40" step="1" /></label>
+          <label class="num-field"><span data-i18n="export.fontSizeLabel">Body Size (pt)</span><input id="es-font-size" type="number" min="8" max="24" step="0.5" /></label>
+          <label class="num-field"><span data-i18n="export.lineHeightLabel">Line Height</span><input id="es-line-height" type="number" min="1.1" max="2.5" step="0.05" /></label>
+          <label class="num-field"><span data-i18n="export.marginLabel">Margin (mm)</span><input id="es-margin" type="number" min="5" max="40" step="1" /></label>
         </div>
         <div class="export-form-row">
-          <label for="es-font-family">列印內文字體</label>
+          <label for="es-font-family" data-i18n="export.fontFamilyLabel">Print Body Font</label>
           <input id="es-font-family" class="search-field export-font-field" type="text" list="dl-print-fonts" placeholder='"Microsoft JhengHei", "Noto Sans TC", sans-serif' spellcheck="false" />
         </div>
         <div class="export-form-row">
-          <label for="es-code-font-family">列印程式碼字體</label>
+          <label for="es-code-font-family" data-i18n="export.codeFontFamilyLabel">Print Code Font</label>
           <input id="es-code-font-family" class="search-field export-font-field" type="text" list="dl-mono-fonts" placeholder='"Cascadia Mono", "Consolas", monospace' spellcheck="false" />
         </div>
         <label class="export-check-row">
           <input id="es-grayscale" type="checkbox" />
-          <span>黑白省碳粉模式（保留 H1–H6 字級，移除填滿底色並壓為純黑／灰階）</span>
+          <span data-i18n="export.grayscale">Grayscale toner-saver mode (keeps H1–H6 sizes, strips fills)</span>
         </label>
         <div class="export-editor-actions">
-          <button id="btn-export-cancel-edit" class="action-btn" type="button">取消</button>
-          <button id="btn-export-save-as-new" class="action-btn" type="button">另存為新設定檔</button>
-          <button id="btn-export-save-style" class="action-btn primary" type="button">儲存覆寫此設定檔</button>
+          <button id="btn-export-cancel-edit" class="action-btn" type="button" data-i18n="export.cancel">Cancel</button>
+          <button id="btn-export-save-as-new" class="action-btn" type="button" data-i18n="export.saveAsNew">Save as New Profile</button>
+          <button id="btn-export-save-style" class="action-btn primary" type="button" data-i18n="export.saveOverwrite">Save &amp; Overwrite</button>
         </div>
       </div>
 
       <div id="export-status" class="theme-status hidden" role="status"></div>
 
       <div class="theme-modal-footer">
-        <button id="btn-export-print-with-style" class="action-btn" type="button">以此樣式列印</button>
+        <button id="btn-export-print-with-style" class="action-btn" type="button" data-i18n="export.printWithStyle">Print with Style</button>
         <div class="export-footer-right">
-          <button id="btn-export-cancel" class="action-btn" type="button">關閉</button>
-          <button id="btn-export-run-pdf" class="action-btn primary" type="button">匯出 PDF...</button>
+          <button id="btn-export-cancel" class="action-btn" type="button" data-i18n="export.close">Close</button>
+          <button id="btn-export-run-pdf" class="action-btn primary" type="button" data-i18n="export.runPdf">Export PDF...</button>
         </div>
       </div>
     </div>
@@ -437,51 +447,60 @@
   <div id="display-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="display-modal-title">
     <div class="modal-card display-modal-card">
       <div class="theme-modal-header">
-        <h3 id="display-modal-title" class="modal-title">顯示設定（螢幕字體與編輯偏好）</h3>
-        <button id="btn-close-display-modal" class="mini-btn close-x" type="button" title="關閉 (Esc)" aria-label="關閉顯示設定">×</button>
+        <h3 id="display-modal-title" class="modal-title" data-i18n="display.title">Display Settings (Fonts &amp; Preferences)</h3>
+        <button id="btn-close-display-modal" class="mini-btn close-x" type="button" title="Close (Esc)" data-i18n-title="display.closeTitle" aria-label="Close Display Settings" data-i18n-aria-label="display.closeAria">×</button>
       </div>
 
       <div class="display-form">
         <div class="display-form-row">
-          <label for="ds-editor-font">編輯區字體</label>
+          <label for="ds-language" data-i18n="display.language">Language</label>
+          <select id="ds-language" class="export-select">
+            <option value="en">English</option>
+            <option value="zh-TW">繁體中文</option>
+            <option value="zh-CN">简体中文</option>
+            <option value="ja">日本語</option>
+          </select>
+        </div>
+        <div class="display-form-row">
+          <label for="ds-editor-font" data-i18n="display.editorFont">Editor Font</label>
           <input id="ds-editor-font" class="search-field display-font-field" type="text" list="dl-mono-fonts" spellcheck="false" />
         </div>
         <div class="display-form-row">
-          <label for="ds-editor-size">編輯區基礎字級 (px)</label>
+          <label for="ds-editor-size" data-i18n="display.editorSize">Editor Base Size (px)</label>
           <input id="ds-editor-size" class="display-num-input" type="number" min="11" max="28" step="1" />
         </div>
         <div class="display-form-row">
-          <label for="ds-preview-font">預覽區字體</label>
+          <label for="ds-preview-font" data-i18n="display.previewFont">Preview Font</label>
           <input id="ds-preview-font" class="search-field display-font-field" type="text" list="dl-preview-fonts" spellcheck="false" />
         </div>
         <div class="display-form-row">
-          <label for="ds-preview-size">預覽區基礎字級 (px)</label>
+          <label for="ds-preview-size" data-i18n="display.previewSize">Preview Base Size (px)</label>
           <input id="ds-preview-size" class="display-num-input" type="number" min="11" max="28" step="1" />
         </div>
         <div class="display-form-row">
-          <label for="ds-zoom-percent">縮放比例 (%)</label>
+          <label for="ds-zoom-percent" data-i18n="display.zoomPercent">Zoom Level (%)</label>
           <input id="ds-zoom-percent" class="display-num-input" type="number" min="70" max="220" step="10" />
         </div>
         <label class="export-check-row">
           <input id="ds-word-wrap" type="checkbox" checked />
-          <span>自動折行（消除底部橫捲軸，行號自動對齊）</span>
+          <span data-i18n="display.wordWrap">Word wrap (remove horizontal scrollbar, align line numbers)</span>
         </label>
         <label class="export-check-row">
           <input id="ds-scroll-sync" type="checkbox" />
-          <span>編輯區與預覽區同步捲動</span>
+          <span data-i18n="display.scrollSync">Sync scrolling between editor and preview</span>
         </label>
         <label class="export-check-row">
           <input id="ds-restore-session" type="checkbox" checked />
-          <span>啟動時還原上次開啟的頁籤</span>
+          <span data-i18n="display.restoreSession">Restore previously open tabs on startup</span>
         </label>
       </div>
 
       <div id="display-status" class="theme-status hidden" role="status"></div>
 
       <div class="theme-modal-footer">
-        <button id="btn-display-reset" class="action-btn" type="button">恢復預設</button>
+        <button id="btn-display-reset" class="action-btn" type="button" data-i18n="display.resetBtn">Reset Defaults</button>
         <div class="export-footer-right">
-          <button id="btn-display-close" class="action-btn primary" type="button">完成</button>
+          <button id="btn-display-close" class="action-btn primary" type="button" data-i18n="display.doneBtn">Done</button>
         </div>
       </div>
     </div>
@@ -511,7 +530,7 @@
   <!-- Unsaved Changes Modal Dialog -->
   <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-card">
-      <h3 id="modal-title" class="modal-title">未儲存的變更</h3>
+      <h3 id="modal-title" class="modal-title">Unsaved Changes</h3>
       <p id="modal-body" class="modal-body"></p>
       <ul id="modal-list" class="modal-list hidden"></ul>
       <div id="modal-actions" class="modal-actions"></div>

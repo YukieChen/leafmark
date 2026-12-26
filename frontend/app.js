@@ -25,6 +25,14 @@ import {
   Tag,
   codeLanguages,
 } from "./vendor/codemirror-bundle.js";
+import {
+  DEFAULT_LANGUAGE,
+  normalizeLanguage,
+  setLanguage,
+  getLanguage,
+  t,
+  applyI18nToDom,
+} from "./i18n.js";
 
 const tauriApi = window.__TAURI__;
 const invoke = tauriApi?.core?.invoke
@@ -38,6 +46,7 @@ const listen = tauriApi?.event?.listen
 
 const DISPLAY_PREFS_KEY = "leafmark.displayPrefs.v1";
 const DEFAULT_DISPLAY_PREFS = {
+  language: DEFAULT_LANGUAGE,
   wordWrap: true,
   scrollSync: false,
   outlineOpen: false,
@@ -107,6 +116,7 @@ const state = {
   activeMenu: null,
   recentMenuOpen: false,
   recentMenuSeq: 0,
+  languageMenuOpen: false,
   editorReadOnly: false,
   editorSyntaxDisabled: false,
 };
@@ -116,6 +126,7 @@ let measureRafId = null;
 const lineWrapCompartment = new Compartment();
 const readOnlyCompartment = new Compartment();
 const syntaxHighlightCompartment = new Compartment();
+const placeholderCompartment = new Compartment();
 let suppressEditorChange = false;
 
 const dom = {
@@ -150,6 +161,10 @@ const dom = {
   miThemeManager: document.getElementById("mi-theme-manager"),
   miToggleTheme: document.getElementById("mi-toggle-theme"),
   miToggleThemeLabel: document.getElementById("mi-toggle-theme-label"),
+  languageSubmenuWrap: document.getElementById("language-submenu-wrap"),
+  miLanguage: document.getElementById("mi-language"),
+  languageMenu: document.getElementById("language-menu"),
+  miLanguageButtons: Array.from(document.querySelectorAll("#language-menu .menu-item[data-lang]")),
 
   toolbar: document.getElementById("toolbar"),
   btnNew: document.getElementById("btn-new"),
@@ -294,6 +309,7 @@ const dom = {
   btnCloseDisplayModal: document.getElementById("btn-close-display-modal"),
   btnDisplayClose: document.getElementById("btn-display-close"),
   btnDisplayReset: document.getElementById("btn-display-reset"),
+  dsLanguage: document.getElementById("ds-language"),
   dsEditorFont: document.getElementById("ds-editor-font"),
   dsEditorSize: document.getElementById("ds-editor-size"),
   dsPreviewFont: document.getElementById("ds-preview-font"),
@@ -556,7 +572,7 @@ function applyLeafmarkTheme(theme) {
   document.documentElement.dataset.theme = state.theme;
   if (dom.miToggleThemeLabel) {
     dom.miToggleThemeLabel.textContent =
-      state.theme === "dark" ? "切換淺色主題" : "切換深色主題";
+      state.theme === "dark" ? t("menu.settings.switchToLight") : t("menu.settings.switchToDark");
   }
 
   const u = theme.ui;
@@ -622,7 +638,7 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = state.theme;
   if (dom.miToggleThemeLabel) {
     dom.miToggleThemeLabel.textContent =
-      state.theme === "dark" ? "切換淺色主題" : "切換深色主題";
+      state.theme === "dark" ? t("menu.settings.switchToLight") : t("menu.settings.switchToDark");
   }
   try {
     localStorage.setItem("leafmark.theme", state.theme);
@@ -697,10 +713,10 @@ function renderInstalledThemes() {
     srcEl.className = "theme-card-source";
     srcEl.textContent =
       theme.source === "builtin"
-        ? "內建"
+        ? t("theme.sourceBuiltin")
         : theme.source === "marketplace"
-          ? "Marketplace"
-          : "本機匯入";
+          ? t("theme.sourceMarketplace")
+          : t("theme.sourceLocal");
     info.appendChild(srcEl);
     card.appendChild(info);
 
@@ -709,8 +725,9 @@ function renderInstalledThemes() {
       delBtn.type = "button";
       delBtn.className = "theme-del-btn";
       delBtn.textContent = "×";
-      delBtn.title = `刪除 ${theme.label}`;
-      delBtn.setAttribute("aria-label", `刪除 ${theme.label}`);
+      const deleteLabel = t("theme.deleteTitle", { label: theme.label });
+      delBtn.title = deleteLabel;
+      delBtn.setAttribute("aria-label", deleteLabel);
       delBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
         try {
@@ -718,9 +735,9 @@ function renderInstalledThemes() {
           state.themes = res.themes;
           applyLeafmarkTheme(res.activeTheme);
           renderInstalledThemes();
-          setThemeStatus(`已刪除主題「${theme.label}」`);
+          setThemeStatus(t("theme.deleted", { label: theme.label }));
         } catch (err) {
-          setThemeStatus(`刪除失敗：${err}`, true);
+          setThemeStatus(t("theme.deleteFailed", { err }), true);
         }
       });
       card.appendChild(delBtn);
@@ -731,9 +748,9 @@ function renderInstalledThemes() {
         const applied = await invoke("set_active_theme", { themeId: theme.id });
         applyLeafmarkTheme(applied);
         renderInstalledThemes();
-        setThemeStatus(`已套用主題「${applied.label}」`);
+        setThemeStatus(t("theme.applied", { label: applied.label }));
       } catch (err) {
-        setThemeStatus(`套用主題失敗：${err}`, true);
+        setThemeStatus(t("theme.applyFailed", { err }), true);
       }
     });
 
@@ -769,20 +786,20 @@ function closeThemeModal() {
 async function installMarketplaceExtension(input, labelHint = null) {
   const target = (input || "").trim();
   if (!target) {
-    setThemeStatus("請輸入擴充套件 ID 或 Marketplace 網址", true);
+    setThemeStatus(t("theme.enterIdError"), true);
     return;
   }
-  setThemeStatus(`正在下載並解析 ${labelHint || target}...`);
+  setThemeStatus(t("theme.installing", { target: labelHint || target }));
   try {
     const res = await invoke("install_marketplace_theme", { input: target });
     state.themes = res.themes;
     applyLeafmarkTheme(res.activeTheme);
     renderInstalledThemes();
     setThemeStatus(
-      `已安裝 ${res.installed.length} 套主題，並套用「${res.activeTheme.label}」`
+      t("theme.installedOk", { count: res.installed.length, label: res.activeTheme.label })
     );
   } catch (err) {
-    setThemeStatus(`安裝失敗：${err}`, true);
+    setThemeStatus(t("theme.installFailed", { err }), true);
   }
 }
 
@@ -795,16 +812,16 @@ function formatInstalls(count) {
 
 async function handleThemeSearch() {
   const query = dom.themeMarketQuery.value.trim();
-  setThemeStatus("搜尋 VS Code Marketplace 中...");
+  setThemeStatus(t("theme.searching"));
   dom.themeMarketResults.textContent = "";
   dom.themeMarketResults.classList.add("hidden");
   try {
     const results = await invoke("search_marketplace_themes", { query });
     if (!results || results.length === 0) {
-      setThemeStatus("找不到符合的主題套件");
+      setThemeStatus(t("theme.searchEmpty"));
       return;
     }
-    setThemeStatus(`找到 ${results.length} 個主題套件`);
+    setThemeStatus(t("theme.searchCount", { count: results.length }));
     const frag = document.createDocumentFragment();
     for (const item of results) {
       const row = document.createElement("div");
@@ -827,7 +844,7 @@ async function handleThemeSearch() {
       const installBtn = document.createElement("button");
       installBtn.type = "button";
       installBtn.className = "action-btn primary";
-      installBtn.textContent = "安裝";
+      installBtn.textContent = t("theme.installBtn");
       installBtn.addEventListener("click", () =>
         installMarketplaceExtension(item.extensionId, item.displayName)
       );
@@ -838,7 +855,7 @@ async function handleThemeSearch() {
     dom.themeMarketResults.appendChild(frag);
     dom.themeMarketResults.classList.remove("hidden");
   } catch (err) {
-    setThemeStatus(`搜尋失敗：${err}`, true);
+    setThemeStatus(t("theme.searchFailed", { err }), true);
   }
 }
 
@@ -846,16 +863,16 @@ async function handleImportThemeFile() {
   try {
     const path = await invoke("pick_theme_file");
     if (!path) return;
-    setThemeStatus("正在匯入主題檔案...");
+    setThemeStatus(t("theme.importing"));
     const res = await invoke("import_theme_file", { path });
     state.themes = res.themes;
     applyLeafmarkTheme(res.activeTheme);
     renderInstalledThemes();
     setThemeStatus(
-      `已匯入 ${res.installed.length} 套主題，並套用「${res.activeTheme.label}」`
+      t("theme.importedOk", { count: res.installed.length, label: res.activeTheme.label })
     );
   } catch (err) {
-    setThemeStatus(`匯入失敗：${err}`, true);
+    setThemeStatus(t("theme.importFailed", { err }), true);
   }
 }
 
@@ -1132,13 +1149,13 @@ function readFileAsBase64(file) {
       const result = typeof reader.result === "string" ? reader.result : "";
       const commaIdx = result.indexOf(",");
       if (commaIdx === -1) {
-        reject(new Error("無法解析圖片 Base64 資料"));
+        reject(new Error(t("image.base64Error")));
         return;
       }
       resolve(result.slice(commaIdx + 1));
     };
     reader.onerror = () => {
-      reject(reader.error || new Error("讀取剪貼簿圖片失敗"));
+      reject(reader.error || new Error(t("image.readClipboardError")));
     };
     reader.readAsDataURL(file);
   });
@@ -1157,20 +1174,20 @@ function insertTextAtCursor(view, text) {
 
 async function handleImagePaste(file, view) {
   if (state.workspace.activeTab?.readOnly) {
-    setStatusMessage("唯讀大檔模式無法貼上圖片", true);
+    setStatusMessage(t("image.readOnlyPaste"), true);
     return;
   }
   const tabId = state.workspace.activeTabId;
   if (tabId == null) {
-    setStatusMessage("請先開啟或建立頁籤後再貼上圖片", true);
+    setStatusMessage(t("image.noTabPaste"), true);
     return;
   }
   if (!state.workspace.activeTab?.path) {
-    setStatusMessage("請先存檔（Ctrl+S）後再貼上圖片", true);
+    setStatusMessage(t("image.saveFirstPaste"), true);
     return;
   }
   if (file.size > MAX_IMAGE_BYTES) {
-    setStatusMessage("圖片大小超過 15 MB 上限", true);
+    setStatusMessage(t("image.tooLarge"), true);
     return;
   }
   try {
@@ -1181,17 +1198,19 @@ async function handleImagePaste(file, view) {
       originalName: file.name || null,
     });
     if (state.workspace.activeTabId !== tabId) {
-      setStatusMessage(`圖片已存至 ${relPath}，但目前頁籤已切換`);
+      setStatusMessage(t("image.savedTabSwitched", { path: relPath }));
       return;
     }
     insertTextAtCursor(view, formatMarkdownImage(relPath));
-    setStatusMessage(`已儲存圖片：${relPath}`);
+    setStatusMessage(t("image.saved", { path: relPath }));
   } catch (err) {
     const msg = String(err);
     if (msg.includes("UNTITLED_TAB:")) {
-      setStatusMessage("請先存檔（Ctrl+S）後再貼上圖片", true);
+      setStatusMessage(t("image.saveFirstPaste"), true);
+    } else if (msg.includes("READ_ONLY_LARGE_FILE:")) {
+      setStatusMessage(t("image.readOnlyPaste"), true);
     } else {
-      setStatusMessage(`貼上圖片失敗：${msg}`, true);
+      setStatusMessage(t("image.pasteFailed", { err: msg }), true);
     }
   }
 }
@@ -1199,16 +1218,16 @@ async function handleImagePaste(file, view) {
 async function handleDroppedImages(imagePaths) {
   if (!imagePaths || imagePaths.length === 0) return;
   if (state.workspace.activeTab?.readOnly) {
-    setStatusMessage("唯讀大檔模式無法拖放圖片", true);
+    setStatusMessage(t("image.readOnlyDrop"), true);
     return;
   }
   const tabId = state.workspace.activeTabId;
   if (tabId == null) {
-    setStatusMessage("請先開啟或建立頁籤後再拖放圖片", true);
+    setStatusMessage(t("image.noTabDrop"), true);
     return;
   }
   if (!state.workspace.activeTab?.path) {
-    setStatusMessage("請先存檔（Ctrl+S）後再拖放圖片", true);
+    setStatusMessage(t("image.saveFirstDrop"), true);
     return;
   }
   const inserted = [];
@@ -1223,7 +1242,11 @@ async function handleDroppedImages(imagePaths) {
     } catch (err) {
       const msg = String(err);
       if (msg.includes("UNTITLED_TAB:")) {
-        setStatusMessage("請先存檔（Ctrl+S）後再拖放圖片", true);
+        setStatusMessage(t("image.saveFirstDrop"), true);
+        return;
+      }
+      if (msg.includes("READ_ONLY_LARGE_FILE:")) {
+        setStatusMessage(t("image.readOnlyDrop"), true);
         return;
       }
       errors.push(msg);
@@ -1234,12 +1257,12 @@ async function handleDroppedImages(imagePaths) {
     insertTextAtCursor(editorView, inserted.join("\n"));
   }
   if (errors.length > 0) {
-    setStatusMessage(`部分圖片匯入失敗：${errors[0]}`, true);
+    setStatusMessage(t("image.dropPartialError", { err: errors[0] }), true);
   } else if (inserted.length > 0) {
     if (tabSwitched) {
-      setStatusMessage("圖片已存至 assets/，但目前頁籤已切換");
+      setStatusMessage(t("image.droppedTabSwitched"));
     } else {
-      setStatusMessage(`已插入 ${inserted.length} 張圖片`);
+      setStatusMessage(t("image.inserted", { count: inserted.length }));
     }
   }
 }
@@ -1296,7 +1319,7 @@ function initEditor() {
     bracketMatching(),
     indentUnit.of("  "),
     EditorState.tabSize.of(2),
-    placeholder("在此輸入 Markdown 內容..."),
+    placeholderCompartment.of(placeholder(t("editor.placeholder"))),
     syntaxHighlightCompartment.of([
       markdown({ base: markdownLanguage, codeLanguages, extensions: [leafmarkMarkdownStyleExt] }),
       syntaxHighlighting(leafmarkHighlightStyle),
@@ -1332,7 +1355,7 @@ function initEditor() {
       autocapitalize: "off",
       autocomplete: "off",
       autocorrect: "off",
-      "aria-label": "Markdown 編輯器",
+      "aria-label": t("editor.aria"),
     }),
   ];
 
@@ -1399,6 +1422,7 @@ function loadDisplayPrefs() {
   try {
     const parsed = JSON.parse(raw);
     return {
+      language: normalizeLanguage(parsed.language),
       wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
       scrollSync: typeof parsed.scrollSync === "boolean" ? parsed.scrollSync : DEFAULT_DISPLAY_PREFS.scrollSync,
       outlineOpen: typeof parsed.outlineOpen === "boolean" ? parsed.outlineOpen : DEFAULT_DISPLAY_PREFS.outlineOpen,
@@ -1432,6 +1456,7 @@ function fromBackendFontValue(fontValue, defaultStack) {
 
 function toBackendDisplayPrefs(prefs) {
   return {
+    language: normalizeLanguage(prefs.language),
     wordWrap: Boolean(prefs.wordWrap),
     scrollSync: Boolean(prefs.scrollSync),
     outlineOpen: Boolean(prefs.outlineOpen),
@@ -1446,6 +1471,7 @@ function toBackendDisplayPrefs(prefs) {
 
 function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS) {
   return {
+    language: normalizeLanguage(backendPrefs.language ?? basePrefs.language),
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
     scrollSync: typeof backendPrefs.scrollSync === "boolean" ? backendPrefs.scrollSync : basePrefs.scrollSync,
     outlineOpen: typeof backendPrefs.outlineOpen === "boolean" ? backendPrefs.outlineOpen : basePrefs.outlineOpen,
@@ -1524,8 +1550,110 @@ function flushDisplayPrefsSave() {
   }
 }
 
-function applyDisplayPrefs({ persist = true, immediate = false } = {}) {
+function updateLanguageMenuChecks(lang) {
+  const normalized = normalizeLanguage(lang);
+  for (const btn of dom.miLanguageButtons) {
+    const active = btn.dataset.lang === normalized;
+    btn.classList.toggle("checked", active);
+    btn.setAttribute("aria-checked", String(active));
+  }
+  if (dom.dsLanguage && dom.dsLanguage.value !== normalized) {
+    dom.dsLanguage.value = normalized;
+  }
+}
+
+function refreshHeadingInputTitles() {
+  for (let level = 1; level <= 6; level += 1) {
+    const sizeEl = dom[`esH${level}Size`];
+    const colorEl = dom[`esH${level}Color`];
+    if (sizeEl) sizeEl.title = t("export.hSizeTitle", { level });
+    if (colorEl) colorEl.title = t("export.hColorTitle", { level });
+  }
+}
+
+function refreshDynamicI18n() {
+  if (dom.miToggleThemeLabel) {
+    dom.miToggleThemeLabel.textContent =
+      state.theme === "dark" ? t("menu.settings.switchToLight") : t("menu.settings.switchToDark");
+  }
+  refreshHeadingInputTitles();
+  if (editorView) {
+    editorView.dispatch({
+      effects: placeholderCompartment.reconfigure(placeholder(t("editor.placeholder"))),
+    });
+    const contentEl = editorView.contentDOM;
+    if (contentEl) {
+      contentEl.setAttribute("aria-label", t("editor.aria"));
+    }
+  }
+  renderTabs();
+  const active = state.workspace.activeTab;
+  updateToolbarForActiveTab(active);
+  if (!active) {
+    dom.statusPath.textContent = t("status.noOpenDoc");
+  } else {
+    dom.statusPath.textContent = active.path || t("status.unsavedSuffix", { title: active.title });
+  }
+  updateCursorAndCounts();
+  if (active && (active.readOnly || active.isLargeFile)) {
+    if (dom.outlineList) {
+      dom.outlineList.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "outline-empty";
+      empty.textContent = t("outline.paused");
+      dom.outlineList.appendChild(empty);
+    }
+  } else {
+    renderOutline(active ? getEditorText() : "");
+  }
+  renderLargeFileBanner(active);
+  renderExternalChangeBanner();
+  renderSearchResults();
+  if (state.themeModalOpen) {
+    renderInstalledThemes();
+  }
+  if (state.exportModalOpen) {
+    populateExportStyleSelect();
+    if (state.exportWarnings.length > 0 && dom.exportWarnings) {
+      dom.exportWarnings.textContent = `${t("export.warningsPrefix")}\n${state.exportWarnings.join("\n")}`;
+    }
+    if (state.editingExportStyleId !== null && dom.exportEditorTitle) {
+      if (state.editingExportStyleId === "") {
+        dom.exportEditorTitle.textContent = t("export.editorTitleNew");
+      } else {
+        const cur = state.exportStyles.find((s) => s.id === state.editingExportStyleId);
+        const file = cur?.fileName || `${state.editingExportStyleId}.json`;
+        dom.exportEditorTitle.textContent = t("export.editorTitleEdit", { file });
+      }
+    }
+  }
+}
+
+function setAppLanguage(lang, { persist = true, immediate = true } = {}) {
+  const normalized = normalizeLanguage(lang);
+  state.displayPrefs.language = normalized;
+  setLanguage(normalized);
+  document.documentElement.lang = normalized;
+  applyI18nToDom();
+  updateLanguageMenuChecks(normalized);
+  refreshDynamicI18n();
+  if (persist) {
+    saveDisplayPrefs({ immediate });
+  }
+}
+
+function applyDisplayPrefs({ persist = true, immediate = false, forceI18n = false } = {}) {
   const prefs = state.displayPrefs;
+  const lang = normalizeLanguage(prefs.language);
+  const langChanged = forceI18n || lang !== getLanguage();
+  prefs.language = lang;
+  if (langChanged) {
+    setLanguage(lang);
+    document.documentElement.lang = lang;
+    applyI18nToDom();
+    updateLanguageMenuChecks(lang);
+  }
+
   const scale = prefs.zoomPercent / 100;
   const editorFontSize = `${(prefs.editorFontSizePx * scale).toFixed(2)}px`;
   const previewFontSize = `${(prefs.previewFontSizePx * scale).toFixed(2)}px`;
@@ -1561,6 +1689,9 @@ function applyDisplayPrefs({ persist = true, immediate = false } = {}) {
     }
     requestEditorMeasure();
   }
+  if (langChanged) {
+    refreshDynamicI18n();
+  }
 }
 
 function setWordWrap(enabled) {
@@ -1589,7 +1720,7 @@ function setZoomPercent(nextPercent, { immediate = false } = {}) {
   state.displayPrefs.zoomPercent = clamped;
   if (dom.dsZoomPercent) dom.dsZoomPercent.value = String(clamped);
   applyDisplayPrefs({ immediate });
-  setStatusMessage(`縮放：${clamped}%`, false, 1800);
+  setStatusMessage(t("status.zoomChanged", { percent: clamped }), false, 1800);
 }
 
 function adjustZoom(delta) {
@@ -1611,6 +1742,7 @@ function setDisplayStatus(msg, isError = false) {
 
 function fillDisplaySettingsForm() {
   const p = state.displayPrefs;
+  if (dom.dsLanguage) dom.dsLanguage.value = normalizeLanguage(p.language);
   dom.dsEditorFont.value = p.editorFontFamily;
   dom.dsEditorSize.value = String(p.editorFontSizePx);
   dom.dsPreviewFont.value = p.previewFontFamily;
@@ -1641,7 +1773,7 @@ function closeDisplayModal() {
 function updateCursorAndCounts() {
   if (!editorView) {
     dom.statusCursor.textContent = "Ln 1, Col 1";
-    dom.statusCounts.textContent = "1 行 · 0 字";
+    dom.statusCounts.textContent = t("status.counts", { lines: 1, chars: 0 });
     updateActiveOutlineItem(-1);
     return;
   }
@@ -1651,7 +1783,7 @@ function updateCursorAndCounts() {
   const col = pos - line.from + 1;
 
   dom.statusCursor.textContent = `Ln ${line.number}, Col ${col}`;
-  dom.statusCounts.textContent = `${doc.lines} 行 · ${doc.length} 字`;
+  dom.statusCounts.textContent = t("status.counts", { lines: doc.lines, chars: doc.length });
   updateActiveOutlineItem(line.number);
 }
 
@@ -1774,7 +1906,7 @@ function renderOutline(text) {
   if (headings.length === 0) {
     const empty = document.createElement("div");
     empty.className = "outline-empty";
-    empty.textContent = "此文件尚無標題";
+    empty.textContent = t("outline.empty");
     dom.outlineList.appendChild(empty);
     return;
   }
@@ -1788,7 +1920,11 @@ function renderOutline(text) {
     btn.dataset.lineNumber = String(heading.lineNumber);
     btn.style.setProperty("--heading-level", String(heading.level));
     btn.textContent = heading.text;
-    btn.title = `H${heading.level} · 第 ${heading.lineNumber} 行：${heading.text}`;
+    btn.title = t("outline.itemTitle", {
+      level: heading.level,
+      line: heading.lineNumber,
+      text: heading.text,
+    });
     btn.addEventListener("click", () => jumpToHeading(heading));
     frag.appendChild(btn);
   }
@@ -1814,7 +1950,7 @@ async function refreshPreview(markdown) {
     }
   } catch (err) {
     if (seq === state.renderSeq) {
-      setStatusMessage(`預覽渲染失敗：${err}`, true);
+      setStatusMessage(t("status.renderFailed", { err }), true);
     }
   }
 }
@@ -1846,7 +1982,7 @@ function renderTabs() {
       const dot = document.createElement("span");
       dot.className = "tab-dirty";
       dot.textContent = "●";
-      dot.setAttribute("aria-label", "未儲存變更");
+      dot.setAttribute("aria-label", t("tab.dirtyAria"));
       item.appendChild(dot);
     }
 
@@ -1859,8 +1995,9 @@ function renderTabs() {
     closeBtn.className = "tab-close";
     closeBtn.type = "button";
     closeBtn.textContent = "×";
-    closeBtn.title = `關閉 ${tab.title}`;
-    closeBtn.setAttribute("aria-label", `關閉 ${tab.title}`);
+    const closeTitle = t("tab.closeTitle", { title: tab.title });
+    closeBtn.title = closeTitle;
+    closeBtn.setAttribute("aria-label", closeTitle);
     closeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       handleCloseTab(tab.id);
@@ -1943,10 +2080,10 @@ function applyEditorPerformanceMode(active) {
 
 function updateToolbarForActiveTab(active) {
   const isReadOnly = Boolean(active?.readOnly);
-  const roTitle = "此檔案超過 20 MB，僅供唯讀分段檢視";
+  const roTitle = t("largeFile.readOnlyTip");
   if (dom.btnSave) {
     dom.btnSave.disabled = isReadOnly;
-    dom.btnSave.title = isReadOnly ? roTitle : "存檔 (Ctrl+S)";
+    dom.btnSave.title = isReadOnly ? roTitle : t("toolbar.saveTitle");
   }
   if (dom.miSave) {
     dom.miSave.disabled = isReadOnly;
@@ -1970,8 +2107,8 @@ function updateToolbarForActiveTab(active) {
       btn.title = isReadOnly
         ? roTitle
         : btn.dataset.mode === "split"
-          ? "雙欄即時預覽"
-          : "純預覽模式";
+          ? t("toolbar.modeSplitTitle")
+          : t("toolbar.modePreviewTitle");
     }
   }
   for (const item of dom.miModeButtons) {
@@ -2000,10 +2137,10 @@ async function loadTabChunk(chunkIndex) {
     const loadedActive = snapshot.activeTab;
     const loadedPage = (Number(loadedActive?.chunkIndex) || 0) + 1;
     const loadedCount = Math.max(1, Number(loadedActive?.chunkCount) || 1);
-    setStatusMessage(`已載入第 ${loadedPage} / ${loadedCount} 頁`, false, 2000);
+    setStatusMessage(t("largeFile.chunkLoaded", { page: loadedPage, total: loadedCount }), false, 2000);
   } catch (err) {
     if (seq !== state.chunkLoadSeq || state.workspace.activeTabId !== tabId) return;
-    setStatusMessage(`切換區段失敗：${err}`, true, 6000);
+    setStatusMessage(t("largeFile.chunkLoadFailed", { err }), true, 6000);
   }
 }
 
@@ -2026,13 +2163,16 @@ function renderLargeFileBanner(active) {
     const currentPage = chunkIndex + 1;
 
     dom.largeFileBanner.classList.add("read-only");
-    dom.largeFileText.textContent =
-      `唯讀分段檢視（${sizeText}）：超過 20 MB 僅供唯讀分段檢視，不可編輯或存檔（第 ${currentPage} / ${chunkCount} 頁）`;
+    dom.largeFileText.textContent = t("largeFile.readOnlyBanner", {
+      size: sizeText,
+      page: currentPage,
+      total: chunkCount,
+    });
 
     const prevBtn = document.createElement("button");
     prevBtn.type = "button";
     prevBtn.className = "action-btn";
-    prevBtn.textContent = "上一頁";
+    prevBtn.textContent = t("largeFile.prevPage");
     prevBtn.disabled = chunkIndex <= 0;
     prevBtn.addEventListener("click", () => loadTabChunk(chunkIndex - 1));
 
@@ -2042,7 +2182,7 @@ function renderLargeFileBanner(active) {
     pageInput.min = "1";
     pageInput.max = String(chunkCount);
     pageInput.value = String(currentPage);
-    pageInput.setAttribute("aria-label", "跳轉頁碼");
+    pageInput.setAttribute("aria-label", t("largeFile.pageInputAria"));
     pageInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -2054,12 +2194,12 @@ function renderLargeFileBanner(active) {
 
     const totalLabel = document.createElement("span");
     totalLabel.className = "chunk-page-label";
-    totalLabel.textContent = `/ ${chunkCount} 頁`;
+    totalLabel.textContent = t("largeFile.pageTotal", { total: chunkCount });
 
     const nextBtn = document.createElement("button");
     nextBtn.type = "button";
     nextBtn.className = "action-btn";
-    nextBtn.textContent = "下一頁";
+    nextBtn.textContent = t("largeFile.nextPage");
     nextBtn.disabled = chunkIndex >= chunkCount - 1;
     nextBtn.addEventListener("click", () => loadTabChunk(chunkIndex + 1));
 
@@ -2072,13 +2212,12 @@ function renderLargeFileBanner(active) {
   }
 
   dom.largeFileBanner.classList.remove("read-only");
-  dom.largeFileText.textContent =
-    `大檔模式（${sizeText}）：已暫停即時預覽、語法高亮與自動大綱以維持流暢（保留自動折行）`;
+  dom.largeFileText.textContent = t("largeFile.largeBanner", { size: sizeText });
 
   const refreshBtn = document.createElement("button");
   refreshBtn.type = "button";
   refreshBtn.className = "action-btn";
-  refreshBtn.textContent = "手動更新預覽";
+  refreshBtn.textContent = t("largeFile.refreshPreview");
   refreshBtn.addEventListener("click", () => {
     if (state.viewMode === "edit") {
       setViewMode("split");
@@ -2108,7 +2247,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = f
     dom.emptyState.classList.remove("hidden");
     setEditorContent("", { resetScroll: true });
     dom.preview.textContent = "";
-    dom.statusPath.textContent = "無開啟文件";
+    dom.statusPath.textContent = t("status.noOpenDoc");
     dom.statusPath.title = "";
     dom.statusEol.textContent = "-";
     dom.statusReadonly?.classList.add("hidden");
@@ -2150,7 +2289,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = f
     }
   }
 
-  dom.statusPath.textContent = active.path || `${active.title}（未儲存）`;
+  dom.statusPath.textContent = active.path || t("status.unsavedSuffix", { title: active.title });
   dom.statusPath.title = active.path || active.title;
   dom.statusEol.textContent = active.lineEnding || "LF";
   if (dom.statusReadonly) {
@@ -2172,7 +2311,7 @@ function applyWorkspace(snapshot, { preserveEditorFocus = false, resetScroll = f
       dom.outlineList.textContent = "";
       const empty = document.createElement("div");
       empty.className = "outline-empty";
-      empty.textContent = "大檔／唯讀模式已暫停自動大綱";
+      empty.textContent = t("outline.paused");
       dom.outlineList.appendChild(empty);
     }
     if (active.readOnly) {
@@ -2248,7 +2387,7 @@ async function flushPendingEdit() {
       try {
         await syncEditorContentNow(activeId, getEditorText());
       } catch (err) {
-        setStatusMessage(`同步內容失敗：${err}`, true);
+        setStatusMessage(t("status.syncFailed", { err }), true);
       }
     }
   }
@@ -2266,7 +2405,7 @@ async function handleUndo() {
   const active = state.workspace.activeTab;
   if (!active) return;
   if (active.readOnly) {
-    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視", true, 3000);
+    setStatusMessage(t("largeFile.readOnlyTip"), true, 3000);
     return;
   }
   const activeId = active.id;
@@ -2280,7 +2419,7 @@ async function handleUndo() {
       await runSearch();
     }
   } catch (err) {
-    setStatusMessage(`復原失敗：${err}`, true);
+    setStatusMessage(t("status.undoFailed", { err }), true);
   } finally {
     state.historyInFlight = false;
   }
@@ -2291,7 +2430,7 @@ async function handleRedo() {
   const active = state.workspace.activeTab;
   if (!active) return;
   if (active.readOnly) {
-    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視", true, 3000);
+    setStatusMessage(t("largeFile.readOnlyTip"), true, 3000);
     return;
   }
   const activeId = active.id;
@@ -2305,7 +2444,7 @@ async function handleRedo() {
       await runSearch();
     }
   } catch (err) {
-    setStatusMessage(`重做失敗：${err}`, true);
+    setStatusMessage(t("status.redoFailed", { err }), true);
   } finally {
     state.historyInFlight = false;
   }
@@ -2318,12 +2457,12 @@ async function handleNewTab() {
   try {
     const snapshot = await invoke("new_tab");
     applyWorkspace(snapshot, { preserveEditorFocus: true });
-    setStatusMessage("已建立新頁籤");
+    setStatusMessage(t("status.newTabCreated"));
     if (state.searchOpen) {
       runSearch();
     }
   } catch (err) {
-    setStatusMessage(`新增頁籤失敗：${err}`, true);
+    setStatusMessage(t("status.newTabFailed", { err }), true);
   }
 }
 
@@ -2335,15 +2474,19 @@ async function openFilePaths(paths) {
     applyWorkspace(res.workspace, { preserveEditorFocus: true });
     if (res.errors.length > 0) {
       const firstErr = res.errors[0];
-      setStatusMessage(`開啟失敗（${res.errors.length} 個檔案）：${firstErr.message}`, true, 7000);
+      setStatusMessage(
+        t("status.openFilesFailedCount", { count: res.errors.length, msg: firstErr.message }),
+        true,
+        7000
+      );
     } else if (res.openedTabIds.length > 0) {
-      setStatusMessage(`已開啟 ${res.openedTabIds.length} 個檔案`);
+      setStatusMessage(t("status.filesOpened", { count: res.openedTabIds.length }));
     }
     if (state.searchOpen) {
       runSearch();
     }
   } catch (err) {
-    setStatusMessage(`開啟檔案失敗：${err}`, true);
+    setStatusMessage(t("status.openFilesFailed", { err }), true);
   }
 }
 
@@ -2354,7 +2497,7 @@ async function handleOpenFiles() {
       await openFilePaths(paths);
     }
   } catch (err) {
-    setStatusMessage(`檔案選擇器失敗：${err}`, true);
+    setStatusMessage(t("status.filePickerFailed", { err }), true);
   }
 }
 
@@ -2368,7 +2511,7 @@ async function handleSelectTab(tabId) {
       runSearch();
     }
   } catch (err) {
-    setStatusMessage(`切換頁籤失敗：${err}`, true);
+    setStatusMessage(t("status.switchTabFailed", { err }), true);
   }
 }
 
@@ -2382,7 +2525,7 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
       const res = await invoke("save_tab", { tabId, forceOverwrite });
       state.externalChanges.delete(tabId);
       applyWorkspace(res.workspace);
-      setStatusMessage(`已儲存：${res.path}`);
+      setStatusMessage(t("status.saved", { path: res.path }));
       return true;
     }
 
@@ -2391,27 +2534,27 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
       : `${tabSummary.title}.md`;
     const chosenPath = await invoke("pick_save_path", { defaultName });
     if (!chosenPath) {
-      setStatusMessage("已取消存檔");
+      setStatusMessage(t("status.saveCanceled"));
       return false;
     }
 
     const res = await invoke("save_tab_as", { tabId, path: chosenPath });
     state.externalChanges.delete(tabId);
     applyWorkspace(res.workspace);
-    setStatusMessage(`已另存：${res.path}`);
+    setStatusMessage(t("status.savedAs", { path: res.path }));
     return true;
   } catch (err) {
     const msg = String(err);
     if (!forceSaveAs && !forceOverwrite && msg.includes("EXTERNAL_CONFLICT")) {
       checkExternalChanges({ force: true });
       const choice = await showModal({
-        title: "檔案外部修改衝突",
-        body: `「${tabSummary.title}」已在外部被其他程式修改。直接存檔將覆蓋外部變更，請問要如何處理？`,
+        title: t("modal.conflictTitle"),
+        body: t("modal.conflictBody", { title: tabSummary.title }),
         buttons: [
-          { label: "取消", value: "cancel" },
-          { label: "另存新檔", value: "save_as" },
-          { label: "重新載入（放棄本地）", value: "reload" },
-          { label: "覆蓋寫入", value: "overwrite", variant: "danger" },
+          { label: t("modal.cancel"), value: "cancel" },
+          { label: t("modal.saveAs"), value: "save_as" },
+          { label: t("external.reloadDiscard"), value: "reload" },
+          { label: t("modal.overwrite"), value: "overwrite", variant: "danger" },
         ],
       });
       if (choice === "overwrite") {
@@ -2424,10 +2567,10 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false) {
         await handleReloadTabFromDisk(tabId);
         return false;
       }
-      setStatusMessage("已取消覆蓋寫入");
+      setStatusMessage(t("status.overwriteCanceled"));
       return false;
     }
-    setStatusMessage(`存檔失敗：${msg}`, true, 7000);
+    setStatusMessage(t("status.saveFailed", { err: msg }), true, 7000);
     return false;
   }
 }
@@ -2440,12 +2583,12 @@ async function handleReloadTabFromDisk(tabId) {
     const snapshot = await invoke("reload_tab_from_disk", { tabId });
     state.externalChanges.delete(tabId);
     applyWorkspace(snapshot, { preserveEditorFocus: true });
-    setStatusMessage("已從磁碟重新載入（可按 Ctrl+Z 復原）");
+    setStatusMessage(t("status.reloadedFromDisk"));
     if (state.searchOpen) {
       runSearch();
     }
   } catch (err) {
-    setStatusMessage(`重新載入失敗：${err}`, true, 7000);
+    setStatusMessage(t("status.reloadFailed", { err }), true, 7000);
   }
 }
 
@@ -2476,49 +2619,49 @@ function renderExternalChangeBanner() {
   dom.externalChangeActions.textContent = "";
 
   if (change.status === "deleted") {
-    dom.externalChangeText.textContent = `「${active.title}」已在外部被刪除或移動。`;
+    dom.externalChangeText.textContent = t("external.deleted", { title: active.title });
     const resaveBtn = document.createElement("button");
     resaveBtn.type = "button";
     resaveBtn.className = "action-btn primary";
-    resaveBtn.textContent = "重新存檔";
+    resaveBtn.textContent = t("external.resave");
     resaveBtn.addEventListener("click", () => saveTabById(active.id, false, true));
 
     const ignoreBtn = document.createElement("button");
     ignoreBtn.type = "button";
     ignoreBtn.className = "action-btn";
-    ignoreBtn.textContent = "忽略";
+    ignoreBtn.textContent = t("external.ignore");
     ignoreBtn.addEventListener("click", () => handleDismissExternalChange(active.id));
 
     dom.externalChangeActions.appendChild(resaveBtn);
     dom.externalChangeActions.appendChild(ignoreBtn);
   } else if (isDirty) {
-    dom.externalChangeText.textContent = `「${active.title}」已在外部被修改，且您有未儲存的本地變更。`;
+    dom.externalChangeText.textContent = t("external.modifiedDirty", { title: active.title });
     const reloadBtn = document.createElement("button");
     reloadBtn.type = "button";
     reloadBtn.className = "action-btn danger";
-    reloadBtn.textContent = "重新載入（放棄本地）";
+    reloadBtn.textContent = t("external.reloadDiscard");
     reloadBtn.addEventListener("click", () => handleReloadTabFromDisk(active.id));
 
     const keepBtn = document.createElement("button");
     keepBtn.type = "button";
     keepBtn.className = "action-btn";
-    keepBtn.textContent = "保留本地";
+    keepBtn.textContent = t("external.keepLocal");
     keepBtn.addEventListener("click", () => handleDismissExternalChange(active.id));
 
     dom.externalChangeActions.appendChild(reloadBtn);
     dom.externalChangeActions.appendChild(keepBtn);
   } else {
-    dom.externalChangeText.textContent = `「${active.title}」已在外部被修改。`;
+    dom.externalChangeText.textContent = t("external.modified", { title: active.title });
     const reloadBtn = document.createElement("button");
     reloadBtn.type = "button";
     reloadBtn.className = "action-btn primary";
-    reloadBtn.textContent = "重新載入";
+    reloadBtn.textContent = t("external.reload");
     reloadBtn.addEventListener("click", () => handleReloadTabFromDisk(active.id));
 
     const ignoreBtn = document.createElement("button");
     ignoreBtn.type = "button";
     ignoreBtn.className = "action-btn";
-    ignoreBtn.textContent = "忽略";
+    ignoreBtn.textContent = t("external.ignore");
     ignoreBtn.addEventListener("click", () => handleDismissExternalChange(active.id));
 
     dom.externalChangeActions.appendChild(reloadBtn);
@@ -2563,8 +2706,32 @@ function closeRecentFilesMenu() {
   }
 }
 
+function closeLanguageMenu() {
+  if (!state.languageMenuOpen) return;
+  state.languageMenuOpen = false;
+  if (dom.languageMenu) {
+    dom.languageMenu.classList.add("hidden");
+  }
+  if (dom.miLanguage) {
+    dom.miLanguage.setAttribute("aria-expanded", "false");
+  }
+}
+
+function openLanguageSubmenu() {
+  if (state.languageMenuOpen) return;
+  state.languageMenuOpen = true;
+  updateLanguageMenuChecks(state.displayPrefs.language);
+  if (dom.languageMenu) {
+    dom.languageMenu.classList.remove("hidden");
+  }
+  if (dom.miLanguage) {
+    dom.miLanguage.setAttribute("aria-expanded", "true");
+  }
+}
+
 function closeMenubar() {
   closeRecentFilesMenu();
+  closeLanguageMenu();
   if (!state.activeMenu) return;
   state.activeMenu = null;
   for (const dd of dom.menuDropdowns) {
@@ -2581,6 +2748,7 @@ function openMenubarMenu(name) {
     return;
   }
   closeRecentFilesMenu();
+  closeLanguageMenu();
   state.activeMenu = name;
   for (const dd of dom.menuDropdowns) {
     dd.classList.toggle("hidden", dd.dataset.menu !== name);
@@ -2631,7 +2799,7 @@ async function renderRecentFilesMenu(seq) {
   if (files.length === 0) {
     const empty = document.createElement("div");
     empty.className = "recent-menu-empty";
-    empty.textContent = "尚無近期檔案";
+    empty.textContent = t("recent.empty");
     dom.recentFilesMenu.appendChild(empty);
     return true;
   }
@@ -2672,13 +2840,13 @@ async function renderRecentFilesMenu(seq) {
   clearBtn.type = "button";
   clearBtn.className = "recent-menu-clear";
   clearBtn.setAttribute("role", "menuitem");
-  clearBtn.textContent = "清除近期紀錄";
+  clearBtn.textContent = t("recent.clear");
   clearBtn.addEventListener("click", async () => {
     try {
       await invoke("clear_recent_files");
-      setStatusMessage("已清除近期檔案紀錄");
+      setStatusMessage(t("recent.cleared"));
     } catch (err) {
-      setStatusMessage(`清除失敗：${err}`, true);
+      setStatusMessage(t("recent.clearFailed", { err }), true);
     }
     closeMenubar();
   });
@@ -2708,7 +2876,7 @@ async function handleSaveActive() {
   const active = state.workspace.activeTab;
   if (!active) return;
   if (active.readOnly) {
-    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視，不可存檔", true, 3500);
+    setStatusMessage(t("largeFile.readOnlyNoSave"), true, 3500);
     return;
   }
   await saveTabById(active.id, false);
@@ -2718,7 +2886,7 @@ async function handleSaveAsActive() {
   const active = state.workspace.activeTab;
   if (!active) return;
   if (active.readOnly) {
-    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視，不可另存", true, 3500);
+    setStatusMessage(t("largeFile.readOnlyNoSaveAs"), true, 3500);
     return;
   }
   await saveTabById(active.id, true);
@@ -2737,36 +2905,37 @@ async function handleSaveAll() {
     const conflictEntries = (res.failed || []).filter((f) =>
       String(f.error || "").includes("EXTERNAL_CONFLICT")
     );
+    const sep = t("status.listSep");
     const parts = [];
     if (res.saved.length > 0) {
-      parts.push(`已儲存 ${res.saved.length} 個檔案`);
+      parts.push(t("status.saveAllSaved", { count: res.saved.length }));
     }
     if (res.needsSaveAs.length > 0) {
-      const names = res.needsSaveAs.map((t) => t.title).join("、");
-      parts.push(`${res.needsSaveAs.length} 個未命名頁籤需另存新檔（${names}）`);
+      const names = res.needsSaveAs.map((tab) => tab.title).join(sep);
+      parts.push(t("status.saveAllNeedsSaveAs", { count: res.needsSaveAs.length, names }));
     }
     if (conflictEntries.length > 0) {
-      const names = conflictEntries.map((f) => f.title).join("、");
-      parts.push(`${conflictEntries.length} 個檔案因外部衝突未覆蓋（${names}）`);
+      const names = conflictEntries.map((f) => f.title).join(sep);
+      parts.push(t("status.saveAllConflicts", { count: conflictEntries.length, names }));
     }
     const otherFailedCount = (res.failed || []).length - conflictEntries.length;
     if (otherFailedCount > 0) {
-      parts.push(`${otherFailedCount} 個檔案存檔失敗`);
+      parts.push(t("status.saveAllOtherFailed", { count: otherFailedCount }));
     }
 
     if (parts.length === 0) {
-      setStatusMessage("所有頁籤皆已儲存，無需變更");
+      setStatusMessage(t("status.saveAllNone"));
     } else {
-      setStatusMessage(parts.join("；"), res.failed.length > 0, 7000);
+      setStatusMessage(parts.join(" · "), res.failed.length > 0, 7000);
     }
 
     if (conflictEntries.length > 0) {
       checkExternalChanges({ force: true });
       await showModal({
-        title: "部分檔案發生外部修改衝突",
-        body: "以下檔案已在外部被修改，為避免覆蓋外部變更，全部存檔已跳過這些檔案，請逐一處理：",
+        title: t("modal.saveAllConflictTitle"),
+        body: t("modal.saveAllConflictBody"),
         listItems: conflictEntries.map((f) => f.title),
-        buttons: [{ label: "知道了", value: "ok", variant: "primary" }],
+        buttons: [{ label: t("modal.ok"), value: "ok", variant: "primary" }],
       });
     }
 
@@ -2775,12 +2944,12 @@ async function handleSaveAll() {
       const firstUntitled = res.needsSaveAs[0];
       await handleSelectTab(firstUntitled.tabId);
       const shouldSaveAs = await showModal({
-        title: "未命名頁籤需要另存新檔",
-        body: "以下頁籤尚未指定檔案路徑，無法直接全部存檔。要逐一另存新檔嗎？",
-        listItems: res.needsSaveAs.map((t) => t.title),
+        title: t("modal.untitledSaveAllTitle"),
+        body: t("modal.untitledSaveAllBody"),
+        listItems: res.needsSaveAs.map((tab) => tab.title),
         buttons: [
-          { label: "取消", value: "cancel" },
-          { label: "逐一另存新檔", value: "save_each", variant: "primary" },
+          { label: t("modal.cancel"), value: "cancel" },
+          { label: t("modal.saveEach"), value: "save_each", variant: "primary" },
         ],
       });
       if (shouldSaveAs === "save_each") {
@@ -2793,7 +2962,7 @@ async function handleSaveAll() {
 
     return res;
   } catch (err) {
-    setStatusMessage(`全部存檔失敗：${err}`, true, 7000);
+    setStatusMessage(t("status.saveAllFailed", { err }), true, 7000);
     return null;
   }
 }
@@ -2812,12 +2981,12 @@ async function handleCloseTab(tabId) {
 
     if (res.needsConfirmation) {
       const choice = await showModal({
-        title: "儲存變更？",
-        body: `「${res.tabTitle}」有尚未儲存的變更。關閉前要儲存嗎？`,
+        title: t("modal.closeDirtyTitle"),
+        body: t("modal.closeDirtyBody", { title: res.tabTitle }),
         buttons: [
-          { label: "取消", value: "cancel" },
-          { label: "不儲存關閉", value: "discard", variant: "danger" },
-          { label: "儲存並關閉", value: "save", variant: "primary" },
+          { label: t("modal.cancel"), value: "cancel" },
+          { label: t("modal.closeDiscard"), value: "discard", variant: "danger" },
+          { label: t("modal.closeSave"), value: "save", variant: "primary" },
         ],
       });
 
@@ -2839,7 +3008,7 @@ async function handleCloseTab(tabId) {
       }
     }
   } catch (err) {
-    setStatusMessage(`關閉頁籤失敗：${err}`, true);
+    setStatusMessage(t("status.closeTabFailed", { err }), true);
   }
 }
 
@@ -2910,7 +3079,7 @@ function openGotoLineDialog() {
   const doc = editorView.state.doc;
   const currentLine = doc.lineAt(editorView.state.selection.main.head).number;
   state.gotoLineOpen = true;
-  dom.gotoLineLabel.textContent = `行號 (1..${doc.lines})`;
+  dom.gotoLineLabel.textContent = t("goto.label", { max: doc.lines });
   dom.gotoLineInput.max = String(doc.lines);
   dom.gotoLineInput.value = String(currentLine);
   dom.gotoLineBackdrop.classList.remove("hidden");
@@ -2958,7 +3127,7 @@ async function handleToggleLineEnding() {
   const active = state.workspace.activeTab;
   if (!active) return;
   if (active.readOnly) {
-    setStatusMessage("此檔案超過 20 MB，僅供唯讀分段檢視，不可切換換行符", true, 3500);
+    setStatusMessage(t("largeFile.readOnlyNoEol"), true, 3500);
     return;
   }
   await flushPendingEdit();
@@ -2969,9 +3138,9 @@ async function handleToggleLineEnding() {
       lineEnding: nextEol,
     });
     applyWorkspace(snapshot, { preserveEditorFocus: true });
-    setStatusMessage(`已切換換行符為 ${nextEol}`);
+    setStatusMessage(t("status.eolChanged", { eol: nextEol }));
   } catch (err) {
-    setStatusMessage(`切換換行符失敗：${err}`, true);
+    setStatusMessage(t("status.eolChangeFailed", { err }), true);
   }
 }
 
@@ -3152,7 +3321,7 @@ function renderSearchResults() {
   const currentNum = state.activeMatchIndex >= 0 ? state.activeMatchIndex + 1 : 0;
   dom.searchSummary.textContent =
     state.searchOptions.scope === "allOpenTabs"
-      ? `${currentNum} / ${matches.length}（${tabCount} 頁籤）`
+      ? t("search.summaryAll", { current: currentNum, total: matches.length, tabs: tabCount })
       : `${currentNum} / ${matches.length}`;
 
   // Group matches by tabId preserving tab order
@@ -3174,7 +3343,7 @@ function renderSearchResults() {
     header.appendChild(nameSpan);
 
     const countSpan = document.createElement("span");
-    countSpan.textContent = `${group.items.length} 筆`;
+    countSpan.textContent = t("search.groupCount", { count: group.items.length });
     header.appendChild(countSpan);
 
     frag.appendChild(header);
@@ -3339,14 +3508,14 @@ async function handleReplaceOne() {
       replacement: dom.replaceInput.value,
     });
     applyWorkspace(res.workspace);
-    setStatusMessage(`已取代 1 處（${match.tabTitle} 第 ${match.line} 行）`);
+    setStatusMessage(t("search.replacedOne", { title: match.tabTitle, line: match.line }));
     await runSearch();
     if (state.searchMatches.length > 0) {
       const nextIdx = Math.min(idx, state.searchMatches.length - 1);
       await jumpToMatch(nextIdx, false);
     }
   } catch (err) {
-    setStatusMessage(`取代失敗：${err}`, true);
+    setStatusMessage(t("search.replaceFailed", { err }), true);
     await runSearch();
   } finally {
     state.replaceInFlight = false;
@@ -3374,10 +3543,10 @@ async function handleReplaceAll() {
     dom.searchError.textContent = "";
     applyWorkspace(res.workspace);
     if (res.totalReplacements === 0) {
-      setStatusMessage("找不到可取代的項目");
+      setStatusMessage(t("search.replaceAllNone"));
     } else {
       setStatusMessage(
-        `已取代 ${res.affectedTabs} 個頁籤共 ${res.totalReplacements} 處（尚未寫入磁碟）`
+        t("search.replaceAllDone", { tabs: res.affectedTabs, total: res.totalReplacements })
       );
     }
     await runSearch();
@@ -3406,7 +3575,7 @@ function handleEditorInput() {
     try {
       await syncEditorContentNow(activeId, getEditorText());
     } catch (err) {
-      setStatusMessage(`更新失敗：${err}`, true);
+      setStatusMessage(t("status.updateFailed", { err }), true);
     }
   }, isLarge ? 500 : 80);
 
@@ -3477,7 +3646,7 @@ function applyExportSnapshot(snap) {
   }
   if (dom.exportWarnings) {
     if (state.exportWarnings.length > 0) {
-      dom.exportWarnings.textContent = `⚠ 部分樣式檔載入失敗（已略過）：\n${state.exportWarnings.join("\n")}`;
+      dom.exportWarnings.textContent = `${t("export.warningsPrefix")}\n${state.exportWarnings.join("\n")}`;
       dom.exportWarnings.classList.remove("hidden");
     } else {
       dom.exportWarnings.textContent = "";
@@ -3551,7 +3720,7 @@ function populateExportStyleSelect() {
     const opt = document.createElement("option");
     opt.value = s.id;
     const fileLabel = s.fileName || `${s.id}.json`;
-    opt.textContent = `${s.name}（${fileLabel}）`;
+    opt.textContent = `${s.name} (${fileLabel})`;
     if (s.id === state.activeExportStyleId) {
       opt.selected = true;
     }
@@ -3574,18 +3743,18 @@ async function handleReloadExportStyles() {
     const snap = await invoke("reload_export_styles");
     applyExportSnapshot(snap);
     closeExportEditorPanel();
-    setExportStatus(`已重新掃描 ${state.exportStyles.length} 個樣式設定檔`);
+    setExportStatus(t("export.rescanned", { count: state.exportStyles.length }));
   } catch (err) {
-    setExportStatus(`重新掃描失敗：${err}`, true);
+    setExportStatus(t("export.rescanFailed", { err }), true);
   }
 }
 
 async function handleOpenExportStylesDir() {
   try {
     const dir = await invoke("open_export_styles_dir");
-    setExportStatus(`已開啟資料夾：${dir}`);
+    setExportStatus(t("export.dirOpened", { dir }));
   } catch (err) {
-    setExportStatus(`開啟資料夾失敗：${err}`, true);
+    setExportStatus(t("export.openDirFailed", { err }), true);
   }
 }
 
@@ -3665,12 +3834,12 @@ function fillStyleForm(style) {
 function openExportEditorPanel(style, isNew) {
   state.editingExportStyleId = isNew ? "" : style.id;
   dom.exportEditorTitle.textContent = isNew
-    ? "新增設定檔（export-styles/*.json）"
-    : `編輯設定檔：${style.fileName || `${style.id}.json`}`;
+    ? t("export.editorTitleNew")
+    : t("export.editorTitleEdit", { file: style.fileName || `${style.id}.json` });
   dom.btnExportSaveStyle.classList.toggle("hidden", isNew);
   fillStyleForm(
     isNew
-      ? { ...style, id: "", name: `${style.name} 副本` }
+      ? { ...style, id: "", name: t("export.copySuffix", { name: style.name }) }
       : style
   );
   dom.exportEditorPanel.classList.remove("hidden");
@@ -3698,7 +3867,7 @@ async function openExportModal() {
   }
   await flushPendingEdit();
   if (state.workspace.activeTabId == null) {
-    setStatusMessage("請先開啟或新增文件頁籤", true);
+    setStatusMessage(t("export.openTabFirst"), true);
     return;
   }
   setExportStatus("");
@@ -3706,7 +3875,7 @@ async function openExportModal() {
   try {
     await loadExportStyles();
   } catch (err) {
-    setExportStatus(`載入匯出樣式失敗：${err}`, true);
+    setExportStatus(t("export.loadFailed", { err }), true);
   }
   state.exportModalOpen = true;
   dom.exportModalBackdrop.classList.remove("hidden");
@@ -3724,12 +3893,12 @@ async function handleSaveExportStyle({ forceNew = false } = {}) {
   const targetId = forceNew ? dom.esId.value.trim() : (state.editingExportStyleId || "");
   const draft = readStyleFromForm(targetId);
   if (!draft.name) {
-    setExportStatus("請輸入樣式顯示名稱", true);
+    setExportStatus(t("export.nameRequired"), true);
     return;
   }
   if (forceNew) {
     if (!draft.id) {
-      setExportStatus("另存新設定檔請輸入檔名 ID（例如：screen-blue）", true);
+      setExportStatus(t("export.idRequired"), true);
       dom.esId.focus();
       return;
     }
@@ -3738,7 +3907,7 @@ async function handleSaveExportStyle({ forceNew = false } = {}) {
     );
     if (existing) {
       setExportStatus(
-        `設定檔「${existing.fileName || `${existing.id}.json`}」已存在，請更換不同的檔名 ID`,
+        t("export.idExists", { file: existing.fileName || `${existing.id}.json` }),
         true
       );
       dom.esId.focus();
@@ -3746,7 +3915,7 @@ async function handleSaveExportStyle({ forceNew = false } = {}) {
       return;
     }
   } else if (!draft.id) {
-    setExportStatus("找不到要覆寫的設定檔 ID，請改用「另存為新設定檔」", true);
+    setExportStatus(t("export.noOverwriteId"), true);
     return;
   }
   try {
@@ -3766,9 +3935,9 @@ async function handleSaveExportStyle({ forceNew = false } = {}) {
     }
     closeExportEditorPanel();
     populateExportStyleSelect();
-    setExportStatus(`已儲存設定檔「${savedId}.json」`);
+    setExportStatus(t("export.savedProfile", { id: savedId }));
   } catch (err) {
-    setExportStatus(`儲存樣式失敗：${err}`, true);
+    setExportStatus(t("export.saveFailed", { err }), true);
   }
 }
 
@@ -3778,15 +3947,17 @@ async function handleDeleteExportStyle() {
   try {
     const snap = await invoke("delete_export_style", { styleId: selected.id });
     applyExportSnapshot(snap);
-    setExportStatus(`已刪除設定檔「${selected.fileName || `${selected.id}.json`}」`);
+    setExportStatus(
+      t("export.deletedProfile", { file: selected.fileName || `${selected.id}.json` })
+    );
   } catch (err) {
-    setExportStatus(`刪除樣式失敗：${err}`, true);
+    setExportStatus(t("export.deleteFailed", { err }), true);
   }
 }
 
 async function handlePrintDocument(styleId = null) {
   if (state.workspace.activeTab?.readOnly) {
-    const msg = "唯讀大檔模式不支援列印";
+    const msg = t("largeFile.readOnlyNoPrint");
     if (state.exportModalOpen) {
       setExportStatus(msg, true);
     } else {
@@ -3797,7 +3968,7 @@ async function handlePrintDocument(styleId = null) {
   await flushPendingEdit();
   const activeId = state.workspace.activeTabId;
   if (activeId == null) {
-    setStatusMessage("沒有可列印的文件頁籤", true);
+    setStatusMessage(t("export.noPrintableTab"), true);
     return;
   }
   try {
@@ -3818,7 +3989,7 @@ async function handlePrintDocument(styleId = null) {
     }
     window.print();
   } catch (err) {
-    const msg = `準備列印失敗：${err}`;
+    const msg = t("export.printPrepFailed", { err });
     if (state.exportModalOpen) {
       setExportStatus(msg, true);
     } else {
@@ -3837,24 +4008,21 @@ async function handleExportTabToPdf() {
       defaultName: activeTab.title || "document",
     });
     if (!outputPath) return;
-    setExportStatus("正在產生 PDF...");
+    setExportStatus(t("export.generatingPdf"));
     dom.btnExportRunPdf.disabled = true;
     const savedPath = await invoke("export_tab_to_pdf", {
       tabId: activeTab.id,
       styleId,
       outputPath,
     });
-    setExportStatus(`PDF 已匯出至：${savedPath}`);
-    setStatusMessage(`已匯出 PDF：${savedPath}`);
+    setExportStatus(t("export.pdfSaved", { path: savedPath }));
+    setStatusMessage(t("export.pdfSavedStatus", { path: savedPath }));
   } catch (err) {
     const msg = String(err);
     if (msg.includes("BROWSER_NOT_FOUND")) {
-      setExportStatus(
-        "找不到 Edge/Chrome 執行檔，請點選「以此樣式列印」並選擇「另存為 PDF」。",
-        true
-      );
+      setExportStatus(t("export.browserNotFound"), true);
     } else {
-      setExportStatus(`匯出 PDF 失敗：${msg}`, true);
+      setExportStatus(t("export.pdfFailed", { err: msg }), true);
     }
   } finally {
     dom.btnExportRunPdf.disabled = false;
@@ -4036,7 +4204,7 @@ function setupShortcuts() {
       } else {
         handleUndo();
       }
-    } else if (e.key === "Escape" && (state.activeMenu || state.recentMenuOpen)) {
+    } else if (e.key === "Escape" && (state.activeMenu || state.recentMenuOpen || state.languageMenuOpen)) {
       e.preventDefault();
       closeMenubar();
     } else if (e.key === "Escape" && state.gotoLineOpen && !state.modalOpen) {
@@ -4125,13 +4293,13 @@ async function setupTauriEvents() {
       }
 
       const choice = await showModal({
-        title: "尚有未儲存的檔案",
-        body: "以下頁籤有尚未儲存的變更。關閉視窗前要如何處理？",
+        title: t("modal.quitDirtyTitle"),
+        body: t("modal.quitDirtyBody"),
         listItems: dirtyTitles,
         buttons: [
-          { label: "取消", value: "cancel" },
-          { label: "捨棄變更並關閉", value: "discard", variant: "danger" },
-          { label: "全部儲存並關閉", value: "save_all", variant: "primary" },
+          { label: t("modal.cancel"), value: "cancel" },
+          { label: t("modal.quitDiscard"), value: "discard", variant: "danger" },
+          { label: t("modal.quitSaveAll"), value: "save_all", variant: "primary" },
         ],
       });
 
@@ -4260,6 +4428,30 @@ function bindMenubar() {
       }
     })
   );
+
+  // Language submenu hover/click
+  if (dom.languageSubmenuWrap && dom.miLanguage) {
+    dom.languageSubmenuWrap.addEventListener("mouseenter", openLanguageSubmenu);
+    dom.miLanguage.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (state.languageMenuOpen) {
+        closeLanguageMenu();
+      } else {
+        openLanguageSubmenu();
+      }
+    });
+    for (const dd of dom.menuDropdowns) {
+      if (dd.dataset.menu !== "settings") continue;
+      for (const item of dd.querySelectorAll(":scope > .menu-item")) {
+        item.addEventListener("mouseenter", closeLanguageMenu);
+      }
+    }
+  }
+  for (const btn of dom.miLanguageButtons) {
+    btn.addEventListener("click", () =>
+      runMenuAction(() => setAppLanguage(btn.dataset.lang, { persist: true, immediate: true }))
+    );
+  }
 }
 
 function bindUI() {
@@ -4292,12 +4484,15 @@ function bindUI() {
     state.displayPrefs = { ...DEFAULT_DISPLAY_PREFS };
     fillDisplaySettingsForm();
     applyDisplayPrefs({ immediate: true });
-    setDisplayStatus("已恢復預設顯示設定");
+    setDisplayStatus(t("display.resetDone"));
+  });
+  dom.dsLanguage?.addEventListener("change", () => {
+    setAppLanguage(dom.dsLanguage.value, { persist: true, immediate: true });
   });
   dom.dsEditorFont.addEventListener("input", () => {
     const safe = safeCssFontFamily(dom.dsEditorFont.value);
     if (!safe) {
-      setDisplayStatus("編輯區字體含有不安全字元或為空白", true);
+      setDisplayStatus(t("display.invalidEditorFont"), true);
       return;
     }
     setDisplayStatus("");
@@ -4311,7 +4506,7 @@ function bindUI() {
   dom.dsPreviewFont.addEventListener("input", () => {
     const safe = safeCssFontFamily(dom.dsPreviewFont.value);
     if (!safe) {
-      setDisplayStatus("預覽區字體含有不安全字元或為空白", true);
+      setDisplayStatus(t("display.invalidPreviewFont"), true);
       return;
     }
     setDisplayStatus("");
@@ -4365,12 +4560,12 @@ function bindUI() {
     try {
       await invoke("set_active_export_style", { styleId });
     } catch (err) {
-      setExportStatus(`切換樣式失敗：${err}`, true);
+      setExportStatus(t("export.switchFailed", { err }), true);
     }
   });
   dom.btnExportNewStyle.addEventListener("click", () => {
     const base = getSelectedExportStyle() || {
-      name: "自訂樣式",
+      name: t("export.customStyleName"),
       pageBackground: "#ffffff",
       textColor: "#1f2937",
       headings: DEFAULT_HEADINGS,
@@ -4498,7 +4693,7 @@ function bindUI() {
       e.preventDefault();
       const href = link.getAttribute("href");
       if (href) {
-        setStatusMessage(`連結：${href}`);
+        setStatusMessage(t("status.linkClicked", { href }));
       }
     }
   };
@@ -4513,9 +4708,10 @@ function bindUI() {
 
 async function bootstrap() {
   state.displayPrefs = loadDisplayPrefs();
+  setLanguage(normalizeLanguage(state.displayPrefs.language));
   initEditor();
   bindUI();
-  applyDisplayPrefs({ persist: false });
+  applyDisplayPrefs({ persist: false, forceI18n: true });
   setupScrollSync();
   setupSplitter();
   setupSearchDialogDrag();
@@ -4528,7 +4724,7 @@ async function bootstrap() {
     const snapshot = await invoke("get_workspace");
     applyWorkspace(snapshot, { preserveEditorFocus: true });
   } catch (err) {
-    setStatusMessage(`初始化工作區失敗：${err}`, true, 0);
+    setStatusMessage(t("status.initFailed", { err }), true, 0);
   }
 }
 

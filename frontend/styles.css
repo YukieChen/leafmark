@@ -283,6 +283,19 @@ body {
   z-index: 86;
 }
 
+.menubar-submenu.language-submenu {
+  min-width: 150px;
+  max-width: min(220px, calc(100vw - 16px));
+}
+
+@media (max-width: 600px) {
+  .menubar-submenu.language-submenu {
+    left: auto;
+    right: 0;
+    top: 100%;
+  }
+}
+
 /* Compact Single-Line Toolbar */
 .toolbar {
   display: flex;

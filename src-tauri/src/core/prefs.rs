@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub const PREFERENCES_FILE: &str = "preferences.json";
 pub const MAX_RECENT_FILES: usize = 15;
 pub const DEFAULT_FONT_VALUE: &str = "system";
+pub const DEFAULT_LANGUAGE: &str = "en";
+pub const SUPPORTED_LANGUAGES: &[&str] = &["en", "zh-TW", "zh-CN", "ja"];
 pub const MIN_ZOOM: u16 = 70;
 pub const MAX_ZOOM: u16 = 220;
 pub const MIN_FONT_SIZE_PX: u16 = 11;
@@ -21,6 +23,7 @@ const TITLEBAR_PROBE_HEIGHT: i64 = 48;
 const MIN_VISIBLE_WIDTH: i64 = 80;
 const MIN_VISIBLE_HEIGHT: i64 = 32;
 const DISPLAY_PREF_KEYS: &[&str] = &[
+    "language",
     "wordWrap",
     "scrollSync",
     "outlineOpen",
@@ -31,6 +34,19 @@ const DISPLAY_PREF_KEYS: &[&str] = &[
     "previewFont",
     "previewFontSizePx",
 ];
+
+fn default_language() -> String {
+    DEFAULT_LANGUAGE.to_string()
+}
+
+pub fn sanitize_language(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if SUPPORTED_LANGUAGES.contains(&trimmed) {
+        trimmed.to_string()
+    } else {
+        default_language()
+    }
+}
 
 fn default_word_wrap() -> bool {
     true
@@ -78,6 +94,8 @@ pub fn sanitize_font_name(raw: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DisplayPrefs {
+    #[serde(default = "default_language")]
+    pub language: String,
     pub word_wrap: bool,
     #[serde(default = "default_scroll_sync")]
     pub scroll_sync: bool,
@@ -95,6 +113,7 @@ pub struct DisplayPrefs {
 impl Default for DisplayPrefs {
     fn default() -> Self {
         Self {
+            language: default_language(),
             word_wrap: default_word_wrap(),
             scroll_sync: default_scroll_sync(),
             outline_open: default_outline_open(),
@@ -110,6 +129,7 @@ impl Default for DisplayPrefs {
 
 impl DisplayPrefs {
     pub fn sanitize(mut self) -> Self {
+        self.language = sanitize_language(&self.language);
         self.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         self.editor_font = sanitize_font_name(&self.editor_font);
         self.editor_font_size_px = self
@@ -541,6 +561,7 @@ mod tests {
 
         let saved = store
             .save(DisplayPrefs {
+                language: "ja".to_string(),
                 word_wrap: false,
                 scroll_sync: true,
                 outline_open: true,
@@ -554,6 +575,7 @@ mod tests {
                 preview_font_size_px: 20,
             })
             .unwrap();
+        assert_eq!(saved.language, "ja");
         assert!(!saved.word_wrap);
         assert!(saved.scroll_sync);
         assert!(saved.outline_open);
@@ -578,6 +600,7 @@ mod tests {
 
         let saved_low = store
             .save(DisplayPrefs {
+                language: "fr".to_string(),
                 word_wrap: true,
                 scroll_sync: false,
                 outline_open: false,
@@ -589,6 +612,7 @@ mod tests {
                 preview_font_size_px: 8,
             })
             .unwrap();
+        assert_eq!(saved_low.language, DEFAULT_LANGUAGE);
         assert_eq!(saved_low.zoom, MIN_ZOOM);
         assert_eq!(saved_low.editor_font, "system");
         assert_eq!(saved_low.editor_font_size_px, MIN_FONT_SIZE_PX);
@@ -597,6 +621,7 @@ mod tests {
 
         let saved_high = store
             .save(DisplayPrefs {
+                language: "zh-CN".to_string(),
                 word_wrap: false,
                 scroll_sync: true,
                 outline_open: false,
@@ -608,6 +633,7 @@ mod tests {
                 preview_font_size_px: 50,
             })
             .unwrap();
+        assert_eq!(saved_high.language, "zh-CN");
         assert_eq!(saved_high.zoom, MAX_ZOOM);
         assert_eq!(
             saved_high.editor_font,
@@ -650,6 +676,7 @@ mod tests {
         let store = DisplayPrefsStore::load_in_dir(dir.path.clone());
         let res = store.get();
         assert!(res.exists);
+        assert_eq!(res.prefs.language, DEFAULT_LANGUAGE);
         assert!(!res.prefs.word_wrap);
         assert!(!res.prefs.scroll_sync);
         assert!(!res.prefs.outline_open);
@@ -686,6 +713,7 @@ mod tests {
 
         // Explicit user save() replaces the corrupt file and clears corrupt mode.
         let prefs = DisplayPrefs {
+            language: "zh-TW".to_string(),
             word_wrap: false,
             scroll_sync: false,
             outline_open: false,
@@ -762,6 +790,7 @@ mod tests {
         store.save_window_state(ws.clone()).unwrap();
 
         let prefs = DisplayPrefs {
+            language: "en".to_string(),
             word_wrap: false,
             scroll_sync: true,
             outline_open: true,
@@ -1038,5 +1067,48 @@ mod tests {
 
         let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
         assert_eq!(reloaded.get_session(), None);
+    }
+
+    #[test]
+    fn language_roundtrip_legacy_default_and_invalid_fallback() {
+        for lang in SUPPORTED_LANGUAGES {
+            assert_eq!(sanitize_language(lang), *lang);
+        }
+        assert_eq!(sanitize_language("  zh-TW  "), "zh-TW");
+        for bad in ["", "   ", "zh", "zh-tw", "en-US", "fr", "jp", "../en"] {
+            assert_eq!(sanitize_language(bad), DEFAULT_LANGUAGE, "input: {bad:?}");
+        }
+
+        let dir = TestDir::new("lang-roundtrip");
+        let mut store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        for lang in SUPPORTED_LANGUAGES {
+            let saved = store
+                .save(DisplayPrefs {
+                    language: (*lang).to_string(),
+                    ..DisplayPrefs::default()
+                })
+                .unwrap();
+            assert_eq!(saved.language, *lang);
+            let reloaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+            assert_eq!(reloaded.get().prefs.language, *lang);
+        }
+
+        // Invalid value in preferences.json falls back to "en".
+        let prefs_path = dir.path.join(PREFERENCES_FILE);
+        fs::write(
+            &prefs_path,
+            br#"{"language":"klingon","wordWrap":true,"zoom":100}"#,
+        )
+        .unwrap();
+        let reloaded_invalid = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded_invalid.get().exists);
+        assert_eq!(reloaded_invalid.get().prefs.language, DEFAULT_LANGUAGE);
+        assert_eq!(reloaded_invalid.get().prefs.zoom, 100);
+
+        // File containing only language is recognized as having display prefs.
+        fs::write(&prefs_path, br#"{"language":"ja"}"#).unwrap();
+        let reloaded_only_lang = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(reloaded_only_lang.get().exists);
+        assert_eq!(reloaded_only_lang.get().prefs.language, "ja");
     }
 }
