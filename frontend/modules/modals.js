@@ -25,6 +25,7 @@ let hooks = {
   getEditorText: () => "",
   requestEditorMeasure: () => {},
   reconfigureWordWrap: () => {},
+  reconfigureSpellcheck: () => {},
   reconfigurePlaceholder: () => {},
   renderOutline: () => {},
   renderFolder: () => {},
@@ -101,6 +102,7 @@ export function loadDisplayPrefs() {
     return {
       language: normalizeLanguage(parsed.language),
       wordWrap: typeof parsed.wordWrap === "boolean" ? parsed.wordWrap : DEFAULT_DISPLAY_PREFS.wordWrap,
+      spellcheck: parsed.spellcheck === true,
       scrollSync: typeof parsed.scrollSync === "boolean" ? parsed.scrollSync : DEFAULT_DISPLAY_PREFS.scrollSync,
       outlineOpen: typeof parsed.outlineOpen === "boolean" ? parsed.outlineOpen : DEFAULT_DISPLAY_PREFS.outlineOpen,
       lastFolderPath: typeof parsed.lastFolderPath === "string" ? parsed.lastFolderPath : null,
@@ -138,6 +140,7 @@ function toBackendDisplayPrefs(prefs) {
   return {
     language: normalizeLanguage(prefs.language),
     wordWrap: Boolean(prefs.wordWrap),
+    spellcheck: Boolean(prefs.spellcheck),
     scrollSync: Boolean(prefs.scrollSync),
     outlineOpen: Boolean(prefs.outlineOpen),
     showFolderSidebar: prefs.showFolderSidebar,
@@ -155,6 +158,7 @@ function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS
   return {
     language: normalizeLanguage(backendPrefs.language ?? basePrefs.language),
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
+    spellcheck: backendPrefs.spellcheck === true,
     scrollSync: typeof backendPrefs.scrollSync === "boolean" ? backendPrefs.scrollSync : basePrefs.scrollSync,
     outlineOpen: typeof backendPrefs.outlineOpen === "boolean" ? backendPrefs.outlineOpen : basePrefs.outlineOpen,
     lastFolderPath: typeof backendPrefs.lastFolderPath === "string" ? backendPrefs.lastFolderPath : null,
@@ -350,6 +354,8 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
   dom.editorPane.classList.toggle("no-wrap", !prefs.wordWrap);
   dom.toolbar?.classList.toggle("hidden", !prefs.showToolbar);
   setMenuItemChecked(dom.miWordWrap, prefs.wordWrap);
+  setMenuItemChecked(dom.miSpellcheck, prefs.spellcheck);
+  dom.dsSpellcheck.checked = prefs.spellcheck;
   setMenuItemChecked(dom.miScrollSync, prefs.scrollSync);
   setMenuItemChecked(dom.miOutline, prefs.outlineOpen);
   setMenuItemChecked(dom.miFolderSidebar, prefs.showFolderSidebar);
@@ -370,6 +376,7 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
   }
   if (hooks.getEditorView()) {
     hooks.reconfigureWordWrap(prefs.wordWrap);
+    hooks.reconfigureSpellcheck(prefs.spellcheck);
     if (prefs.wordWrap) {
       hooks.getEditorView().scrollDOM.scrollLeft = 0;
     }
@@ -386,6 +393,11 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
 export function setWordWrap(enabled) {
   state.displayPrefs.wordWrap = Boolean(enabled);
   if (dom.dsWordWrap) dom.dsWordWrap.checked = state.displayPrefs.wordWrap;
+  applyDisplayPrefs({ immediate: true });
+}
+
+export function setSpellcheck(enabled) {
+  state.displayPrefs.spellcheck = Boolean(enabled);
   applyDisplayPrefs({ immediate: true });
 }
 
@@ -449,6 +461,7 @@ export function fillDisplaySettingsForm() {
   dom.dsPreviewSize.value = String(p.previewFontSizePx);
   dom.dsZoomPercent.value = String(p.zoomPercent);
   dom.dsWordWrap.checked = p.wordWrap;
+  dom.dsSpellcheck.checked = p.spellcheck;
   if (dom.dsScrollSync) dom.dsScrollSync.checked = p.scrollSync;
   if (dom.dsShowToolbar) dom.dsShowToolbar.checked = Boolean(p.showToolbar);
   if (dom.dsRestoreSession) dom.dsRestoreSession.checked = Boolean(p.restoreSession);
@@ -652,6 +665,7 @@ export function bindDisplayAndGotoEvents() {
     applyDisplayPrefs();
   });
   dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
+  dom.dsSpellcheck.addEventListener("change", () => setSpellcheck(dom.dsSpellcheck.checked));
   dom.dsScrollSync.addEventListener("change", () => setScrollSync(dom.dsScrollSync.checked));
   dom.dsShowToolbar?.addEventListener("change", () => setShowToolbar(dom.dsShowToolbar.checked));
   dom.dsRestoreSession?.addEventListener("change", () => {

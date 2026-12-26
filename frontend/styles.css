@@ -337,7 +337,7 @@ body {
   min-width: 0;
 }
 
-.tb-btn,
+.toolbar-btn,
 .seg-btn,
 .mini-btn,
 .flag-btn,
@@ -357,33 +357,38 @@ body {
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.tb-btn {
+.toolbar-btn {
   padding: 4px 7px;
   white-space: nowrap;
 }
 
-.tb-btn:hover,
+.toolbar-btn:hover,
 .mini-btn:hover,
 .flag-btn:hover,
 .scope-btn:hover {
   background: var(--bg-hover);
 }
 
-.tb-btn.active {
+.toolbar-btn.active {
   background: var(--accent-soft);
   color: var(--accent);
   border-color: var(--accent);
 }
 
-.tb-btn:disabled {
+.toolbar-btn:disabled {
   opacity: 0.42;
   cursor: default;
   pointer-events: none;
 }
 
-.tb-icon {
-  font-size: 12px;
-  line-height: 1;
+.toolbar-btn svg {
+  display: block;
+  flex: none;
+  align-self: center;
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  pointer-events: none;
 }
 
 .segmented {
@@ -1644,6 +1649,18 @@ body {
 
 .status-left {
   flex: 1;
+}
+
+.status-right {
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+@media (max-width: 760px) {
+  .status-right {
+    gap: 5px;
+  }
 }
 
 .status-path {
