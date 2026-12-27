@@ -193,9 +193,7 @@ fn srgb_to_linear(channel: u8) -> f64 {
 }
 
 fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
-    0.2126 * srgb_to_linear(rgb.0)
-        + 0.7152 * srgb_to_linear(rgb.1)
-        + 0.0722 * srgb_to_linear(rgb.2)
+    0.2126 * srgb_to_linear(rgb.0) + 0.7152 * srgb_to_linear(rgb.1) + 0.0722 * srgb_to_linear(rgb.2)
 }
 
 /// Computes the WCAG 2.1 contrast ratio between two CSS hex colors (`1.0..=21.0`).
@@ -634,6 +632,177 @@ pub fn builtin_bear_theme() -> LeafmarkTheme {
     }
 }
 
+pub const BUILTIN_ONE_MONOKAI_CLASSIC_ID: &str = "builtin-one-monokai-classic";
+pub const BUILTIN_ONE_DARK_PRO_ID: &str = "builtin-one-dark-pro";
+pub const BUILTIN_BLULOCO_LIGHT_ID: &str = "builtin-bluloco-light";
+
+fn builtin_one_monokai_classic_theme() -> LeafmarkTheme {
+    LeafmarkTheme {
+        id: BUILTIN_ONE_MONOKAI_CLASSIC_ID.into(),
+        label: "One Monokai Classic".into(),
+        source: "builtin".into(),
+        extension_id: None,
+        is_dark: true,
+        ui: UiPalette {
+            bg: "#282c34".into(),
+            bg_elevated: "#21252b".into(),
+            bg_tab_bar: "#21252b".into(),
+            bg_tab_active: "#383e4a".into(),
+            bg_hover: "#292d35".into(),
+            border: "#181a1f".into(),
+            fg: "#e6edf3".into(),
+            fg_muted: "#9aa7b4".into(),
+            fg_gutter: "#495162".into(),
+            accent: "#528bff".into(),
+            accent_fg: "#0b1414".into(),
+            selection: "#3e4451".into(),
+            match_bg: "#314365".into(),
+            match_active_bg: "#42557b".into(),
+            code_bg: "#21252b".into(),
+            is_dark: true,
+        },
+        syntax: SyntaxPalette {
+            heading: TokenStyle::styled("#e06c75", true, false, false),
+            bold: TokenStyle::styled("#f0f6fc", true, false, false),
+            italic: TokenStyle::styled("#d0d7de", false, true, false),
+            inline_code: TokenStyle::fg("#56b6c2"),
+            code_block: TokenStyle::fg("#e6edf3"),
+            quote: TokenStyle::styled("#98c379", false, true, false),
+            list_marker: TokenStyle::fg("#2dd4bf"),
+            link: TokenStyle::styled("#61afef", false, false, true),
+            link_url: TokenStyle::fg("#61afef"),
+            punctuation: TokenStyle::fg("#676f7d"),
+            strikethrough: TokenStyle::fg("#676f7d"),
+            comment: TokenStyle::styled("#676f7d", false, true, false),
+            string: TokenStyle::fg("#e5c07b"),
+            keyword: TokenStyle::fg("#56b6c2"),
+            function: TokenStyle::fg("#98c379"),
+            number: TokenStyle::fg("#56b6c2"),
+            type_name: TokenStyle::fg("#61afef"),
+            variable: TokenStyle::styled("#d19a66", false, true, false),
+            operator: TokenStyle::fg("#abb2bf"),
+            tag: TokenStyle::fg("#e06c75"),
+            attribute: TokenStyle::fg("#98c379"),
+            property: TokenStyle::fg("#56b6c2"),
+        },
+    }
+}
+
+fn builtin_one_dark_pro_theme() -> LeafmarkTheme {
+    LeafmarkTheme {
+        id: BUILTIN_ONE_DARK_PRO_ID.into(),
+        label: "One Dark Pro".into(),
+        source: "builtin".into(),
+        extension_id: None,
+        is_dark: true,
+        ui: UiPalette {
+            bg: "#282c34".into(),
+            bg_elevated: "#21252b".into(),
+            bg_tab_bar: "#21252b".into(),
+            bg_tab_active: "#282c34".into(),
+            bg_hover: "#2c313a".into(),
+            border: "#3e4452".into(),
+            fg: "#abb2bf".into(),
+            fg_muted: "#abb2bf".into(),
+            fg_gutter: "#495162".into(),
+            accent: "#61afef".into(),
+            accent_fg: "#0b1414".into(),
+            selection: "#67769660".into(),
+            match_bg: "#ffffff22".into(),
+            match_active_bg: "#d19a6644".into(),
+            code_bg: "#21252b".into(),
+            is_dark: true,
+        },
+        syntax: SyntaxPalette {
+            heading: TokenStyle::styled("#e06c75", true, false, false),
+            bold: TokenStyle::styled("#d19a66", true, false, false),
+            italic: TokenStyle::styled("#c678dd", false, true, false),
+            inline_code: TokenStyle::fg("#98c379"),
+            code_block: TokenStyle::fg("#abb2bf"),
+            quote: TokenStyle::styled("#5c6370", false, true, false),
+            list_marker: TokenStyle::fg("#e5c07b"),
+            link: TokenStyle::styled("#61afef", false, false, true),
+            link_url: TokenStyle::styled("#c678dd", false, false, true),
+            punctuation: TokenStyle::fg("#e06c75"),
+            strikethrough: TokenStyle::styled("#7f848e", false, true, false),
+            comment: TokenStyle::styled("#7f848e", false, true, false),
+            string: TokenStyle::fg("#98c379"),
+            keyword: TokenStyle::fg("#c678dd"),
+            function: TokenStyle::fg("#61afef"),
+            number: TokenStyle::fg("#d19a66"),
+            type_name: TokenStyle::fg("#e5c07b"),
+            variable: TokenStyle::styled("#e06c75", false, true, false),
+            operator: TokenStyle::fg("#abb2bf"),
+            tag: TokenStyle::fg("#e06c75"),
+            attribute: TokenStyle::fg("#d19a66"),
+            property: TokenStyle::fg("#e06c75"),
+        },
+    }
+}
+
+fn builtin_bluloco_light_theme() -> LeafmarkTheme {
+    LeafmarkTheme {
+        id: BUILTIN_BLULOCO_LIGHT_ID.into(),
+        label: "Bluloco Light".into(),
+        source: "builtin".into(),
+        extension_id: None,
+        is_dark: false,
+        ui: UiPalette {
+            bg: "#f9f9f9".into(),
+            bg_elevated: "#e8e8e8".into(),
+            bg_tab_bar: "#e8e8e8".into(),
+            bg_tab_active: "#f9f9f9".into(),
+            bg_hover: "#f1f1f1".into(),
+            border: "#d5d7d8".into(),
+            fg: "#383a42".into(),
+            fg_muted: "#a0a1a7".into(),
+            fg_gutter: "#a0a1a7".into(),
+            accent: "#0083c0".into(),
+            accent_fg: "#111827".into(),
+            selection: "#d2ecff".into(),
+            match_bg: "#99e5c2c5".into(),
+            match_active_bg: "#99e5c2c5".into(),
+            code_bg: "#d5d7d8".into(),
+            is_dark: false,
+        },
+        syntax: SyntaxPalette {
+            heading: TokenStyle::fg("#c5a332"),
+            bold: TokenStyle::styled("#d52753", true, false, false),
+            italic: TokenStyle::styled("#df631c", false, true, false),
+            inline_code: TokenStyle::fg("#a05a48"),
+            code_block: TokenStyle::fg("#a05a48"),
+            quote: TokenStyle::styled("#823ff1", false, true, false),
+            list_marker: TokenStyle::fg("#7a82da"),
+            link: TokenStyle::styled("#275fe4", false, false, true),
+            link_url: TokenStyle::fg("#0098dd"),
+            punctuation: TokenStyle::fg("#7a82da"),
+            strikethrough: TokenStyle::fg("#a0a1a7"),
+            comment: TokenStyle::styled("#a0a1a7", false, true, false),
+            string: TokenStyle::fg("#c5a332"),
+            keyword: TokenStyle::fg("#0098dd"),
+            function: TokenStyle::fg("#23974a"),
+            number: TokenStyle::fg("#0098dd"),
+            type_name: TokenStyle::fg("#d52753"),
+            variable: TokenStyle::fg("#40b8c5"),
+            operator: TokenStyle::fg("#7a82da"),
+            tag: TokenStyle::fg("#275fe4"),
+            attribute: TokenStyle::fg("#df631c"),
+            property: TokenStyle::fg("#a05a48"),
+        },
+    }
+}
+
+static BUILTIN_THEMES: std::sync::LazyLock<[LeafmarkTheme; 6]> = std::sync::LazyLock::new(|| {
+    [
+        builtin_light_theme(),
+        builtin_dark_theme(),
+        builtin_bear_theme(),
+        builtin_one_monokai_classic_theme(),
+        builtin_one_dark_pro_theme(),
+        builtin_bluloco_light_theme(),
+    ]
+});
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallThemeResult {
@@ -723,21 +892,19 @@ impl ThemeStore {
     }
 
     fn find_theme(&self, theme_id: &str) -> Option<LeafmarkTheme> {
-        match theme_id {
-            "builtin-light" => Some(builtin_light_theme()),
-            "builtin-dark" => Some(builtin_dark_theme()),
-            "builtin-bear" => Some(builtin_bear_theme()),
-            _ => self.installed.iter().find(|t| t.id == theme_id).cloned(),
-        }
+        BUILTIN_THEMES
+            .iter()
+            .chain(&self.installed)
+            .find(|t| t.id == theme_id)
+            .cloned()
     }
 
     pub fn list_themes(&self) -> Vec<LeafmarkTheme> {
-        let mut all = Vec::with_capacity(3 + self.installed.len());
-        all.push(builtin_light_theme());
-        all.push(builtin_dark_theme());
-        all.push(builtin_bear_theme());
-        all.extend(self.installed.iter().cloned());
-        all
+        BUILTIN_THEMES
+            .iter()
+            .chain(&self.installed)
+            .cloned()
+            .collect()
     }
 
     pub fn active_theme(&self) -> LeafmarkTheme {
@@ -805,14 +972,16 @@ impl ThemeStore {
                 .unwrap_or("Imported Theme");
             vec![load_theme_from_json_bytes(&bytes, stem, "file", None)?]
         } else {
-            return Err("Unsupported theme format; please select a .vsix or .json file".to_string());
+            return Err(
+                "Unsupported theme format; please select a .vsix or .json file".to_string(),
+            );
         };
 
         self.install_themes(themes, true)
     }
 
     pub fn delete_theme(&mut self, theme_id: &str) -> Result<LeafmarkTheme, String> {
-        if matches!(theme_id, "builtin-light" | "builtin-dark" | "builtin-bear") {
+        if BUILTIN_THEMES.iter().any(|t| t.id == theme_id) {
             return Err("Built-in themes cannot be deleted".to_string());
         }
         let before = self.installed.len();
@@ -969,7 +1138,9 @@ fn resolve_token_style(rules: &[TokenRule], targets: &[&str], fallback: &TokenSt
             .or_else(|| fallback.foreground.clone()),
         bold: best_bold.map(|(_, _, v)| v).unwrap_or(fallback.bold),
         italic: best_italic.map(|(_, _, v)| v).unwrap_or(fallback.italic),
-        underline: best_underline.map(|(_, _, v)| v).unwrap_or(fallback.underline),
+        underline: best_underline
+            .map(|(_, _, v)| v)
+            .unwrap_or(fallback.underline),
     }
 }
 
@@ -1049,29 +1220,50 @@ pub fn build_leafmark_theme(
     let bg = pick_hex(colors, &["editor.background"], &base.ui.bg);
     let bg_elevated = pick_hex(
         colors,
-        &["sideBar.background", "editorWidget.background", "panel.background"],
+        &[
+            "sideBar.background",
+            "editorWidget.background",
+            "panel.background",
+        ],
         &base.ui.bg_elevated,
     );
     let bg_tab_bar = pick_hex(
         colors,
-        &["editorGroupHeader.tabsBackground", "titleBar.activeBackground", "sideBar.background"],
+        &[
+            "editorGroupHeader.tabsBackground",
+            "titleBar.activeBackground",
+            "sideBar.background",
+        ],
         &base.ui.bg_tab_bar,
     );
     let bg_tab_active = pick_hex(colors, &["tab.activeBackground", "editor.background"], &bg);
     let bg_hover = pick_hex(
         colors,
-        &["list.hoverBackground", "toolbar.hoverBackground", "tab.hoverBackground"],
+        &[
+            "list.hoverBackground",
+            "toolbar.hoverBackground",
+            "tab.hoverBackground",
+        ],
         &base.ui.bg_hover,
     );
     let border = pick_hex(
         colors,
-        &["panel.border", "sideBar.border", "tab.border", "editorGroup.border"],
+        &[
+            "panel.border",
+            "sideBar.border",
+            "tab.border",
+            "editorGroup.border",
+        ],
         &base.ui.border,
     );
     let fg = pick_hex(colors, &["editor.foreground", "foreground"], &base.ui.fg);
     let fg_muted = pick_hex(
         colors,
-        &["descriptionForeground", "tab.inactiveForeground", "sideBar.foreground"],
+        &[
+            "descriptionForeground",
+            "tab.inactiveForeground",
+            "sideBar.foreground",
+        ],
         &base.ui.fg_muted,
     );
     let fg_gutter = pick_hex(
@@ -1099,12 +1291,18 @@ pub fn build_leafmark_theme(
     );
     let selection = pick_hex(
         colors,
-        &["editor.selectionBackground", "list.activeSelectionBackground"],
+        &[
+            "editor.selectionBackground",
+            "list.activeSelectionBackground",
+        ],
         &base.ui.selection,
     );
     let match_bg = pick_hex(
         colors,
-        &["editor.findMatchHighlightBackground", "editor.findMatchBackground"],
+        &[
+            "editor.findMatchHighlightBackground",
+            "editor.findMatchBackground",
+        ],
         &base.ui.match_bg,
     );
     let match_active_bg = pick_hex(
@@ -1153,7 +1351,11 @@ pub fn build_leafmark_theme(
         ),
         code_block: resolve_token_style(
             &rules,
-            &["markup.fenced_code.block.markdown", "markup.raw.block", "markup.raw"],
+            &[
+                "markup.fenced_code.block.markdown",
+                "markup.raw.block",
+                "markup.raw",
+            ],
             &TokenStyle::fg(&fg),
         ),
         quote: resolve_token_style(
@@ -1200,7 +1402,11 @@ pub fn build_leafmark_theme(
         ),
         strikethrough: resolve_token_style(
             &rules,
-            &["markup.strikethrough.markdown", "markup.strikethrough", "comment"],
+            &[
+                "markup.strikethrough.markdown",
+                "markup.strikethrough",
+                "comment",
+            ],
             &bs.strikethrough,
         ),
         comment: resolve_token_style(
@@ -1230,7 +1436,12 @@ pub fn build_leafmark_theme(
         ),
         type_name: resolve_token_style(
             &rules,
-            &["entity.name.type", "entity.name.class", "support.type", "support.class"],
+            &[
+                "entity.name.type",
+                "entity.name.class",
+                "support.type",
+                "support.class",
+            ],
             &bs.type_name,
         ),
         variable: resolve_token_style(
@@ -1291,7 +1502,9 @@ fn merge_theme_json_recursive(
     depth: usize,
 ) -> Result<Value, String> {
     if depth > MAX_INCLUDE_DEPTH {
-        return Err(format!("Theme include nesting exceeds limit ({MAX_INCLUDE_DEPTH})"));
+        return Err(format!(
+            "Theme include nesting exceeds limit ({MAX_INCLUDE_DEPTH})"
+        ));
     }
     let lookup_key = norm_path.to_ascii_lowercase();
     if !visited.insert(lookup_key.clone()) {
@@ -1371,7 +1584,8 @@ pub fn load_theme_from_json_bytes(
     if bytes.len() as u64 > MAX_VSIX_ENTRY_BYTES {
         return Err("Theme JSON file exceeds maximum allowed size (10 MB)".to_string());
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| "Theme file is not valid UTF-8".to_string())?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| "Theme file is not valid UTF-8".to_string())?;
     let val = parse_jsonc(text)?;
     let label = val
         .get("name")
@@ -1381,10 +1595,21 @@ pub fn load_theme_from_json_bytes(
         .to_string();
     let slug = slugify_id(&label);
     let id = match &extension_id {
-        Some(ext) => format!("{}:{}", ext.to_ascii_lowercase(), if slug.is_empty() { "theme" } else { &slug }),
+        Some(ext) => format!(
+            "{}:{}",
+            ext.to_ascii_lowercase(),
+            if slug.is_empty() { "theme" } else { &slug }
+        ),
         None => format!("file-{}", if slug.is_empty() { "theme" } else { &slug }),
     };
-    Ok(build_leafmark_theme(id, label, source, extension_id, None, &val))
+    Ok(build_leafmark_theme(
+        id,
+        label,
+        source,
+        extension_id,
+        None,
+        &val,
+    ))
 }
 
 /// Safely extracts and parses all contributed VS Code Color Themes from a `.vsix` ZIP archive.
@@ -1419,7 +1644,9 @@ pub fn load_themes_from_vsix_bytes(
         }
 
         let lower = norm_name.to_ascii_lowercase();
-        let is_needed = lower == "extension/package.json" || lower.ends_with(".json") || lower.ends_with(".jsonc");
+        let is_needed = lower == "extension/package.json"
+            || lower.ends_with(".json")
+            || lower.ends_with(".jsonc");
         if !is_needed {
             continue;
         }
@@ -1448,8 +1675,8 @@ pub fn load_themes_from_vsix_bytes(
     let pkg_bytes = files
         .get("extension/package.json")
         .ok_or_else(|| ".vsix missing extension/package.json".to_string())?;
-    let pkg_text =
-        std::str::from_utf8(pkg_bytes).map_err(|_| "package.json is not valid UTF-8".to_string())?;
+    let pkg_text = std::str::from_utf8(pkg_bytes)
+        .map_err(|_| "package.json is not valid UTF-8".to_string())?;
     let pkg: Value = parse_jsonc(pkg_text)?;
 
     let ext_id = extension_id_override.or_else(|| {
@@ -1462,7 +1689,9 @@ pub fn load_themes_from_vsix_bytes(
         .get("contributes")
         .and_then(|c| c.get("themes"))
         .and_then(Value::as_array)
-        .ok_or_else(|| "This .vsix package does not contribute any VS Code color themes".to_string())?;
+        .ok_or_else(|| {
+            "This .vsix package does not contribute any VS Code color themes".to_string()
+        })?;
 
     if theme_entries.is_empty() {
         return Err("No themes found in contributes.themes".to_string());
@@ -1561,7 +1790,10 @@ mod tests {
         assert_eq!(validate_css_hex("#AABBCC"), Some("#aabbcc".to_string()));
         assert_eq!(validate_css_hex("#11223344"), Some("#11223344".to_string()));
         assert_eq!(validate_css_hex("red"), None);
-        assert_eq!(validate_css_hex("#ff; background:url(javascript:alert(1))"), None);
+        assert_eq!(
+            validate_css_hex("#ff; background:url(javascript:alert(1))"),
+            None
+        );
         assert_eq!(validate_css_hex("#12345"), None);
         assert_eq!(validate_css_hex("#gggggg"), None);
     }
@@ -1636,14 +1868,20 @@ mod tests {
         assert_eq!(themes[0].id, "dahong.theme-bear:bear-warm");
         assert_eq!(themes[0].ui.bg, "#221f1d");
         assert_eq!(themes[0].ui.fg, "#eeeeee");
-        assert_eq!(themes[0].syntax.keyword.foreground.as_deref(), Some("#f59e0b"));
+        assert_eq!(
+            themes[0].syntax.keyword.foreground.as_deref(),
+            Some("#f59e0b")
+        );
     }
 
     #[test]
     fn rejects_zip_slip_traversal() {
         let vsix = make_vsix(&[("../evil.json", b"{}")]);
         let err = load_themes_from_vsix_bytes(&vsix, "file", None).unwrap_err();
-        assert!(err.contains("Unsafe path traversal"), "unexpected error: {err}");
+        assert!(
+            err.contains("Unsafe path traversal"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1898,18 +2136,42 @@ mod tests {
         );
 
         // Exact syntax colors
-        assert_eq!(bear.syntax.heading, TokenStyle::styled("#e03c8a", true, false, false));
-        assert_eq!(bear.syntax.bold, TokenStyle::styled("#58b2dc", true, false, false));
-        assert_eq!(bear.syntax.italic, TokenStyle::styled("#d0d7de", false, true, false));
+        assert_eq!(
+            bear.syntax.heading,
+            TokenStyle::styled("#e03c8a", true, false, false)
+        );
+        assert_eq!(
+            bear.syntax.bold,
+            TokenStyle::styled("#58b2dc", true, false, false)
+        );
+        assert_eq!(
+            bear.syntax.italic,
+            TokenStyle::styled("#d0d7de", false, true, false)
+        );
         assert_eq!(bear.syntax.inline_code, TokenStyle::fg("#e6844f"));
         assert_eq!(bear.syntax.code_block, TokenStyle::fg("#bcb28d"));
-        assert_eq!(bear.syntax.quote, TokenStyle::styled("#707c74", false, true, false));
+        assert_eq!(
+            bear.syntax.quote,
+            TokenStyle::styled("#707c74", false, true, false)
+        );
         assert_eq!(bear.syntax.list_marker, TokenStyle::fg("#dda52d"));
-        assert_eq!(bear.syntax.link, TokenStyle::styled("#58b2dc", false, false, true));
-        assert_eq!(bear.syntax.link_url, TokenStyle::styled("#58b2dc", false, false, true));
+        assert_eq!(
+            bear.syntax.link,
+            TokenStyle::styled("#58b2dc", false, false, true)
+        );
+        assert_eq!(
+            bear.syntax.link_url,
+            TokenStyle::styled("#58b2dc", false, false, true)
+        );
         assert_eq!(bear.syntax.punctuation, TokenStyle::fg("#6e7681"));
-        assert_eq!(bear.syntax.strikethrough, TokenStyle::styled("#707c74", false, true, false));
-        assert_eq!(bear.syntax.comment, TokenStyle::styled("#707c74", false, true, false));
+        assert_eq!(
+            bear.syntax.strikethrough,
+            TokenStyle::styled("#707c74", false, true, false)
+        );
+        assert_eq!(
+            bear.syntax.comment,
+            TokenStyle::styled("#707c74", false, true, false)
+        );
         assert_eq!(bear.syntax.string, TokenStyle::fg("#66a866"));
         assert_eq!(bear.syntax.keyword, TokenStyle::fg("#58b2dc"));
         assert_eq!(bear.syntax.function, TokenStyle::fg("#58b2dc"));
@@ -1923,7 +2185,94 @@ mod tests {
     }
 
     #[test]
-    fn theme_store_lists_three_builtins_migrates_legacy_bear_and_imports_local_files() {
+    fn builtin_pack_matches_exported_ui_and_token_styles() {
+        let store = ThemeStore {
+            dir: PathBuf::new(),
+            active_theme_id: "builtin-light".into(),
+            installed: Vec::new(),
+        };
+        // Columns follow the three exported palettes, including alpha channels.
+        let ui = [
+            ("bg", ["#282c34", "#282c34", "#f9f9f9"]),
+            ("bgElevated", ["#21252b", "#21252b", "#e8e8e8"]),
+            ("bgTabBar", ["#21252b", "#21252b", "#e8e8e8"]),
+            ("bgTabActive", ["#383e4a", "#282c34", "#f9f9f9"]),
+            ("bgHover", ["#292d35", "#2c313a", "#f1f1f1"]),
+            ("border", ["#181a1f", "#3e4452", "#d5d7d8"]),
+            ("fg", ["#e6edf3", "#abb2bf", "#383a42"]),
+            ("fgMuted", ["#9aa7b4", "#abb2bf", "#a0a1a7"]),
+            ("fgGutter", ["#495162", "#495162", "#a0a1a7"]),
+            ("accent", ["#528bff", "#61afef", "#0083c0"]),
+            ("accentFg", ["#0b1414", "#0b1414", "#111827"]),
+            ("selection", ["#3e4451", "#67769660", "#d2ecff"]),
+            ("matchBg", ["#314365", "#ffffff22", "#99e5c2c5"]),
+            ("matchActiveBg", ["#42557b", "#d19a6644", "#99e5c2c5"]),
+            ("codeBg", ["#21252b", "#21252b", "#d5d7d8"]),
+        ];
+        let syntax = [
+            ("heading", ["#e06c75", "#e06c75", "#c5a332"]),
+            ("bold", ["#f0f6fc", "#d19a66", "#d52753"]),
+            ("italic", ["#d0d7de", "#c678dd", "#df631c"]),
+            ("inlineCode", ["#56b6c2", "#98c379", "#a05a48"]),
+            ("codeBlock", ["#e6edf3", "#abb2bf", "#a05a48"]),
+            ("quote", ["#98c379", "#5c6370", "#823ff1"]),
+            ("listMarker", ["#2dd4bf", "#e5c07b", "#7a82da"]),
+            ("link", ["#61afef", "#61afef", "#275fe4"]),
+            ("linkUrl", ["#61afef", "#c678dd", "#0098dd"]),
+            ("punctuation", ["#676f7d", "#e06c75", "#7a82da"]),
+            ("strikethrough", ["#676f7d", "#7f848e", "#a0a1a7"]),
+            ("comment", ["#676f7d", "#7f848e", "#a0a1a7"]),
+            ("string", ["#e5c07b", "#98c379", "#c5a332"]),
+            ("keyword", ["#56b6c2", "#c678dd", "#0098dd"]),
+            ("function", ["#98c379", "#61afef", "#23974a"]),
+            ("number", ["#56b6c2", "#d19a66", "#0098dd"]),
+            ("typeName", ["#61afef", "#e5c07b", "#d52753"]),
+            ("variable", ["#d19a66", "#e06c75", "#40b8c5"]),
+            ("operator", ["#abb2bf", "#abb2bf", "#7a82da"]),
+            ("tag", ["#e06c75", "#e06c75", "#275fe4"]),
+            ("attribute", ["#98c379", "#d19a66", "#df631c"]),
+            ("property", ["#56b6c2", "#e06c75", "#a05a48"]),
+        ];
+        for (i, (id, label, dark)) in [
+            ("builtin-one-monokai-classic", "One Monokai Classic", true),
+            ("builtin-one-dark-pro", "One Dark Pro", true),
+            ("builtin-bluloco-light", "Bluloco Light", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let theme = store.find_theme(id).unwrap();
+            assert_eq!(theme.label, label);
+            assert_eq!(theme.extension_id, None);
+            assert_eq!(theme.is_dark, dark);
+            let palette = serde_json::to_value(theme.ui).unwrap();
+            assert_eq!(palette["isDark"], dark);
+            for (key, colors) in ui {
+                let color = palette[key].as_str().unwrap();
+                assert_eq!(color, colors[i], "{label}: {key}");
+                assert!(validate_css_hex(color).is_some(), "{label}: {key}");
+            }
+            let tokens = serde_json::to_value(theme.syntax).unwrap();
+            for (key, colors) in syntax {
+                let token = &tokens[key];
+                let color = token["foreground"].as_str().unwrap();
+                assert_eq!(color, colors[i], "{label}: {key}");
+                assert!(validate_css_hex(color).is_some(), "{label}: {key}");
+                let pro = label == "One Dark Pro";
+                let bold = key == "bold" || (dark && key == "heading");
+                let italic = matches!(key, "italic" | "quote" | "comment")
+                    || (dark && key == "variable")
+                    || (pro && key == "strikethrough");
+                let underline = key == "link" || (pro && key == "linkUrl");
+                assert_eq!(token["bold"], bold, "{label}: {key}");
+                assert_eq!(token["italic"], italic, "{label}: {key}");
+                assert_eq!(token["underline"], underline, "{label}: {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_store_lists_six_builtins_migrates_legacy_bear_and_imports_local_files() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now()
@@ -1934,14 +2283,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. Default store has 3 built-in themes and cannot delete builtin-bear
+        // 1. Built-ins appear first in a stable order.
         let mut store = ThemeStore::load_from_dir(dir.clone());
         let ids: Vec<String> = store.list_themes().into_iter().map(|t| t.id).collect();
-        assert_eq!(ids, vec!["builtin-light", "builtin-dark", "builtin-bear"]);
+        assert_eq!(
+            ids,
+            [
+                "builtin-light",
+                "builtin-dark",
+                "builtin-bear",
+                "builtin-one-monokai-classic",
+                "builtin-one-dark-pro",
+                "builtin-bluloco-light",
+            ]
+        );
         assert_eq!(store.active_theme().id, "builtin-light");
-        assert!(store.delete_theme("builtin-light").is_err());
-        assert!(store.delete_theme("builtin-dark").is_err());
-        assert!(store.delete_theme("builtin-bear").is_err());
+        for id in &ids {
+            let active = store.set_active_theme(id).unwrap();
+            assert_eq!(&active.id, id);
+            assert_eq!(active.source, "builtin");
+            assert_eq!(
+                store.delete_theme(id).unwrap_err(),
+                "Built-in themes cannot be deleted"
+            );
+            assert_eq!(store.active_theme(), active);
+            assert_eq!(
+                ThemeStore::load_from_dir(dir.clone()).active_theme(),
+                active
+            );
+        }
 
         // 2. Migrate legacy active_theme_id when NOT in installed
         std::fs::write(
@@ -1989,7 +2359,7 @@ mod tests {
         assert_eq!(res.installed.len(), 1);
         assert_eq!(res.active_theme.label, "Custom Local");
         assert_eq!(res.active_theme.source, "file");
-        assert_eq!(store.list_themes().len(), 4);
+        assert_eq!(store.list_themes().len(), 7);
 
         // 5. Local .vsix import works
         let pkg = br#"{
@@ -2012,7 +2382,44 @@ mod tests {
         assert_eq!(vsix_res.installed.len(), 1);
         assert_eq!(vsix_res.active_theme.id, "local.sample-pack:sample-dark");
         assert_eq!(vsix_res.active_theme.source, "file");
-        assert_eq!(store.list_themes().len(), 5);
+        assert_eq!(store.list_themes().len(), 8);
+
+        // 6. An imported namesake keeps its own colors, identity and deletion lifecycle.
+        let jsonc_path = dir.join("custom.jsonc");
+        fs::write(
+            &jsonc_path,
+            r##"{
+                // Local override
+                "name": "One Monokai Classic",
+                "colors": { "editor.background": "#123456" },
+            }"##,
+        )
+        .unwrap();
+        let imported = store.install_theme_from_file(&jsonc_path).unwrap();
+        assert_eq!(imported.active_theme.id, "file-one-monokai-classic");
+        assert_eq!(imported.active_theme.ui.bg, "#123456");
+        let mut restored = ThemeStore::load_from_dir(dir.clone());
+        assert_eq!(restored.active_theme(), imported.active_theme);
+        assert_eq!(restored.list_themes().len(), 9);
+        let builtin = restored
+            .set_active_theme("builtin-one-monokai-classic")
+            .unwrap();
+        assert_eq!(builtin.ui.bg, "#282c34");
+        assert_eq!(
+            restored.delete_theme(&imported.active_theme.id).unwrap(),
+            builtin
+        );
+        assert_eq!(restored.list_themes(), vsix_res.themes);
+        restored
+            .set_active_theme(&vsix_res.active_theme.id)
+            .unwrap();
+        let fallback = restored.delete_theme(&vsix_res.active_theme.id).unwrap();
+        assert_eq!(fallback.id, "builtin-light");
+        restored.delete_theme(&res.active_theme.id).unwrap();
+        assert_eq!(
+            ThemeStore::load_from_dir(dir.clone()).list_themes().len(),
+            6
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
