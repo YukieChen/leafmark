@@ -37,6 +37,8 @@ import {
   configureEditor,
   initEditor,
   isMarkdownFilePath,
+  isHtmlFilePath,
+  isPreviewableFilePath,
   getEditorView,
   getEditorText,
   getEditorHistoryState,
@@ -50,6 +52,8 @@ import {
   handleDroppedImages,
   updateCursorAndCounts,
   setupScrollSync,
+  loadHtmlPreview,
+  clearHtmlPreview,
   syncPreviewToEditor,
   reconfigureWordWrap,
   reconfigureSpellcheck,
@@ -125,22 +129,34 @@ function enhanceCurrentPreview(seq) {
   });
 }
 
-function isActiveTabMarkdown() {
-  return isMarkdownFilePath(state.workspace.activeTab?.path);
+function isActiveTabPreviewable() {
+  return isPreviewableFilePath(state.workspace.activeTab?.path);
 }
 
-async function refreshPreview(markdown) {
+async function refreshPreview(source) {
   const seq = ++state.renderSeq;
-  if (!isActiveTabMarkdown()) {
+  const active = state.workspace.activeTab;
+  const tabId = state.workspace.activeTabId;
+  const isHtml = isHtmlFilePath(active?.path);
+  if (!isHtml) clearHtmlPreview();
+  if (!active || active.readOnly || !isActiveTabPreviewable()) {
     dom.preview.innerHTML = "";
     renderOutline([]);
     return;
   }
   try {
-    const result = await invoke("render_markdown", {
-      markdown,
-      tabId: state.workspace.activeTabId,
-    });
+    if (isHtml) {
+      dom.preview.innerHTML = "";
+      dom.preview.classList.add("hidden");
+      dom.previewPane.classList.add("showing-html");
+      dom.htmlPreviewFrame.classList.remove("hidden");
+      const result = await invoke("render_html_preview", { html: source, tabId });
+      if (seq !== state.renderSeq) return;
+      loadHtmlPreview(result.html, seq, onZoomWheel);
+      renderOutline(result.outline);
+      return;
+    }
+    const result = await invoke("render_markdown", { markdown: source, tabId });
     if (seq === state.renderSeq) {
       const html = typeof result === "string" ? result : (result?.html ?? "");
       const outline = Array.isArray(result?.outline) ? result.outline : [];
@@ -470,28 +486,18 @@ function updateToolbarForActiveTab(active) {
     dom.miSaveAs.disabled = isReadOnly;
     dom.miSaveAs.title = isReadOnly ? roTitle : "";
   }
-  if (dom.miExportPdf) {
-    dom.miExportPdf.disabled = isReadOnly;
-    dom.miExportPdf.title = isReadOnly ? roTitle : "";
-  }
-  if (dom.miExportDocx) {
-    dom.miExportDocx.disabled = isReadOnly;
-    dom.miExportDocx.title = isReadOnly ? roTitle : "";
-  }
-  if (dom.miPrint) {
-    dom.miPrint.disabled = isReadOnly;
-    dom.miPrint.title = isReadOnly ? roTitle : "";
-  }
-  for (const el of [dom.miFmtBold, dom.miFmtItalic, dom.miFmtCode, dom.miFmtLink]) {
+  const markdown = isMarkdownFilePath(active?.path);
+  for (const el of [dom.miFmtBold, dom.miFmtItalic, dom.miFmtCode, dom.miFmtLink,
+    dom.miExportHtml, dom.miExportPdf, dom.miExportDocx, dom.miPrint]) {
     if (el) {
-      el.disabled = isReadOnly;
+      el.disabled = !markdown || isReadOnly;
       el.title = isReadOnly ? roTitle : "";
     }
   }
-  const markdown = isMarkdownFilePath(active?.path);
-  applyOutlineVisibility(markdown);
+  const previewable = isPreviewableFilePath(active?.path);
+  applyOutlineVisibility(previewable);
   for (const btn of dom.modeButtons) {
-    btn.disabled = !markdown || (isReadOnly && btn.dataset.mode !== "edit");
+    btn.disabled = !previewable || (isReadOnly && btn.dataset.mode !== "edit");
     if (btn.dataset.mode === "split" || btn.dataset.mode === "preview") {
       btn.title = isReadOnly
         ? roTitle
@@ -501,7 +507,7 @@ function updateToolbarForActiveTab(active) {
     }
   }
   for (const item of dom.miModeButtons) {
-    item.disabled = !markdown || (isReadOnly && item.dataset.mode !== "edit");
+    item.disabled = !previewable || (isReadOnly && item.dataset.mode !== "edit");
     if (item.dataset.mode === "split" || item.dataset.mode === "preview") {
       item.title = isReadOnly ? roTitle : "";
     }
@@ -608,7 +614,7 @@ function renderLargeFileBanner(active) {
   refreshBtn.type = "button";
   refreshBtn.className = "action-btn";
   refreshBtn.textContent = t("largeFile.refreshPreview");
-  refreshBtn.disabled = !isMarkdownFilePath(active.path);
+  refreshBtn.disabled = !isPreviewableFilePath(active.path);
   refreshBtn.addEventListener("click", () => {
     if (state.viewMode === "edit") {
       setViewMode("split");
@@ -717,6 +723,8 @@ export function applyWorkspace(
   updateWindowTitle();
 
   if (decision === "empty") {
+    state.renderSeq++;
+    clearHtmlPreview();
     editBuffer.resetForTab();
     dom.emptyState.classList.remove("hidden");
     switchEditorTab(null, "", { resetState: true, resetScroll: true });
@@ -739,7 +747,8 @@ export function applyWorkspace(
   dom.emptyState.classList.add("hidden");
 
   if (tabChanged || pathChanged) {
-    if (!isActiveTabMarkdown() || active.readOnly || active.isLargeFile) {
+    clearHtmlPreview();
+    if (!isActiveTabPreviewable() || active.readOnly || active.isLargeFile) {
       if (state.viewMode !== "edit") {
         setViewMode("edit", { isUserAction: false });
       }
@@ -796,7 +805,10 @@ function renderActivePreview(active, useEditorText) {
   }
 
   updateCursorAndCounts();
-  if (isActiveTabMarkdown() && (active.readOnly || active.isLargeFile)) {
+  if (isActiveTabPreviewable() && (active.readOnly || active.isLargeFile)) {
+    state.renderSeq++;
+    clearHtmlPreview();
+    dom.preview.textContent = "";
     state.outlineHeadings = [];
     state.activeOutlineLine = -1;
     if (dom.outlineList) {
@@ -805,9 +817,6 @@ function renderActivePreview(active, useEditorText) {
       empty.className = "outline-empty";
       empty.textContent = t("outline.paused");
       dom.outlineList.appendChild(empty);
-    }
-    if (active.readOnly) {
-      dom.preview.textContent = "";
     }
   } else {
     refreshPreview(useEditorText ? getEditorText() : active.content);
@@ -836,7 +845,7 @@ function syncLocalTabMeta(res, content, promise) {
       state.previewDebounceTimer = null;
       state.renderSeq++;
       applyEditorPerformanceMode(active);
-      if (isActiveTabMarkdown()) {
+      if (isActiveTabPreviewable()) {
         setViewMode(active.isLargeFile ? "edit" : state.preferredViewMode);
       }
       renderActivePreview(active, true);
@@ -1432,7 +1441,7 @@ export function handleEditorInput() {
   editBuffer.markEdit(isLarge ? 500 : 80, until => flushPendingEdit({ until }));
   updateCursorAndCounts();
 
-  if (!isLarge && isActiveTabMarkdown()) {
+  if (!isLarge && isActiveTabPreviewable()) {
     if (state.previewDebounceTimer) clearTimeout(state.previewDebounceTimer);
     state.previewDebounceTimer = setTimeout(() => {
       state.previewDebounceTimer = null;
@@ -1752,6 +1761,12 @@ export async function setupTauriEvents() {
 }
 
 
+function onZoomWheel(e) {
+  if (!e.ctrlKey && !e.metaKey) return;
+  e.preventDefault();
+  adjustZoom(e.deltaY < 0 ? 10 : -10);
+}
+
 function bindUI() {
   bindTabMenu();
   bindMenubar();
@@ -1779,11 +1794,6 @@ function bindUI() {
   dom.btnOutline?.addEventListener("click", () => setOutlineOpen(!state.displayPrefs.outlineOpen));
   dom.btnCloseOutline?.addEventListener("click", () => setOutlineOpen(false));
   bindDisplayAndGotoEvents();
-  const onZoomWheel = (e) => {
-    if (!e.ctrlKey && !e.metaKey) return;
-    e.preventDefault();
-    adjustZoom(e.deltaY < 0 ? 10 : -10);
-  };
   dom.editorPane.addEventListener("wheel", onZoomWheel, { passive: false });
   dom.previewPane.addEventListener("wheel", onZoomWheel, { passive: false });
   window.addEventListener("resize", requestEditorMeasure);
@@ -1833,6 +1843,7 @@ function wireModuleHooks() {
     getEditorView,
     setViewMode,
     updateCursorAndCounts,
+    syncPreviewToEditor,
   });
   initThemes({
     onThemeChange() {

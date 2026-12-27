@@ -258,6 +258,7 @@ const dom = {
   editorHost: document.getElementById("editor-host"),
   splitter: document.getElementById("splitter"),
   previewPane: document.getElementById("preview-pane"),
+  htmlPreviewFrame: document.getElementById("html-preview-frame"),
   preview: document.getElementById("preview"),
 
   statusPath: document.getElementById("status-path"),

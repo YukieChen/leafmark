@@ -130,6 +130,7 @@ const en = {
   "editor.placeholder": "Start typing Markdown here...",
   "splitter.aria": "Resize editor and preview panes",
   "preview.aria": "Live preview",
+  "preview.htmlFrameTitle": "HTML Preview",
 
   // Status bar
   "status.untitled": "Untitled",
@@ -573,6 +574,7 @@ const zhTW = {
   "editor.placeholder": "在此輸入 Markdown 內容...",
   "splitter.aria": "調整編輯與預覽寬度",
   "preview.aria": "即時預覽",
+  "preview.htmlFrameTitle": "HTML 預覽",
 
   // Status bar
   "status.untitled": "未命名檔案",
@@ -1016,6 +1018,7 @@ const zhCN = {
   "editor.placeholder": "在此输入 Markdown 内容...",
   "splitter.aria": "调整编辑与预览宽度",
   "preview.aria": "实时预览",
+  "preview.htmlFrameTitle": "HTML 预览",
 
   // Status bar
   "status.untitled": "未命名文件",
@@ -1459,6 +1462,7 @@ const ja = {
   "editor.placeholder": "ここに Markdown を入力...",
   "splitter.aria": "エディタとプレビューの幅を調整",
   "preview.aria": "ライブプレビュー",
+  "preview.htmlFrameTitle": "HTML プレビュー",
 
   // Status bar
   "status.untitled": "無題",

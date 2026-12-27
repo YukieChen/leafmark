@@ -1,6 +1,6 @@
 // leafmark — Modals, Go To Line, Display Settings & i18n Refresh (ES Module)
 import { EditorView } from "../vendor/codemirror-bundle.js";
-import { isMarkdownFilePath } from "./editor.js";
+import { isPreviewableFilePath } from "./editor.js";
 import { suspendExportDraft } from "./export.js";
 import {
   normalizeLanguage,
@@ -360,6 +360,8 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
   }
 
   const scale = prefs.zoomPercent / 100;
+  const htmlRoot = dom.htmlPreviewFrame?.contentDocument?.documentElement;
+  if (htmlRoot) htmlRoot.style.zoom = String(scale);
   const editorFontSize = `${(prefs.editorFontSizePx * scale).toFixed(2)}px`;
   const previewFontSize = `${(prefs.previewFontSizePx * scale).toFixed(2)}px`;
 
@@ -434,13 +436,13 @@ export function setScrollSync(enabled) {
   }
 }
 
-export function applyOutlineVisibility(markdown = isMarkdownFilePath(state.workspace.activeTab?.path)) {
-  const visible = state.displayPrefs.outlineOpen && markdown;
+export function applyOutlineVisibility(previewable = isPreviewableFilePath(state.workspace.activeTab?.path)) {
+  const visible = state.displayPrefs.outlineOpen && previewable;
   dom.outlinePane?.classList.toggle("hidden", !visible);
   setMenuItemChecked(dom.miOutline, visible);
-  if (dom.miOutline) dom.miOutline.disabled = !markdown;
+  if (dom.miOutline) dom.miOutline.disabled = !previewable;
   if (dom.btnOutline) {
-    dom.btnOutline.disabled = !markdown;
+    dom.btnOutline.disabled = !previewable;
     dom.btnOutline.classList.toggle("active", visible);
     dom.btnOutline.setAttribute("aria-pressed", String(visible));
   }

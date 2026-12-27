@@ -1,5 +1,4 @@
-// leafmark — Markdown Outline / TOC (ES Module)
-// Headings are parsed exclusively in Rust via pulldown-cmark (single source of truth).
+// Markdown and HTML headings are parsed exclusively in Rust.
 import { EditorView } from "../vendor/codemirror-bundle.js";
 import { t } from "../i18n.js";
 import { state, dom } from "./state.js";
@@ -8,13 +7,14 @@ let hooks = {
   getEditorView: () => null,
   setViewMode: () => {},
   updateCursorAndCounts: () => {},
+  syncPreviewToEditor: () => {},
 };
 
 export function initOutline(deps = {}) {
   hooks = { ...hooks, ...deps };
 }
 
-// ---------- Markdown Outline / TOC (Issue #20 / #41) ----------
+// ---------- Outline / TOC ----------
 
 export function updateActiveOutlineItem(currentLine) {
   if (!dom.outlineList || state.outlineHeadings.length === 0) {
@@ -46,12 +46,27 @@ export function jumpToHeading(heading) {
   const doc = editorView.state.doc;
   const targetLine = Math.max(1, Math.min(doc.lines, heading.line));
   const pos = doc.line(targetLine).from;
+  const html = heading.outline_id !== undefined || heading.id !== undefined;
   editorView.dispatch({
     selection: { anchor: pos },
-    effects: EditorView.scrollIntoView(pos, { y: "start" }),
+    effects: html ? [] : EditorView.scrollIntoView(pos, { y: "start" }),
   });
   editorView.focus();
   hooks.updateCursorAndCounts();
+  if (html) {
+    // CodeMirror's scrollIntoView aligns the caret, not the whole line block.
+    const tabId = state.workspace.activeTabId;
+    editorView.requestMeasure({
+      key: jumpToHeading,
+      read(view) {
+        if (state.workspace.activeTabId !== tabId || view.state.doc !== doc) return null;
+        return view.documentPadding.top + view.lineBlockAt(pos).top;
+      },
+      write(top) {
+        if (top !== null) hooks.syncPreviewToEditor({ heading, editorTop: top });
+      },
+    });
+  }
 }
 
 export function renderOutline(headingsInput) {
