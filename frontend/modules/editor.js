@@ -225,8 +225,17 @@ export function isMarkdownFilePath(filePath) {
   return filePath == null || filePath === "" || /\.(md|markdown|mdown|mkd|mdx)$/i.test(filePath);
 }
 
+export function isHtmlFilePath(path) {
+  return /\.html?$/i.test(path);
+}
+
+export function isPreviewableFilePath(path) {
+  return isMarkdownFilePath(path) || isHtmlFilePath(path);
+}
+
 export function detectEditorLanguageKey(filePath) {
   if (isMarkdownFilePath(filePath)) return "markdown";
+  if (isHtmlFilePath(filePath)) return "html";
   switch (filePath.slice(filePath.lastIndexOf(".")).toLowerCase()) {
     case ".py": return "python";
     case ".rs": return "rust";
@@ -234,8 +243,6 @@ export function detectEditorLanguageKey(filePath) {
     case ".mjs":
     case ".cjs": return "javascript";
     case ".json": return "json";
-    case ".htm":
-    case ".html": return "html";
     case ".css": return "css";
     default: return "plain";
   }
@@ -812,6 +819,7 @@ function isSelfWrapped(selected, marker) {
 }
 
 export function toggleInlineWrap(view, marker) {
+  if (!isMarkdownFilePath(state.workspace.activeTab?.path)) return false;
   if (!view || view.state.readOnly || view.composing) return false;
   const { state: edState } = view;
   const { from, to } = edState.selection.main;
@@ -866,6 +874,7 @@ export function toggleInlineWrap(view, marker) {
 }
 
 export function insertMarkdownLink(view) {
+  if (!isMarkdownFilePath(state.workspace.activeTab?.path)) return false;
   if (!view || view.state.readOnly || view.composing) return false;
   const { from, to } = view.state.selection.main;
   const selected = from < to ? view.state.sliceDoc(from, to) : "";
@@ -1188,37 +1197,111 @@ export function applyEditorPerformanceMode(active) {
 }
 
 
-let syncOrigin = null; // "editor" | "preview" | null
-let syncReleaseTimer = null;
 let syncRafId = null;
-let pendingSyncDirection = null; // "editor" | "preview" | null
+let pendingSync = null;
 let previewUserScrolledForSeq = -1;
+let userScrollGen = 0;
+let frameEvents = null;
+const programmedTops = new WeakMap();
 
-function markSyncOrigin(origin) {
-  syncOrigin = origin;
-  if (syncReleaseTimer !== null) {
-    clearTimeout(syncReleaseTimer);
-  }
-  syncReleaseTimer = setTimeout(() => {
-    syncOrigin = null;
-    syncReleaseTimer = null;
-  }, 100);
+// Ignore only the scroll event caused by our own write, not the user's
+// next gesture. Read back the clamped and pixel-rounded browser position.
+function setSyncedTop(scroller, top) {
+  if (Math.abs(scroller.scrollTop - top) < 1) return;
+  scroller.scrollTop = top;
+  programmedTops.set(scroller, scroller.scrollTop);
 }
 
-function buildPreviewAnchors() {
-  if (!editorView || !dom.preview || !dom.previewPane) return [];
+function consumeSyncedScroll(scroller) {
+  const top = programmedTops.get(scroller);
+  programmedTops.delete(scroller);
+  return top === scroller.scrollTop;
+}
 
-  const paneRect = dom.previewPane.getBoundingClientRect();
-  const scrollTop = dom.previewPane.scrollTop;
+export function clearHtmlPreview() {
+  const frame = dom.htmlPreviewFrame;
+  if (!frame) return;
+  frameEvents?.abort();
+  frameEvents = null;
+  previewUserScrolledForSeq = -1;
+  frame.onload = null;
+  if (frame.srcdoc) frame.srcdoc = "";
+  frame.classList.add("hidden");
+  dom.previewPane.classList.remove("showing-html");
+  dom.preview.classList.remove("hidden");
+}
+
+export function loadHtmlPreview(html, seq, onZoomWheel) {
+  const frame = dom.htmlPreviewFrame;
+  const previousTop = frame.contentDocument?.scrollingElement?.scrollTop ?? 0;
+  const preserve = previewUserScrolledForSeq === seq - 1;
+  const restoreGen = userScrollGen;
+  frameEvents?.abort();
+  frameEvents = new AbortController();
+  const { signal } = frameEvents;
+  let bound = null;
+  const restore = () => {
+    if (signal.aborted || seq !== state.renderSeq) return;
+    const target = previewTarget();
+    if (!target || !target.events) return;
+    const { root, events, scroller } = target;
+    if (bound !== root) {
+      bound = root;
+      root.documentElement.style.zoom = String(state.displayPrefs.zoomPercent / 100);
+      events.addEventListener("scroll", onPreviewScroll, { passive: true, signal });
+      events.addEventListener("wheel", onZoomWheel, { passive: false, signal });
+      // A gesture can precede the first frame that sees the new document.
+      if (scroller.scrollTop > 0 && programmedTops.get(scroller) !== scroller.scrollTop) {
+        userScrollGen++;
+        previewUserScrolledForSeq = seq;
+      }
+      for (const img of root.querySelectorAll("img")) {
+        if (!img.complete) img.addEventListener("load", restore, { once: true, signal });
+      }
+    }
+    if (previewUserScrolledForSeq === seq) return;
+    const sync = state.displayPrefs.scrollSync && state.viewMode === "split";
+    if (restoreGen === userScrollGen && (preserve || !sync)) {
+      setSyncedTop(scroller, previousTop);
+    } else if (sync) {
+      syncPreviewToEditor({ respectPreviewScroll: true });
+    }
+  };
+  frame.onload = restore;
+  // The latest onload callback may receive an older navigation's event.
+  frame.srcdoc = html.replace("<html>", `<html data-render-seq="${seq}">`);
+  // Restore before slow images finish, then refine after layout settles.
+  function restoreWhenReady() {
+    if (bound || signal.aborted || seq !== state.renderSeq) return;
+    restore();
+    if (!bound) requestAnimationFrame(restoreWhenReady);
+  }
+  requestAnimationFrame(restoreWhenReady);
+}
+
+function previewTarget() {
+  if (!isHtmlFilePath(state.workspace.activeTab?.path)) {
+    return { root: dom.preview, scroller: dom.previewPane, events: dom.previewPane };
+  }
+  const frame = dom.htmlPreviewFrame;
+  const root = frame?.contentDocument;
+  if (!root?.scrollingElement || root.documentElement.dataset.renderSeq !== String(state.renderSeq)) return null;
+  return { root, scroller: root.scrollingElement, events: frame.contentWindow };
+}
+
+function buildPreviewAnchors({ root, scroller }) {
+  // An iframe's client rects already use its viewport, not the outer pane.
+  const origin = scroller === dom.previewPane ? scroller.getBoundingClientRect().top : 0;
+  const scrollTop = scroller.scrollTop;
   const totalLines = editorView.state.doc.lines;
 
   const byLine = new Map();
-  const nodes = dom.preview.querySelectorAll("[data-source-line]");
+  const nodes = root.querySelectorAll("[data-source-line]");
   for (const el of nodes) {
     const raw = el.getAttribute("data-source-line");
     const line = Number.parseInt(raw, 10);
     if (!Number.isFinite(line) || line < 1 || line > totalLines) continue;
-    const top = el.getBoundingClientRect().top - paneRect.top + scrollTop;
+    const top = el.getBoundingClientRect().top - origin + scrollTop;
     const existing = byLine.get(line);
     if (existing === undefined || top < existing) {
       byLine.set(line, top);
@@ -1245,7 +1328,7 @@ function buildPreviewAnchors() {
   }
 
   const endLine = totalLines + 1;
-  const endTop = Math.max(prevTop, dom.previewPane.scrollHeight);
+  const endTop = Math.max(prevTop, scroller.scrollHeight);
   if (anchors[anchors.length - 1].line < endLine) {
     anchors.push({ line: endLine, top: endTop });
   } else {
@@ -1303,28 +1386,36 @@ function interpolateTopToLine(anchors, previewTop) {
   return a.line + t * (b.line - a.line);
 }
 
-export function syncPreviewToEditor({ respectPreviewScroll = false } = {}) {
-  if (!state.displayPrefs.scrollSync || state.viewMode !== "split" || !editorView || !dom.previewPane) {
+export function syncPreviewToEditor({ respectPreviewScroll = false, heading = null, editorTop } = {}) {
+  if (heading && editorView) setSyncedTop(editorView.scrollDOM, editorTop);
+  const target = previewTarget();
+  if ((!heading && !state.displayPrefs.scrollSync) || state.viewMode !== "split" || !editorView || !target) {
     return;
   }
-  if (
-    respectPreviewScroll &&
-    (syncOrigin === "preview" || previewUserScrolledForSeq === state.renderSeq)
-  ) {
-    return;
-  }
+  if (respectPreviewScroll && previewUserScrolledForSeq === state.renderSeq) return;
   if (!respectPreviewScroll) {
-    previewUserScrolledForSeq = -1;
+    userScrollGen++;
+    // A heading can be more precise than the editor's source line.
+    previewUserScrolledForSeq = heading ? state.renderSeq : -1;
   }
 
   const scroller = editorView.scrollDOM;
   const docPadTop = editorView.documentPadding?.top ?? 0;
   const maxEditor = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-  const maxPreview = Math.max(0, dom.previewPane.scrollHeight - dom.previewPane.clientHeight);
+  const pane = target.scroller;
+  const maxPreview = Math.max(0, pane.scrollHeight - pane.clientHeight);
   if (maxPreview <= 0) return;
 
   let targetTop;
-  if (scroller.scrollTop <= 1) {
+  if (heading) {
+    const exact = /^lm-h-\d+$/.test(heading.outline_id)
+      ? target.root.querySelector(`[data-outline-id="${heading.outline_id}"]`)
+      : null;
+    const node = exact || (heading.id && target.root.getElementById?.(heading.id));
+    targetTop = node && (exact || Number(node.dataset.sourceLine) === heading.line)
+      ? node.getBoundingClientRect().top + pane.scrollTop
+      : interpolateLineToTop(buildPreviewAnchors(target), heading.line);
+  } else if (scroller.scrollTop <= 1) {
     targetTop = 0;
   } else if (maxEditor > 0 && scroller.scrollTop >= maxEditor - 1) {
     targetTop = maxPreview;
@@ -1333,19 +1424,19 @@ export function syncPreviewToEditor({ respectPreviewScroll = false } = {}) {
     const block = editorView.lineBlockAtHeight(contentTop);
     const line = editorView.state.doc.lineAt(block.from);
     const frac = block.height > 0 ? Math.min(1, Math.max(0, (contentTop - block.top) / block.height)) : 0;
-    const sourceLine = line.number + frac;
-    const anchors = buildPreviewAnchors();
+    // Avoid amplifying a subpixel line-boundary rounding error over a tall image.
+    const sourceLine = frac * block.height < 0.5 ? line.number
+      : (1 - frac) * block.height < 0.5 ? line.number + 1 : line.number + frac;
+    const anchors = buildPreviewAnchors(target);
     targetTop = Math.min(maxPreview, Math.max(0, interpolateLineToTop(anchors, sourceLine)));
   }
 
-  if (Math.abs(dom.previewPane.scrollTop - targetTop) >= 1) {
-    markSyncOrigin("editor");
-    dom.previewPane.scrollTop = targetTop;
-  }
+  setSyncedTop(pane, targetTop);
 }
 
 function syncEditorToPreview() {
-  if (!state.displayPrefs.scrollSync || state.viewMode !== "split" || !editorView || !dom.previewPane) {
+  const target = previewTarget();
+  if (!state.displayPrefs.scrollSync || state.viewMode !== "split" || !editorView || !target) {
     return;
   }
 
@@ -1353,17 +1444,18 @@ function syncEditorToPreview() {
   const doc = editorView.state.doc;
   const docPadTop = editorView.documentPadding?.top ?? 0;
   const maxEditor = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-  const maxPreview = Math.max(0, dom.previewPane.scrollHeight - dom.previewPane.clientHeight);
+  const pane = target.scroller;
+  const maxPreview = Math.max(0, pane.scrollHeight - pane.clientHeight);
   if (maxEditor <= 0) return;
 
   let targetScrollTop;
-  if (dom.previewPane.scrollTop <= 1) {
+  if (pane.scrollTop <= 1) {
     targetScrollTop = 0;
-  } else if (maxPreview > 0 && dom.previewPane.scrollTop >= maxPreview - 1) {
+  } else if (maxPreview > 0 && pane.scrollTop >= maxPreview - 1) {
     targetScrollTop = maxEditor;
   } else {
-    const anchors = buildPreviewAnchors();
-    const rawLine = interpolateTopToLine(anchors, dom.previewPane.scrollTop);
+    const anchors = buildPreviewAnchors(target);
+    const rawLine = interpolateTopToLine(anchors, pane.scrollTop);
     const clampedLine = Math.min(doc.lines + 1, Math.max(1, rawLine));
     const lineNo = Math.min(doc.lines, Math.max(1, Math.floor(clampedLine)));
     const lineFrac = Math.min(1, Math.max(0, clampedLine - lineNo));
@@ -1371,25 +1463,33 @@ function syncEditorToPreview() {
     targetScrollTop = Math.min(maxEditor, Math.max(0, docPadTop + block.top + lineFrac * block.height));
   }
 
-  if (Math.abs(scroller.scrollTop - targetScrollTop) >= 1) {
-    markSyncOrigin("preview");
-    scroller.scrollTop = targetScrollTop;
-  }
+  setSyncedTop(scroller, targetScrollTop);
 }
 
 function scheduleScrollSync(direction) {
-  pendingSyncDirection = direction;
+  pendingSync = { direction, seq: state.renderSeq, gen: userScrollGen };
   if (syncRafId !== null) return;
   syncRafId = requestAnimationFrame(() => {
     syncRafId = null;
-    const dir = pendingSyncDirection;
-    pendingSyncDirection = null;
+    const { direction: dir, seq, gen } = pendingSync;
+    pendingSync = null;
+    if (seq !== state.renderSeq || gen !== userScrollGen) return;
     if (dir === "editor") {
-      syncPreviewToEditor();
+      syncPreviewToEditor({ respectPreviewScroll: true });
     } else if (dir === "preview") {
       syncEditorToPreview();
     }
   });
+}
+
+function onPreviewScroll(event) {
+  const target = previewTarget();
+  if (!target || event.currentTarget !== target.events) return;
+  if (consumeSyncedScroll(target.scroller)) return;
+  userScrollGen++;
+  previewUserScrolledForSeq = state.renderSeq;
+  if (!state.displayPrefs.scrollSync || state.viewMode !== "split") return;
+  scheduleScrollSync("preview");
 }
 
 export function setupScrollSync() {
@@ -1397,23 +1497,14 @@ export function setupScrollSync() {
   if (!scroller || !dom.previewPane) return;
 
   scroller.addEventListener("scroll", () => {
+    if (consumeSyncedScroll(scroller)) return;
+    userScrollGen++;
     if (!state.displayPrefs.scrollSync || state.viewMode !== "split") return;
-    if (syncOrigin === "preview") return;
-    if (syncOrigin === "editor") {
-      markSyncOrigin("editor");
-    }
+    previewUserScrolledForSeq = -1;
     scheduleScrollSync("editor");
   });
 
-  dom.previewPane.addEventListener("scroll", () => {
-    if (!state.displayPrefs.scrollSync || state.viewMode !== "split") return;
-    if (syncOrigin === "editor") return;
-    previewUserScrolledForSeq = state.renderSeq;
-    if (syncOrigin === "preview") {
-      markSyncOrigin("preview");
-    }
-    scheduleScrollSync("preview");
-  });
+  dom.previewPane.addEventListener("scroll", onPreviewScroll);
 }
 
 

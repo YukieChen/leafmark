@@ -895,12 +895,7 @@ pub struct RenderMarkdownResult {
     pub outline: Vec<OutlineHeading>,
 }
 
-#[tauri::command]
-fn render_markdown(
-    markdown: String,
-    tab_id: Option<u64>,
-    state: State<'_, AppState>,
-) -> RenderMarkdownResult {
+fn preview_images(state: &AppState, tab_id: Option<u64>, safe_html: String) -> String {
     let doc_dir = state.workspace.lock().ok().and_then(|ws| {
         let target_id = tab_id.or(ws.active_tab_id);
         target_id
@@ -909,14 +904,31 @@ fn render_markdown(
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
     });
-    let safe_html = render_markdown_preview_safe(&markdown);
-    let html = match doc_dir {
+    match doc_dir {
         Some(dir) => match state.preview_assets.lock() {
             Ok(mut registry) => rewrite_local_images_to_protocol(&safe_html, &dir, &mut registry),
             Err(_) => safe_html,
         },
         None => safe_html,
-    };
+    }
+}
+
+#[tauri::command]
+fn render_html_preview(
+    html: String,
+    tab_id: Option<u64>,
+    state: State<'_, AppState>,
+) -> core::html_preview::HtmlPreview {
+    core::html_preview::render_html_preview(&html, |body| preview_images(&state, tab_id, body))
+}
+
+#[tauri::command]
+fn render_markdown(
+    markdown: String,
+    tab_id: Option<u64>,
+    state: State<'_, AppState>,
+) -> RenderMarkdownResult {
+    let html = preview_images(&state, tab_id, render_markdown_preview_safe(&markdown));
     let outline = extract_outline(&markdown);
     RenderMarkdownResult { html, outline }
 }
@@ -1740,6 +1752,7 @@ pub fn run() {
             replace_single,
             replace_all_documents,
             render_markdown,
+            render_html_preview,
             save_clipboard_image,
             import_dropped_image,
             pick_open_files,

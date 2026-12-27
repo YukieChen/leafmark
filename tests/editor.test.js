@@ -533,7 +533,11 @@ async function withWorkspace(run) {
   const before = { ...state };
   const previousDom = { ...dom };
   const element = () => ({
-    dataset: {}, classList: { add() {}, remove() {}, toggle(name, on) { this[name] = on; } },
+    dataset: {}, classList: {
+      add(name) { this[name] = true; },
+      remove(name) { this[name] = false; },
+      toggle(name, on) { this[name] = on; },
+    },
     setAttribute() {}, addEventListener(name, fn) { this[name] = fn; },
     children: [], appendChild(child) { this.children.push(child); }, querySelectorAll: () => [],
   });
@@ -1212,6 +1216,253 @@ test("Save As switches Markdown to Python without losing pending edits or contin
     expect(dom.outlinePane.classList.hidden).toBe(true);
   })
 ));
+
+test("HTML is previewable but not Markdown", () => {
+  for (const path of ["index.HTM", "a.HtMl"]) {
+    expect(editor.isHtmlFilePath(path)).toBe(true);
+    expect(editor.isPreviewableFilePath(path)).toBe(true);
+    expect(editor.isMarkdownFilePath(path)).toBe(false);
+  }
+  expect(editor.isPreviewableFilePath("test.html.js")).toBe(false);
+  expect(editor.isPreviewableFilePath(null)).toBe(true);
+});
+
+const htmlApp = await import("../frontend/app.js?html");
+test("HTML modes and outline work without enabling Markdown actions; read-only stays edit-only", () =>
+  withTab(() => withWorkspace(async () => {
+    const actions = ["miFmtBold", "miFmtItalic", "miFmtCode", "miFmtLink",
+      "miPrint", "miExportHtml", "miExportPdf", "miExportDocx"];
+    for (const key of actions) dom[key] = document.createElement();
+    dom.htmlPreviewFrame = document.createElement();
+    dom.modeButtons = ["edit", "split", "preview"].map(mode =>
+      Object.assign(document.createElement(), { dataset: { mode } }));
+    state.preferredViewMode = "edit";
+    const select = activeTab => htmlApp.applyWorkspace({ activeTab, activeTabId: activeTab.id, tabs: [activeTab] });
+    const tab = { id: 1, content: "<p>test", path: "test.HTM" };
+    const original = core.invoke;
+    try {
+      core.invoke = async () => ({ html: "<html></html>", outline: [] });
+      select(tab);
+      await Promise.resolve();
+      expect(dom.modeButtons.map(b => b.disabled)).toEqual([false, false, false]);
+      expect(dom.btnOutline.disabled).toBe(false);
+      for (const key of actions) expect(dom[key].disabled).toBe(true);
+      expect(editor.applyMarkdownFormat("bold")).toBe(false);
+      select({ ...tab, id: 2, readOnly: true });
+      expect(dom.modeButtons.map(b => b.disabled)).toEqual([false, true, true]);
+      expect(dom.htmlPreviewFrame.srcdoc).toBe("");
+    } finally {
+      core.invoke = original;
+    }
+  })));
+
+function withHtmlFrame(run) {
+  return withTab(() => withWorkspace(async () => {
+    const original = core.invoke;
+    const oldScroller = view.scrollDOM;
+    const frame = dom.htmlPreviewFrame = document.createElement();
+    const win = frame.contentWindow = new EventTarget();
+    const pane = { scrollHeight: 1800, clientHeight: 100, scrollTop: 0 };
+    const image = new EventTarget();
+    let imageHeight = 0;
+    const anchors = [[1, 0], [11, 600], [31, 1000]].map(([line, top]) => ({
+      getAttribute: () => String(line),
+      getBoundingClientRect: () => ({ top: top + (line > 1 ? imageHeight : 0) - pane.scrollTop }),
+    }));
+    frame.contentDocument = {
+      scrollingElement: pane, documentElement: { dataset: {}, style: {} },
+      querySelectorAll: selector => selector === "[data-source-line]" ? anchors : [image],
+    };
+    const scroller = view.scrollDOM = Object.assign(new EventTarget(), {
+      scrollHeight: 1000, clientHeight: 100, scrollTop: 0,
+    });
+    const block = n => ({ from: view.state.doc.line(n + 1).from, top: n * 10, height: 10 });
+    view.lineBlockAtHeight = height => block(Math.floor(height / 10));
+    view.lineBlockAt = from => block(view.state.doc.lineAt(from).number - 1);
+    const callbacks = [];
+    globalThis.requestAnimationFrame = fn => { callbacks.push(fn); return null; };
+    const paint = () => { for (const callback of callbacks.splice(0)) callback(); };
+    const tab = { id: 1, path: "test.html", content: "a\n".repeat(99) };
+    const select = activeTab => htmlApp.applyWorkspace({ activeTab, activeTabId: activeTab.id, tabs: [activeTab] });
+    try {
+      state.viewMode = state.preferredViewMode = "split";
+      state.displayPrefs.scrollSync = true;
+      core.invoke = async cmd => ({ html: cmd === "render_html_preview" ? "<html><body>safe</body></html>" : "" });
+      editor.setupScrollSync();
+      select(tab);
+      await Promise.resolve();
+      await run({ frame, pane, win, image, scroller, paint, select, tab,
+        resize: height => { imageHeight = height; } });
+    } finally {
+      editor.clearHtmlPreview();
+      core.invoke = original;
+      view.scrollDOM = oldScroller;
+      delete view.lineBlockAtHeight;
+      delete view.lineBlockAt;
+    }
+  }));
+}
+
+test("HTML load restores lines, interpolates in both directions and ignores stale documents", () =>
+  withHtmlFrame(async ({ frame, pane, win, image, scroller, paint, select, tab, resize }) => {
+      expect(frame.srcdoc).toContain("safe");
+      expect(frame.classList.hidden).toBe(false);
+      expect(dom.preview.innerHTML).toBe("");
+      scroller.scrollTop = 50;
+      const load = frame.onload;
+      const dataset = frame.contentDocument.documentElement.dataset;
+      dataset.renderSeq = String(state.renderSeq - 1);
+      load();
+      paint();
+      expect(pane.scrollTop).toBe(0);
+      dataset.renderSeq = String(state.renderSeq);
+      load();
+      paint();
+      expect(pane.scrollTop).toBe(300);
+      resize(40);
+      image.dispatchEvent(new Event("load"));
+      expect(pane.scrollTop).toBe(320);
+      resize(0);
+      scroller.scrollTop = 200;
+      scroller.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(pane.scrollTop).toBe(800);
+      pane.scrollTop = 700;
+      win.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(scroller.scrollTop).toBe(150);
+      select(tab);
+      await Promise.resolve();
+      dataset.renderSeq = String(state.renderSeq);
+      pane.scrollTop = 0;
+      frame.onload();
+      paint();
+      expect(pane.scrollTop).toBe(700);
+      scroller.scrollTop = 100;
+      scroller.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(pane.scrollTop).toBe(600);
+      select({ id: 2, path: "a.txt", content: "text" });
+      expect(frame.srcdoc).toBe("");
+      expect(frame.classList.hidden).toBe(true);
+      pane.scrollTop = 123;
+      load();
+      paint();
+      expect(pane.scrollTop).toBe(123);
+  }));
+
+test("#116 late image follows the editor after a preserved HTML redraw", () =>
+  withHtmlFrame(async ({ frame, pane, win, image, scroller, paint, select, tab, resize }) => {
+    const { dataset } = frame.contentDocument.documentElement;
+    dataset.renderSeq = String(state.renderSeq);
+    paint();
+    pane.scrollTop = 700;
+    win.dispatchEvent(new Event("scroll"));
+    paint();
+    select(tab);
+    await Promise.resolve();
+    dataset.renderSeq = String(state.renderSeq);
+    pane.scrollTop = 0;
+    paint();
+    expect(pane.scrollTop).toBe(700);
+    scroller.scrollTop = 50;
+    scroller.dispatchEvent(new Event("scroll"));
+    paint();
+    expect(pane.scrollTop).toBe(300);
+    win.dispatchEvent(new Event("scroll"));
+    resize(40);
+    image.dispatchEvent(new Event("load"));
+    expect(pane.scrollTop).toBe(320);
+  }));
+
+for (const [mode, sync] of [["split", false], ["preview", true]]) {
+  test(`#116 delayed HTML document preserves early manual scroll in ${mode}`, () =>
+    withHtmlFrame(({ frame, pane, win, image, paint }) => {
+      state.viewMode = mode;
+      state.displayPrefs.scrollSync = sync;
+      pane.scrollTop = 120;
+      editor.loadHtmlPreview("<html></html>", ++state.renderSeq, () => {});
+      paint();
+      frame.contentDocument.documentElement.dataset.renderSeq = String(state.renderSeq);
+      pane.scrollTop = 700;
+      win.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(pane.scrollTop).toBe(700);
+      image.dispatchEvent(new Event("load"));
+      frame.onload();
+      expect(pane.scrollTop).toBe(700);
+    }));
+}
+
+test("#116 retries until the HTML document is ready before load", () =>
+  withHtmlFrame(({ frame, pane, win, paint }) => {
+    state.displayPrefs.scrollSync = false;
+    pane.scrollTop = 120;
+    editor.loadHtmlPreview("<html></html>", ++state.renderSeq, () => {});
+    paint();
+    paint();
+    frame.contentDocument.documentElement.dataset.renderSeq = String(state.renderSeq);
+    pane.scrollTop = 0;
+    paint();
+    expect(pane.scrollTop).toBe(120);
+    pane.scrollTop = 700;
+    win.dispatchEvent(new Event("scroll"));
+    frame.onload();
+    expect(pane.scrollTop).toBe(700);
+  }));
+
+for (const [mode, sync] of [["split", false], ["preview", true], ["split", true]]) {
+  test(`#116 late image respects manual HTML scroll in ${mode}, sync=${sync}`, () =>
+    withHtmlFrame(({ frame, pane, win, image, paint }) => {
+      state.viewMode = mode;
+      state.displayPrefs.scrollSync = sync;
+      frame.contentDocument.documentElement.dataset.renderSeq = String(state.renderSeq);
+      paint();
+      pane.scrollTop = 700;
+      win.dispatchEvent(new Event("scroll"));
+      image.dispatchEvent(new Event("load"));
+      paint();
+      expect(pane.scrollTop).toBe(700);
+    }));
+}
+
+for (const [id, line] of [["", 11], ["duplicate", 11], ["", 1]]) {
+  test(`#116 second HTML outline click uses its DOM node (id=${id}, line=${line})`, () =>
+    withHtmlFrame(async ({ frame, pane, paint }) => {
+      const outline = await import("../frontend/modules/outline.js?html-click");
+      const source = `<h1 id="${id}">A</h1><h2 id="${id}">B</h2>`;
+      editor.switchEditorTab(1, "\n".repeat(line - 1) + source, { resetState: true, path: "test.html" });
+      const root = frame.contentDocument;
+      root.documentElement.dataset.renderSeq = String(state.renderSeq);
+      paint();
+      const nodes = [300, 900].map((top, i) => ({
+        dataset: { sourceLine: String(line), outlineId: `lm-h-${i}` },
+        getAttribute: () => String(line),
+        getBoundingClientRect: () => ({ top: top - pane.scrollTop }),
+      }));
+      root.querySelectorAll = () => nodes;
+      root.querySelector = selector => nodes.find(n => selector === `[data-outline-id="${n.dataset.outlineId}"]`);
+      root.getElementById = () => nodes[0];
+      document.createDocumentFragment = document.createElement;
+      const create = document.createElement;
+      document.createElement = () => ({ ...create(), style: { setProperty() {} } });
+      const { requestMeasure } = view;
+      view.documentPadding = { top: 0 };
+      view.requestMeasure = measure => measure.write(measure.read(view));
+      try {
+        outline.initOutline({ getEditorView: () => view, syncPreviewToEditor: editor.syncPreviewToEditor });
+        outline.renderOutline(["A", "B"].map((text, i) => ({
+          line, level: i + 1, text, id, outline_id: `lm-h-${i}`,
+        })));
+        dom.outlineList.children.at(-1).children[1].click();
+        expect(view.state.selection.main.head).toBe(line - 1);
+        expect(pane.scrollTop).toBe(900);
+      } finally {
+        view.requestMeasure = requestMeasure;
+        delete view.documentPadding;
+      }
+    }));
+}
 
 test("switching to Python hides the outline and returning to Markdown restores it", () => withTab(() =>
   withWorkspace(() => {

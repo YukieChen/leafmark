@@ -1,5 +1,6 @@
 // leafmark — PDF / DOCX / Print Export Style Manager (ES Module)
 import { t } from "../i18n.js";
+import { isMarkdownFilePath } from "./editor.js";
 import { prepareDiagramSnapshot } from "./export-mermaid.js";
 import {
   state,
@@ -380,6 +381,7 @@ export async function openExportModal(preferredFormat = "pdf") {
   closeCompetingModals();
   const flushed = await hooks.flushPendingEdit();
   if (seq !== exportModalOpenSeq || !flushed) return;
+  if (!isMarkdownFilePath(state.workspace.activeTab?.path) || state.workspace.activeTab?.readOnly) return;
   if (state.workspace.activeTabId == null) {
     setStatusMessage(t("export.openTabFirst"), true);
     return;
@@ -542,6 +544,7 @@ async function submitExport(command, format, args) {
 export async function handlePrintDocument(styleId = null) {
   const modal = state.exportModalOpen ? captureExportModal() : null;
   if (!(await hooks.flushPendingEdit())) return;
+  if (!isMarkdownFilePath(state.workspace.activeTab?.path)) return;
   if (state.workspace.activeTab?.readOnly) {
     const msg = t("largeFile.readOnlyNoPrint");
     if (modal) {
@@ -587,7 +590,7 @@ export async function handleExportTabToHtml() {
   const status = captureDocumentStatus();
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
-  if (!activeTab) return;
+  if (!activeTab || activeTab.readOnly || !isMarkdownFilePath(activeTab.path)) return;
   const styleId = state.activeExportStyleId || "default";
   try {
     const outputPath = await invoke("pick_export_html_path", {
@@ -611,7 +614,7 @@ export async function handleExportTabToDocx() {
   const status = captureDocumentStatus();
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
-  if (!activeTab) return;
+  if (!activeTab || activeTab.readOnly || !isMarkdownFilePath(activeTab.path)) return;
   const styleId = state.activeExportStyleId || "default";
   try {
     const outputPath = await invoke("pick_export_docx_path", {
@@ -635,7 +638,7 @@ export async function handleExportTabToPdf() {
   const status = captureDocumentStatus();
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
-  if (!activeTab) return;
+  if (!activeTab || activeTab.readOnly || !isMarkdownFilePath(activeTab.path)) return;
   const styleId = state.activeExportStyleId || "default";
   try {
     const outputPath = await invoke("pick_export_pdf_path", {
