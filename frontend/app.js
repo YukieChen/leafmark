@@ -421,7 +421,7 @@ function renderTabs() {
     closeBtn.setAttribute("aria-label", closeTitle);
     closeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      handleCloseTab(tab.id);
+      return handleCloseTab(tab.id);
     });
     item.appendChild(closeBtn);
 
@@ -680,14 +680,17 @@ export function applyWorkspace(
   }
   const previous = new Map(state.workspace.tabs.map(tab => [tab.id, tab]));
   const tabs = snapshot.tabs.map(tab => {
+    const known = previous.get(tab.id);
+    previous.delete(tab.id);
     rememberRevision(tab.id, tab.revision);
     if ((keepLocalEdit || restorePending) && tab.id === active.id) {
       return { ...tab, dirty: active.dirty, revision: active.revision, isLargeFile: active.isLargeFile };
     }
-    const known = previous.get(tab.id);
     if (known && (known.revision > tab.revision || (decision === "tabsOnly" && tab.id === prevActiveId))) return known;
     return tab;
   });
+  // Only removed tabs remain. Live editor input is handed off separately below.
+  for (const id of previous.keys()) editBuffer.clearTab(id);
 
   if (decision === "tabsOnly") {
     state.workspace.tabs = tabs;
@@ -702,9 +705,7 @@ export function applyWorkspace(
     editBuffer.cancelDebounce();
     const stillOpen = snapshot.tabs.some(tab => tab.id === unsyncedTabId);
     if (stillOpen || unsyncedText.length > 0) {
-      void syncEditorContentNow(stillOpen ? unsyncedTabId : null, unsyncedText).catch(err => {
-        setStatusMessage(t("status.syncFailed", { err }), true);
-      });
+      void syncEditorContentNow(stillOpen ? unsyncedTabId : null, unsyncedText);
     }
   }
 
@@ -849,14 +850,13 @@ function syncLocalTabMeta(res, content, promise) {
   updateUndoRedoButtons();
 }
 
-async function syncEditorContentNow(targetId, content) {
+function syncEditorContentNow(targetId, content) {
   const token = editBuffer.captureToken(targetId);
   // Opening a file can replace the only blank draft while the user is typing.
   const recoverySeq = targetId === null ? ++workspaceMutationSeq : null;
   const prev = editBuffer.inFlight || Promise.resolve();
   let tabId = targetId;
   const p = prev
-    .catch(() => {})
     .then(async () => {
       if (tabId === null) {
         const draft = await invoke("new_tab");
@@ -865,29 +865,41 @@ async function syncEditorContentNow(targetId, content) {
         applyWorkspace(draft, { seq: recoverySeq, preserveEditorFocus: true });
       }
       const res = await invoke("update_tab_content", { tabId, content });
+      if (res === false) return false;
       editBuffer.acknowledge(token);
       syncLocalTabMeta(res, content, p);
-      return res;
+      return true;
+    })
+    .catch(err => {
+      setStatusMessage(t("status.syncFailed", { err }), true);
+      return false;
     });
   return editBuffer.trackFlush(targetId, p, content);
 }
 
-async function flushPendingEdit({ until = null } = {}) {
+async function flushPendingEdit({ until = null, retryFailed = true } = {}) {
   try {
-    // The token bounds local input only. Also cover the queue at entry.
-    const barrier = until && editBuffer.captureFlushBarrier();
-    if (barrier) await barrier;
-    while (editBuffer.needsFlush(until)) {
-      if (editBuffer.inFlight) {
-        await editBuffer.inFlight;
+    while (true) {
+      const barrier = editBuffer.captureFlushBarrier();
+      if (barrier) {
+        if (await barrier === false) return false;
         continue;
       }
-      editBuffer.cancelDebounce();
+      const writes = new Map(retryFailed ? editBuffer.getFailedTabs() : []);
       const activeId = state.workspace.activeTabId;
-      if (activeId == null) return false;
-      await syncEditorContentNow(activeId, getEditorText());
+      if (editBuffer.needsFlush(until)) {
+        if (activeId == null) return false;
+        editBuffer.cancelDebounce();
+        writes.set(activeId, getEditorText());
+      } else if (editBuffer.hasInput()) {
+        // A bounded flush must not acknowledge newer input with a failed copy.
+        writes.delete(activeId);
+      }
+      if (!writes.size) return true;
+      // Queue the entire batch before yielding; each write still chains onto tail.
+      const results = await Promise.all(Array.from(writes, ([id, content]) => syncEditorContentNow(id, content)));
+      if (results.includes(false)) return false;
     }
-    return true;
   } catch (err) {
     setStatusMessage(t("status.syncFailed", { err }), true);
     return false;
@@ -977,13 +989,14 @@ async function handleOpenFiles() {
 
 async function handleSelectTab(tabId, { fromSearch = false } = {}) {
   if (tabId === state.workspace.activeTabId) return true;
-  if (!(await flushPendingEdit())) return false;
+  // Navigation must still reach a failed tab so restorePending can recover its text.
+  if (!(await flushPendingEdit({ retryFailed: false }))) return false;
   try {
     const seq = ++workspaceMutationSeq;
     const snapshot = await invoke("set_active_tab", { tabId });
     if (isStaleWorkspace(snapshot, seq)) return false;
     // The old editor is still live until applyWorkspace switches it.
-    if (hasPendingEdit() && !(await flushPendingEdit())) return false;
+    if (hasPendingEdit() && !(await flushPendingEdit({ retryFailed: false }))) return false;
     if (!applyWorkspace(snapshot, { seq, preserveEditorFocus: !fromSearch })) return false;
     if (!fromSearch && state.searchOpen && state.searchOptions.scope === "currentTab") {
       runSearch();
@@ -1111,6 +1124,7 @@ export async function handleReloadTabFromDisk(tabId) {
     }
     const resetHistory = snapshot.activeTabId === tabId;
     if (!applyWorkspace(snapshot, { seq, preserveEditorFocus: true, resetHistory })) return;
+    editBuffer.clearTab(tabId);
     if (!resetHistory) deleteEditorTabState(tabId);
     clearExternalChange(tabId);
     renderExternalChangeBanner();
@@ -1391,7 +1405,8 @@ async function handleCloseTab(tabId, { skipFocus = false } = {}) {
       seq = ++workspaceMutationSeq;
       res = await invoke("close_tab", { tabId, force: choice === "discard" });
     }
-    if (!res.closed) return false;
+    if (!res.closed || res.workspace.tabs.some(tab => tab.id === tabId)) return false;
+    editBuffer.clearTab(tabId);
     tabRevisions.delete(tabId);
     deleteEditorTabState(tabId);
     clearExternalChange(tabId);
