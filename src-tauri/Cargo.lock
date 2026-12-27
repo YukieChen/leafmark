@@ -1761,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "leafmark"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "ammonia",
  "dirs 6.0.0",
