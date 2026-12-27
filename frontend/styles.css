@@ -55,6 +55,8 @@
   --editor-line-height: 1.65;
   --preview-font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif;
   --preview-font-size: 15px;
+  --preview-line-height: 1.7;
+  --preview-paragraph-spacing: 0.7em;
   --scrollbar-track: transparent;
   --scrollbar-thumb: rgba(100, 116, 139, 0.38);
   --scrollbar-thumb-hover: rgba(71, 85, 105, 0.58);
@@ -1437,7 +1439,7 @@ body:not(.focus-mode) #btn-exit-focus {
   max-width: 860px;
   margin: 0 auto;
   font-family: var(--preview-font-family);
-  line-height: 1.7;
+  line-height: var(--preview-line-height, 1.7);
   font-size: var(--preview-font-size);
   word-wrap: break-word;
 }
@@ -1467,7 +1469,7 @@ body:not(.focus-mode) #btn-exit-focus {
 }
 
 .markdown-body p {
-  margin: 0.7em 0;
+  margin: var(--preview-paragraph-spacing, 0.7em) 0;
 }
 
 .markdown-body a {
@@ -2223,12 +2225,60 @@ body:not(.focus-mode) #btn-exit-focus {
 /* Display Settings Modal */
 .display-modal-card {
   width: min(520px, 94vw);
+  max-height: 86vh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
+.about-modal-card {
+  width: min(420px, 92vw);
+}
+
+.about-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0 18px;
+}
+
+.about-app-name {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.about-description {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.about-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 13px;
+}
+
+.about-meta-label {
+  color: var(--text-muted);
+}
+
+.about-meta-value {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
 .display-form {
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;

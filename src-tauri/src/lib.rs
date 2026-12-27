@@ -373,6 +373,11 @@ fn lock_display_prefs<'a>(
 }
 
 #[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
 fn get_display_prefs(state: State<'_, AppState>) -> Result<DisplayPrefsResponse, String> {
     let store = lock_display_prefs(&state)?;
     Ok(store.get())
@@ -1790,9 +1795,21 @@ pub fn run() {
             export_markdown_html,
             get_display_prefs,
             save_display_prefs,
+            get_app_version,
             save_recovery_snapshot,
             consume_recovered_count,
         ])
         .run(tauri::generate_context!())
         .expect("error while running leafmark");
+}
+
+#[cfg(test)]
+mod app_version_tests {
+    use super::get_app_version;
+
+    #[test]
+    fn get_app_version_matches_cargo_pkg_version() {
+        assert_eq!(get_app_version(), env!("CARGO_PKG_VERSION"));
+        assert!(!get_app_version().trim().is_empty());
+    }
 }

@@ -6,6 +6,7 @@ let hooks = {
   onThemeChange: () => {},
   closeDisplayModal: () => {},
   closeExportModal: () => {},
+  closeAboutModal: () => {},
   focusEditor: () => {},
 };
 
@@ -260,13 +261,16 @@ export function renderInstalledThemes() {
       delBtn.setAttribute("aria-label", deleteLabel);
       delBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
+        const seq = themeModalSeq;
         try {
           const res = await invoke("delete_theme", { themeId: theme.id });
+          if (!isCurrentThemeModal(seq)) return;
           state.themes = res.themes;
           applyLeafmarkTheme(res.activeTheme);
           renderInstalledThemes();
           setThemeStatus(t("theme.deleted", { label: theme.label }));
         } catch (err) {
+          if (!isCurrentThemeModal(seq)) return;
           setThemeStatus(t("theme.deleteFailed", { err }), true);
         }
       });
@@ -274,12 +278,15 @@ export function renderInstalledThemes() {
     }
 
     card.addEventListener("click", async () => {
+      const seq = themeModalSeq;
       try {
         const applied = await invoke("set_active_theme", { themeId: theme.id });
+        if (!isCurrentThemeModal(seq)) return;
         applyLeafmarkTheme(applied);
         renderInstalledThemes();
         setThemeStatus(t("theme.applied", { label: applied.label }));
       } catch (err) {
+        if (!isCurrentThemeModal(seq)) return;
         setThemeStatus(t("theme.applyFailed", { err }), true);
       }
     });
@@ -288,37 +295,47 @@ export function renderInstalledThemes() {
   }
 }
 
+let themeModalSeq = 0;
+
+function isCurrentThemeModal(seq) {
+  return seq === themeModalSeq && state.themeModalOpen;
+}
+
 export async function openThemeModal() {
-  if (state.exportModalOpen) {
-    hooks.closeExportModal();
-  }
+  if (state.modalOpen || state.gotoLineOpen) return;
+  const seq = ++themeModalSeq;
+  hooks.closeExportModal();
   if (state.displayModalOpen) {
     hooks.closeDisplayModal();
+  }
+  if (state.aboutModalOpen) {
+    hooks.closeAboutModal();
   }
   state.themeModalOpen = true;
   setThemeStatus("");
   dom.themeModalBackdrop.classList.remove("hidden");
-  try {
-    state.themes = await invoke("list_themes");
-  } catch {
-    // keep existing list
-  }
+  const themes = await invoke("list_themes").catch(() => null);
+  if (!isCurrentThemeModal(seq)) return;
+  if (Array.isArray(themes)) state.themes = themes;
   renderInstalledThemes();
   dom.btnImportThemeFile.focus();
 }
 
 export function closeThemeModal() {
+  ++themeModalSeq;
   state.themeModalOpen = false;
   dom.themeModalBackdrop.classList.add("hidden");
   hooks.focusEditor();
 }
 
 export async function handleImportThemeFile() {
+  const seq = themeModalSeq;
   try {
     const path = await invoke("pick_theme_file");
-    if (!path) return;
+    if (!isCurrentThemeModal(seq) || !path) return;
     setThemeStatus(t("theme.importing"));
     const res = await invoke("import_theme_file", { path });
+    if (!isCurrentThemeModal(seq)) return;
     state.themes = res.themes;
     applyLeafmarkTheme(res.activeTheme);
     renderInstalledThemes();
@@ -326,6 +343,7 @@ export async function handleImportThemeFile() {
       t("theme.importedOk", { count: res.installed.length, label: res.activeTheme.label })
     );
   } catch (err) {
+    if (!isCurrentThemeModal(seq)) return;
     setThemeStatus(t("theme.importFailed", { err }), true);
   }
 }

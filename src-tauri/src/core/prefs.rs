@@ -16,6 +16,13 @@ pub const MIN_ZOOM: u16 = 70;
 pub const MAX_ZOOM: u16 = 220;
 pub const MIN_FONT_SIZE_PX: u16 = 11;
 pub const MAX_FONT_SIZE_PX: u16 = 28;
+pub const MIN_LINE_HEIGHT: f64 = 1.1;
+pub const MAX_LINE_HEIGHT: f64 = 2.5;
+pub const DEFAULT_EDITOR_LINE_HEIGHT: f64 = 1.65;
+pub const DEFAULT_PREVIEW_LINE_HEIGHT: f64 = 1.7;
+pub const MIN_PARAGRAPH_SPACING_EM: f64 = 0.2;
+pub const MAX_PARAGRAPH_SPACING_EM: f64 = 2.5;
+pub const DEFAULT_PREVIEW_PARAGRAPH_SPACING_EM: f64 = 0.7;
 pub const MIN_WINDOW_WIDTH: u32 = 640;
 pub const MIN_WINDOW_HEIGHT: u32 = 420;
 pub const MAX_WINDOW_SIZE: u32 = 16384;
@@ -35,8 +42,11 @@ const DISPLAY_PREF_KEYS: &[&str] = &[
     "zoom",
     "editorFont",
     "editorFontSizePx",
+    "editorLineHeight",
     "previewFont",
     "previewFontSizePx",
+    "previewLineHeight",
+    "previewParagraphSpacingEm",
 ];
 
 fn default_language() -> String {
@@ -88,6 +98,48 @@ fn default_preview_font_size_px() -> u16 {
     15
 }
 
+fn default_editor_line_height() -> f64 {
+    DEFAULT_EDITOR_LINE_HEIGHT
+}
+
+fn default_preview_line_height() -> f64 {
+    DEFAULT_PREVIEW_LINE_HEIGHT
+}
+
+fn default_preview_paragraph_spacing_em() -> f64 {
+    DEFAULT_PREVIEW_PARAGRAPH_SPACING_EM
+}
+
+fn deserialize_f64_or_default<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    fallback: f64,
+) -> Result<f64, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback))
+}
+
+fn editor_line_height<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    deserialize_f64_or_default(d, DEFAULT_EDITOR_LINE_HEIGHT)
+}
+
+fn preview_line_height<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    deserialize_f64_or_default(d, DEFAULT_PREVIEW_LINE_HEIGHT)
+}
+
+fn preview_paragraph_spacing_em<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    deserialize_f64_or_default(d, DEFAULT_PREVIEW_PARAGRAPH_SPACING_EM)
+}
+
+fn clamp_finite(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
 /// Sanitizes a font preference string by reusing `export::validate_css_font_family`.
 /// Empty strings or `"system"` return `"system"`; valid values return trimmed text;
 /// invalid values fall back to `"system"`.
@@ -99,7 +151,7 @@ pub fn sanitize_font_name(raw: &str) -> String {
     validate_css_font_family(trimmed).unwrap_or_else(|_| default_font())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DisplayPrefs {
     #[serde(default = "default_language")]
@@ -120,8 +172,17 @@ pub struct DisplayPrefs {
     pub zoom: u16,
     pub editor_font: String,
     pub editor_font_size_px: u16,
+    #[serde(default = "default_editor_line_height", deserialize_with = "editor_line_height")]
+    pub editor_line_height: f64,
     pub preview_font: String,
     pub preview_font_size_px: u16,
+    #[serde(default = "default_preview_line_height", deserialize_with = "preview_line_height")]
+    pub preview_line_height: f64,
+    #[serde(
+        default = "default_preview_paragraph_spacing_em",
+        deserialize_with = "preview_paragraph_spacing_em"
+    )]
+    pub preview_paragraph_spacing_em: f64,
 }
 
 impl Default for DisplayPrefs {
@@ -139,8 +200,11 @@ impl Default for DisplayPrefs {
             zoom: default_zoom(),
             editor_font: default_font(),
             editor_font_size_px: default_editor_font_size_px(),
+            editor_line_height: default_editor_line_height(),
             preview_font: default_font(),
             preview_font_size_px: default_preview_font_size_px(),
+            preview_line_height: default_preview_line_height(),
+            preview_paragraph_spacing_em: default_preview_paragraph_spacing_em(),
         }
     }
 }
@@ -153,10 +217,28 @@ impl DisplayPrefs {
         self.editor_font_size_px = self
             .editor_font_size_px
             .clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+        self.editor_line_height = clamp_finite(
+            self.editor_line_height,
+            MIN_LINE_HEIGHT,
+            MAX_LINE_HEIGHT,
+            DEFAULT_EDITOR_LINE_HEIGHT,
+        );
         self.preview_font = sanitize_font_name(&self.preview_font);
         self.preview_font_size_px = self
             .preview_font_size_px
             .clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+        self.preview_line_height = clamp_finite(
+            self.preview_line_height,
+            MIN_LINE_HEIGHT,
+            MAX_LINE_HEIGHT,
+            DEFAULT_PREVIEW_LINE_HEIGHT,
+        );
+        self.preview_paragraph_spacing_em = clamp_finite(
+            self.preview_paragraph_spacing_em,
+            MIN_PARAGRAPH_SPACING_EM,
+            MAX_PARAGRAPH_SPACING_EM,
+            DEFAULT_PREVIEW_PARAGRAPH_SPACING_EM,
+        );
         self
     }
 }
@@ -287,7 +369,7 @@ struct PrefsFile {
     session: Option<SessionState>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayPrefsResponse {
     pub exists: bool,
@@ -565,6 +647,30 @@ mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn invalid_spacing_fields_do_not_discard_other_preferences() {
+        let dir = TestDir::new("invalid-spacing");
+        let path = dir.path.join(PREFERENCES_FILE);
+        for invalid in ["null", r#""""#, r#""2""#, "true", "[]", "{}"] {
+            let raw = format!(
+                r#"{{
+                    "editorLineHeight":{invalid}, "previewLineHeight":{invalid},
+                    "previewParagraphSpacingEm":{invalid}, "zoom":130,
+                    "recentFiles":["draft.md"],
+                    "window":{{"x":1,"y":2,"width":1000,"height":720}},
+                    "session":{{"openFiles":["draft.md"],"activeFile":"draft.md"}}
+                }}"#
+            );
+            fs::write(&path, raw).unwrap();
+            let store = DisplayPrefsStore::load_in_dir(dir.path.clone());
+            assert!(!store.corrupt, "invalid spacing: {invalid}");
+            assert_eq!(store.prefs, DisplayPrefs { zoom: 130, ..Default::default() });
+            assert_eq!(store.recent_files, ["draft.md"]);
+            assert_eq!(store.window.unwrap().width, 1000);
+            assert_eq!(store.session.unwrap().active_file.as_deref(), Some("draft.md"));
         }
     }
 
@@ -1231,5 +1337,60 @@ mod tests {
         let reloaded_legacy = DisplayPrefsStore::load_in_dir(dir.path.clone());
         assert!(reloaded_legacy.get().exists);
         assert!(reloaded_legacy.get().prefs.show_toolbar);
+    }
+
+    #[test]
+    fn spacing_prefs_defaults_clamp_non_finite_and_legacy_json() {
+        let defaults = DisplayPrefs::default();
+        assert!((defaults.editor_line_height - 1.65).abs() < f64::EPSILON);
+        assert!((defaults.preview_line_height - 1.7).abs() < f64::EPSILON);
+        assert!((defaults.preview_paragraph_spacing_em - 0.7).abs() < f64::EPSILON);
+
+        let clamped_low = DisplayPrefs {
+            editor_line_height: 0.2,
+            preview_line_height: -3.0,
+            preview_paragraph_spacing_em: 0.0,
+            ..DisplayPrefs::default()
+        }
+        .sanitize();
+        assert!((clamped_low.editor_line_height - 1.1).abs() < f64::EPSILON);
+        assert!((clamped_low.preview_line_height - 1.1).abs() < f64::EPSILON);
+        assert!((clamped_low.preview_paragraph_spacing_em - 0.2).abs() < f64::EPSILON);
+
+        let clamped_high = DisplayPrefs {
+            editor_line_height: 9.9,
+            preview_line_height: 5.0,
+            preview_paragraph_spacing_em: 10.0,
+            ..DisplayPrefs::default()
+        }
+        .sanitize();
+        assert!((clamped_high.editor_line_height - 2.5).abs() < f64::EPSILON);
+        assert!((clamped_high.preview_line_height - 2.5).abs() < f64::EPSILON);
+        assert!((clamped_high.preview_paragraph_spacing_em - 2.5).abs() < f64::EPSILON);
+
+        let non_finite = DisplayPrefs {
+            editor_line_height: f64::NAN,
+            preview_line_height: f64::INFINITY,
+            preview_paragraph_spacing_em: f64::NEG_INFINITY,
+            ..DisplayPrefs::default()
+        }
+        .sanitize();
+        assert!((non_finite.editor_line_height - 1.65).abs() < f64::EPSILON);
+        assert!((non_finite.preview_line_height - 1.7).abs() < f64::EPSILON);
+        assert!((non_finite.preview_paragraph_spacing_em - 0.7).abs() < f64::EPSILON);
+
+        let legacy: DisplayPrefs = serde_json::from_str(r#"{"wordWrap":true,"zoom":100}"#).unwrap();
+        assert!((legacy.editor_line_height - 1.65).abs() < f64::EPSILON);
+        assert!((legacy.preview_line_height - 1.7).abs() < f64::EPSILON);
+        assert!((legacy.preview_paragraph_spacing_em - 0.7).abs() < f64::EPSILON);
+
+        let dir = TestDir::new("spacing-roundtrip");
+        let prefs_path = dir.path.join(PREFERENCES_FILE);
+        fs::write(&prefs_path, br#"{"editorLineHeight":2.0}"#).unwrap();
+        let loaded = DisplayPrefsStore::load_in_dir(dir.path.clone());
+        assert!(loaded.get().exists);
+        assert!((loaded.get().prefs.editor_line_height - 2.0).abs() < f64::EPSILON);
+        assert!((loaded.get().prefs.preview_line_height - 1.7).abs() < f64::EPSILON);
+        assert!((loaded.get().prefs.preview_paragraph_spacing_em - 0.7).abs() < f64::EPSILON);
     }
 }

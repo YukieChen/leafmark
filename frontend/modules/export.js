@@ -14,8 +14,10 @@ import {
 
 let hooks = {
   flushPendingEdit: async () => {},
+  closeGotoLineDialog: () => {},
   closeDisplayModal: () => {},
   closeThemeModal: () => {},
+  closeAboutModal: () => {},
   focusEditor: () => {},
 };
 
@@ -139,7 +141,7 @@ export function applyExportPreview(style) {
   dom.epCode.style.color = codeText;
 }
 
-export function populateExportStyleSelect() {
+export function populateExportStyleSelect({ preserveDraft = false } = {}) {
   dom.exportStyleSelect.innerHTML = "";
   for (const s of state.exportStyles) {
     const opt = document.createElement("option");
@@ -155,31 +157,51 @@ export function populateExportStyleSelect() {
   // Default presets can be edited/overwritten, only deletion is protected.
   dom.btnExportEditStyle.disabled = !selected;
   dom.btnExportDeleteStyle.disabled = !selected || Boolean(selected.isDefaultPreset);
-  applyExportPreview(selected);
+  applyExportPreview(preserveDraft ? readStyleFromForm() : selected);
 }
 
-export async function loadExportStyles() {
-  const snap = await invoke("list_export_styles");
-  applyExportSnapshot(snap);
+function fetchExportStyles() {
+  return invoke("list_export_styles");
+}
+
+let exportDraftSeq = 0;
+
+function captureExportModal() {
+  const seq = exportModalOpenSeq;
+  const format = state.exportFormat;
+  const draftSeq = exportDraftSeq;
+  const editingStyleId = state.editingExportStyleId;
+  const current = () => state.exportModalOpen && seq === exportModalOpenSeq &&
+    format === state.exportFormat && draftSeq === exportDraftSeq &&
+    editingStyleId === state.editingExportStyleId;
+  return {
+    current,
+    status(message, isError = false) {
+      if (current()) setExportStatus(message, isError);
+    },
+  };
 }
 
 export async function handleReloadExportStyles() {
+  const modal = captureExportModal();
   try {
     const snap = await invoke("reload_export_styles");
+    if (!modal.current()) return;
     applyExportSnapshot(snap);
     closeExportEditorPanel();
     setExportStatus(t("export.rescanned", { count: state.exportStyles.length }));
   } catch (err) {
-    setExportStatus(t("export.rescanFailed", { err }), true);
+    modal.status(t("export.rescanFailed", { err }), true);
   }
 }
 
 export async function handleOpenExportStylesDir() {
+  const modal = captureExportModal();
   try {
     const dir = await invoke("open_export_styles_dir");
-    setExportStatus(t("export.dirOpened", { dir }));
+    modal.status(t("export.dirOpened", { dir }));
   } catch (err) {
-    setExportStatus(t("export.openDirFailed", { err }), true);
+    modal.status(t("export.openDirFailed", { err }), true);
   }
 }
 
@@ -257,6 +279,8 @@ function fillStyleForm(style) {
 }
 
 export function openExportEditorPanel(style, isNew) {
+  if (suspendedExportDraft?.forQuit) return;
+  ++exportDraftSeq;
   state.editingExportStyleId = isNew ? "" : style.id;
   dom.exportEditorTitle.textContent = isNew
     ? t("export.editorTitleNew")
@@ -277,50 +301,147 @@ export function openExportEditorPanel(style, isNew) {
 }
 
 export function closeExportEditorPanel() {
+  if (suspendedExportDraft?.forQuit) return;
+  ++exportDraftSeq;
   state.editingExportStyleId = null;
   dom.esId.readOnly = false;
   dom.exportEditorPanel.classList.add("hidden");
   applyExportPreview(getSelectedExportStyle());
 }
 
-function setActiveExportFormat(format) {
-  const buttons = {
-    html: dom.btnExportRunHtml,
-    docx: dom.btnExportRunDocx,
-    pdf: dom.btnExportRunPdf,
+const EXPORT_FORMAT_META = {
+  html: { titleKey: "export.titleHtml", buttonKey: "btnExportRunHtml", run: handleExportTabToHtml },
+  docx: { titleKey: "export.titleDocx", buttonKey: "btnExportRunDocx", run: handleExportTabToDocx },
+  pdf: { titleKey: "export.titlePdf", buttonKey: "btnExportRunPdf", run: handleExportTabToPdf },
+};
+
+let exportBusy = false;
+let exportModalOpenSeq = 0;
+let mountedExportSeq = null;
+let suspendedExportDraft = null;
+
+// Confirm can invalidate a pending opening without replacing the mounted dialog.
+function captureDocumentStatus() {
+  const seq = mountedExportSeq;
+  const format = state.exportFormat;
+  return (message, isError = false) => {
+    if (seq !== null && seq === mountedExportSeq && format === state.exportFormat) {
+      setExportStatus(message, isError);
+    }
   };
-  const active = format === "html" || format === "docx" ? format : "pdf";
-  for (const [name, button] of Object.entries(buttons)) {
-    button?.classList.toggle("primary", name === active);
-  }
-  return buttons[active];
 }
 
-export async function openExportModal(preferredFormat = "pdf") {
+function syncRunButtons() {
+  for (const [format, { buttonKey }] of Object.entries(EXPORT_FORMAT_META)) {
+    const button = dom[buttonKey];
+    if (button) button.disabled = exportBusy || format !== state.exportFormat;
+  }
+}
+
+export function normalizeExportFormat(format) {
+  return format === "html" || format === "docx" ? format : "pdf";
+}
+
+export function applyLockedExportFormat(format) {
+  const active = normalizeExportFormat(format);
+  state.exportFormat = active;
+  if (dom.exportModalTitle) {
+    dom.exportModalTitle.textContent = t(EXPORT_FORMAT_META[active].titleKey);
+  }
+  for (const [name, meta] of Object.entries(EXPORT_FORMAT_META)) {
+    const button = dom[meta.buttonKey];
+    const isActive = name === active;
+    button?.classList.toggle("primary", isActive);
+    button?.classList.toggle("hidden", !isActive);
+    button?.setAttribute?.("aria-hidden", String(!isActive));
+  }
+  syncRunButtons();
+  return dom[EXPORT_FORMAT_META[active].buttonKey];
+}
+
+function closeCompetingModals() {
+  if (state.gotoLineOpen) hooks.closeGotoLineDialog({ restoreFocus: false });
   if (state.themeModalOpen) {
     hooks.closeThemeModal();
   }
   if (state.displayModalOpen) {
     hooks.closeDisplayModal();
   }
-  if (!(await hooks.flushPendingEdit())) return;
+  if (state.aboutModalOpen) {
+    hooks.closeAboutModal();
+  }
+}
+
+export async function openExportModal(preferredFormat = "pdf") {
+  if (state.modalOpen || state.gotoLineOpen || suspendedExportDraft?.forQuit) return;
+  suspendedExportDraft = null;
+  const seq = ++exportModalOpenSeq;
+  closeCompetingModals();
+  const flushed = await hooks.flushPendingEdit();
+  if (seq !== exportModalOpenSeq || !flushed) return;
   if (state.workspace.activeTabId == null) {
     setStatusMessage(t("export.openTabFirst"), true);
     return;
   }
-  setExportStatus("");
-  closeExportEditorPanel();
   try {
-    await loadExportStyles();
+    const snapshot = await fetchExportStyles();
+    if (seq !== exportModalOpenSeq) return;
+    applyExportSnapshot(snapshot);
+    setExportStatus("");
   } catch (err) {
+    if (seq !== exportModalOpenSeq) return;
     setExportStatus(t("export.loadFailed", { err }), true);
   }
+  closeExportEditorPanel();
+  mountedExportSeq = seq;
   state.exportModalOpen = true;
   dom.exportModalBackdrop.classList.remove("hidden");
-  setActiveExportFormat(preferredFormat)?.focus();
+  applyLockedExportFormat(preferredFormat)?.focus();
+}
+
+export function suspendExportDraft({ forQuit = false } = {}) {
+  if (!state.exportModalOpen || state.editingExportStyleId === null) return null;
+  // Invalidate pending openings, but settle the mounted form by owner identity.
+  ++exportModalOpenSeq;
+  const owner = { forQuit };
+  suspendedExportDraft = owner;
+  const format = state.exportFormat;
+  const focused = document.activeElement;
+  // Keep the form mounted: even blank and partially typed values must survive.
+  state.exportModalOpen = false;
+  dom.exportModalBackdrop.classList.add("hidden");
+  return {
+    resume() {
+      if (suspendedExportDraft !== owner) return;
+      suspendedExportDraft = null;
+      closeCompetingModals();
+      state.exportModalOpen = true;
+      dom.exportModalBackdrop.classList.remove("hidden");
+      applyLockedExportFormat(format);
+      applyExportPreview(readStyleFromForm());
+      if (focused?.isConnected && focused !== document.body && !focused.disabled) {
+        focused.focus();
+      } else {
+        dom.esName.focus();
+      }
+    },
+    discard() {
+      if (suspendedExportDraft !== owner) return;
+      suspendedExportDraft = null;
+      closeExportModal();
+    },
+  };
 }
 
 export function closeExportModal() {
+  ++exportModalOpenSeq;
+  if (suspendedExportDraft?.forQuit) return;
+  suspendedExportDraft = null;
+  mountedExportSeq = null;
+  if (!state.exportModalOpen) {
+    if (state.editingExportStyleId !== null) closeExportEditorPanel();
+    return;
+  }
   state.exportModalOpen = false;
   closeExportEditorPanel();
   dom.exportModalBackdrop.classList.add("hidden");
@@ -328,6 +449,7 @@ export function closeExportModal() {
 }
 
 export async function handleSaveExportStyle({ forceNew = false } = {}) {
+  const modal = captureExportModal();
   const targetId = forceNew ? dom.esId.value.trim() : (state.editingExportStyleId || "");
   const draft = readStyleFromForm(targetId);
   if (!draft.name) {
@@ -361,6 +483,7 @@ export async function handleSaveExportStyle({ forceNew = false } = {}) {
       style: draft,
       allowOverwrite: !forceNew,
     });
+    if (!modal.current()) return;
     const prevIds = new Set(state.exportStyles.map((s) => s.id));
     applyExportSnapshot(snap);
     const savedId =
@@ -369,27 +492,30 @@ export async function handleSaveExportStyle({ forceNew = false } = {}) {
       state.activeExportStyleId;
     if (savedId) {
       await invoke("set_active_export_style", { styleId: savedId });
+      if (!modal.current()) return;
       state.activeExportStyleId = savedId;
     }
     closeExportEditorPanel();
     populateExportStyleSelect();
     setExportStatus(t("export.savedProfile", { id: savedId }));
   } catch (err) {
-    setExportStatus(t("export.saveFailed", { err }), true);
+    modal.status(t("export.saveFailed", { err }), true);
   }
 }
 
 export async function handleDeleteExportStyle() {
+  const modal = captureExportModal();
   const selected = getSelectedExportStyle();
   if (!selected || selected.isDefaultPreset) return;
   try {
     const snap = await invoke("delete_export_style", { styleId: selected.id });
+    if (!modal.current()) return;
     applyExportSnapshot(snap);
     setExportStatus(
       t("export.deletedProfile", { file: selected.fileName || `${selected.id}.json` })
     );
   } catch (err) {
-    setExportStatus(t("export.deleteFailed", { err }), true);
+    modal.status(t("export.deleteFailed", { err }), true);
   }
 }
 
@@ -404,11 +530,12 @@ async function mermaidAssets(tabId, format, styleId) {
 }
 
 export async function handlePrintDocument(styleId = null) {
+  const modal = state.exportModalOpen ? captureExportModal() : null;
   if (!(await hooks.flushPendingEdit())) return;
   if (state.workspace.activeTab?.readOnly) {
     const msg = t("largeFile.readOnlyNoPrint");
-    if (state.exportModalOpen) {
-      setExportStatus(msg, true);
+    if (modal) {
+      modal.status(msg, true);
     } else {
       setStatusMessage(msg, true);
     }
@@ -433,14 +560,14 @@ export async function handlePrintDocument(styleId = null) {
     }
     styleEl.textContent = `@media print {\n${doc.css}\n}`;
     dom.printSheet.innerHTML = doc.html;
-    if (state.exportModalOpen) {
+    if (modal?.current()) {
       closeExportModal();
     }
     window.print();
   } catch (err) {
     const msg = t("export.printPrepFailed", { err });
-    if (state.exportModalOpen) {
-      setExportStatus(msg, true);
+    if (modal) {
+      modal.status(msg, true);
     } else {
       setStatusMessage(msg, true);
     }
@@ -448,7 +575,7 @@ export async function handlePrintDocument(styleId = null) {
 }
 
 export async function handleExportTabToHtml() {
-  setActiveExportFormat("html");
+  const status = captureDocumentStatus();
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
@@ -458,25 +585,22 @@ export async function handleExportTabToHtml() {
       defaultName: activeTab.title || "document",
     });
     if (!outputPath) return;
-    setExportStatus(t("export.generatingHtml"));
-    if (dom.btnExportRunHtml) dom.btnExportRunHtml.disabled = true;
+    status(t("export.generatingHtml"));
     const savedPath = await invoke("export_markdown_html", {
       mermaidSvgs: await mermaidAssets(activeTab.id, "html", styleId),
       tabId: activeTab.id,
       styleId,
       outputPath,
     });
-    setExportStatus(t("export.htmlSaved", { path: savedPath }));
+    status(t("export.htmlSaved", { path: savedPath }));
     setStatusMessage(t("export.htmlSavedStatus", { path: savedPath }));
   } catch (err) {
-    setExportStatus(t("export.htmlFailed", { err: String(err) }), true);
-  } finally {
-    if (dom.btnExportRunHtml) dom.btnExportRunHtml.disabled = false;
+    status(t("export.htmlFailed", { err: String(err) }), true);
   }
 }
 
 export async function handleExportTabToDocx() {
-  setActiveExportFormat("docx");
+  const status = captureDocumentStatus();
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
@@ -486,25 +610,22 @@ export async function handleExportTabToDocx() {
       defaultName: activeTab.title || "document",
     });
     if (!outputPath) return;
-    setExportStatus(t("export.generatingDocx"));
-    if (dom.btnExportRunDocx) dom.btnExportRunDocx.disabled = true;
+    status(t("export.generatingDocx"));
     const savedPath = await invoke("export_tab_to_docx", {
       mermaidPngs: await mermaidAssets(activeTab.id, "docx", styleId),
       tabId: activeTab.id,
       styleId,
       outputPath,
     });
-    setExportStatus(t("export.docxSaved", { path: savedPath }));
+    status(t("export.docxSaved", { path: savedPath }));
     setStatusMessage(t("export.docxSavedStatus", { path: savedPath }));
   } catch (err) {
-    setExportStatus(t("export.docxFailed", { err: String(err) }), true);
-  } finally {
-    if (dom.btnExportRunDocx) dom.btnExportRunDocx.disabled = false;
+    status(t("export.docxFailed", { err: String(err) }), true);
   }
 }
 
 export async function handleExportTabToPdf() {
-  setActiveExportFormat("pdf");
+  const status = captureDocumentStatus();
   if (!(await hooks.flushPendingEdit())) return;
   const activeTab = state.workspace.activeTab;
   if (!activeTab) return;
@@ -514,25 +635,22 @@ export async function handleExportTabToPdf() {
       defaultName: activeTab.title || "document",
     });
     if (!outputPath) return;
-    setExportStatus(t("export.generatingPdf"));
-    dom.btnExportRunPdf.disabled = true;
+    status(t("export.generatingPdf"));
     const savedPath = await invoke("export_tab_to_pdf", {
       mermaidSvgs: await mermaidAssets(activeTab.id, "pdf", styleId),
       tabId: activeTab.id,
       styleId,
       outputPath,
     });
-    setExportStatus(t("export.pdfSaved", { path: savedPath }));
+    status(t("export.pdfSaved", { path: savedPath }));
     setStatusMessage(t("export.pdfSavedStatus", { path: savedPath }));
   } catch (err) {
     const msg = String(err);
     if (msg.includes("BROWSER_NOT_FOUND")) {
-      setExportStatus(t("export.browserNotFound"), true);
+      status(t("export.browserNotFound"), true);
     } else {
-      setExportStatus(t("export.pdfFailed", { err: msg }), true);
+      status(t("export.pdfFailed", { err: msg }), true);
     }
-  } finally {
-    dom.btnExportRunPdf.disabled = false;
   }
 }
 
@@ -565,11 +683,12 @@ export function bindExportEvents() {
     const styleId = dom.exportStyleSelect.value;
     state.activeExportStyleId = styleId;
     closeExportEditorPanel();
+    const modal = captureExportModal();
     populateExportStyleSelect();
     try {
       await invoke("set_active_export_style", { styleId });
     } catch (err) {
-      setExportStatus(t("export.switchFailed", { err }), true);
+      modal.status(t("export.switchFailed", { err }), true);
     }
   });
   dom.btnExportNewStyle.addEventListener("click", () => {
@@ -604,9 +723,19 @@ export function bindExportEvents() {
   dom.btnExportPrintWithStyle.addEventListener("click", () =>
     handlePrintDocument(state.activeExportStyleId)
   );
-  dom.btnExportRunHtml?.addEventListener("click", handleExportTabToHtml);
-  dom.btnExportRunDocx?.addEventListener("click", handleExportTabToDocx);
-  dom.btnExportRunPdf.addEventListener("click", handleExportTabToPdf);
+  for (const [format, { buttonKey, run }] of Object.entries(EXPORT_FORMAT_META)) {
+    dom[buttonKey]?.addEventListener("click", async () => {
+      if (!state.exportModalOpen || state.exportFormat !== format || exportBusy || dom[buttonKey].disabled) return;
+      exportBusy = true;
+      syncRunButtons();
+      try {
+        await run();
+      } finally {
+        exportBusy = false;
+        syncRunButtons();
+      }
+    });
+  }
   for (const el of [
     dom.esH1Size,
     dom.esH1Color,

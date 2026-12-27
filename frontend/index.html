@@ -63,7 +63,7 @@
           <button id="mi-focus-mode" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" aria-keyshortcuts="F11"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.focusMode">Focus Mode</span><span class="menu-shortcut">F11</span></button>
           <div class="menu-sep" role="separator"></div>
           <button id="mi-outline" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.outline">Outline Sidebar</span><span class="menu-shortcut"></span></button>
-          <button id="mi-folder-sidebar" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.view.folderSidebar">Folder Sidebar</span></button>
+          <button id="mi-folder-sidebar" class="menu-item" type="button" role="menuitemcheckbox" aria-checked="false" aria-keyshortcuts="Control+Shift+E"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.view.folderSidebar">Folder Sidebar</span><span class="menu-shortcut">Ctrl+Shift+E</span></button>
           <button id="mi-quick-open" class="menu-item" type="button" role="menuitem"><span class="menu-check"></span><span class="menu-label" data-i18n="menu.view.quickOpen">Quick Open…</span><span class="menu-shortcut">Ctrl+E</span></button>
           <button id="mi-show-toolbar" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.showToolbar">Show Toolbar</span><span class="menu-shortcut"></span></button>
           <button id="mi-word-wrap" class="menu-item checked" type="button" role="menuitemcheckbox" aria-checked="true"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.view.wordWrap">Word Wrap</span><span class="menu-shortcut"></span></button>
@@ -92,6 +92,13 @@
               <button class="menu-item" type="button" role="menuitemradio" aria-checked="false" data-lang="ja"><span class="menu-check" aria-hidden="true"></span><span class="menu-label">日本語</span></button>
             </div>
           </div>
+        </div>
+      </div>
+
+      <div class="menubar-item">
+        <button id="menu-help-btn" class="menubar-trigger" type="button" data-menu="help" role="menuitem" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.help">Help</button>
+        <div id="menu-help" class="menubar-dropdown hidden" data-menu="help" role="menu" aria-label="Help" data-i18n-aria-label="menu.help">
+          <button id="mi-about" class="menu-item" type="button" role="menuitem"><span class="menu-check" aria-hidden="true"></span><span class="menu-label" data-i18n="menu.help.about">About leafmark…</span><span class="menu-shortcut"></span></button>
         </div>
       </div>
     </nav>
@@ -526,12 +533,24 @@
           <input id="ds-editor-size" class="display-num-input" type="number" min="11" max="28" step="1" />
         </div>
         <div class="display-form-row">
+          <label for="ds-editor-line-height" data-i18n="display.editorLineHeight">Editor Line Height</label>
+          <input id="ds-editor-line-height" class="display-num-input" type="number" min="1.1" max="2.5" step="0.05" />
+        </div>
+        <div class="display-form-row">
           <label for="ds-preview-font" data-i18n="display.previewFont">Preview Font</label>
           <input id="ds-preview-font" class="search-field display-font-field" type="text" list="dl-preview-fonts" spellcheck="false" />
         </div>
         <div class="display-form-row">
           <label for="ds-preview-size" data-i18n="display.previewSize">Preview Base Size (px)</label>
           <input id="ds-preview-size" class="display-num-input" type="number" min="11" max="28" step="1" />
+        </div>
+        <div class="display-form-row">
+          <label for="ds-preview-line-height" data-i18n="display.previewLineHeight">Preview Line Height</label>
+          <input id="ds-preview-line-height" class="display-num-input" type="number" min="1.1" max="2.5" step="0.05" />
+        </div>
+        <div class="display-form-row">
+          <label for="ds-preview-paragraph-spacing" data-i18n="display.previewParagraphSpacing">Preview Paragraph Spacing (em)</label>
+          <input id="ds-preview-paragraph-spacing" class="display-num-input" type="number" min="0.2" max="2.5" step="0.1" />
         </div>
         <div class="display-form-row">
           <label for="ds-zoom-percent" data-i18n="display.zoomPercent">Zoom Level (%)</label>
@@ -590,6 +609,34 @@
     <option value='"Noto Sans TC", "Microsoft JhengHei", sans-serif'></option>
     <option value='"PMingLiU", "Noto Serif TC", serif'></option>
   </datalist>
+
+  <!-- About leafmark Modal -->
+  <div id="about-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="about-modal-title">
+    <div class="modal-card about-modal-card">
+      <div class="theme-modal-header">
+        <h3 id="about-modal-title" class="modal-title" data-i18n="about.title">About leafmark</h3>
+        <button id="btn-close-about-modal" class="mini-btn close-x" type="button" title="Close (Esc)" data-i18n-title="about.closeTitle" aria-label="Close About Dialog" data-i18n-aria-label="about.closeAria">×</button>
+      </div>
+      <div class="about-body">
+        <p class="about-app-name">leafmark</p>
+        <p class="about-description" data-i18n="about.description">Lightweight cross-platform multi-tab Markdown editor.</p>
+        <div class="about-meta-row">
+          <span class="about-meta-label" data-i18n="about.versionLabel">Version</span>
+          <span id="about-version" class="about-meta-value"></span>
+        </div>
+        <div class="about-meta-row">
+          <span class="about-meta-label" data-i18n="about.licenseLabel">License</span>
+          <span class="about-meta-value" data-i18n="about.licenseValue">MIT License</span>
+        </div>
+      </div>
+      <div class="theme-modal-footer">
+        <div></div>
+        <div class="export-footer-right">
+          <button id="btn-about-close" class="action-btn primary" type="button" data-i18n="about.okBtn">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Unsaved Changes Modal Dialog -->
   <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
