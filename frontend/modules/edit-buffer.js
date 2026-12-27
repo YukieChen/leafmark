@@ -7,12 +7,13 @@ export function createEditBuffer(activeTabId) {
   let tail = null;
   let byTab = new Map();
   const pendingContent = new Map();
+  const failedTabs = new Set();
 
   const captureToken = (tabId = activeTabId()) => ({ tabId, generation, seq: local });
   const isTokenCurrent = token =>
     token.tabId === activeTabId() && token.generation === generation && token.seq === local;
   const hasInput = () => timer !== null || local > synced;
-  const hasAnyPending = () => hasInput() || tail !== null;
+  const hasAnyPending = () => hasInput() || tail !== null || failedTabs.size > 0;
 
   function cancelDebounce() {
     clearTimeout(timer);
@@ -30,15 +31,26 @@ export function createEditBuffer(activeTabId) {
     }, delay);
   }
 
+  function clearTab(tabId) {
+    byTab.delete(tabId);
+    pendingContent.delete(tabId);
+    failedTabs.delete(tabId);
+  }
+
+  function completeTabFlush(tabId, promise, ok) {
+    if (byTab.get(tabId) !== promise) return;
+    if (ok) return clearTab(tabId);
+    byTab.delete(tabId);
+    if (pendingContent.has(tabId)) failedTabs.add(tabId);
+  }
+
   function bindTab(tabId, promise, content) {
     byTab.set(tabId, promise);
-    pendingContent.set(tabId, content);
-    const clear = () => {
-      if (byTab.get(tabId) !== promise) return;
-      byTab.delete(tabId);
-      pendingContent.delete(tabId);
-    };
-    promise.then(clear, clear);
+    if (content !== undefined) pendingContent.set(tabId, content);
+    promise.then(
+      result => completeTabFlush(tabId, promise, result === true),
+      () => completeTabFlush(tabId, promise, false)
+    );
   }
 
   function trackFlush(tabId, promise, content) {
@@ -57,16 +69,19 @@ export function createEditBuffer(activeTabId) {
 
   return {
     captureToken, isTokenCurrent, markEdit, cancelDebounce, resetForTab,
-    hasInput, hasAnyPending, trackFlush, bindTab,
+    hasInput, hasAnyPending, trackFlush, bindTab, clearTab,
     // Each flush chains onto its predecessor, even across editor generations.
     captureFlushBarrier: () => tail,
     isLatestFlush: (tabId, promise) => byTab.get(tabId) === promise,
     getPendingContent: id => pendingContent.get(id),
-    hasPendingForTab: id => (id === activeTabId() && hasInput()) || byTab.has(id),
-    needsFlush: token => hasAnyPending() &&
+    getFailedTabs: () => Array.from(failedTabs, id => [id, pendingContent.get(id)]),
+    hasPendingForTab: id => (id === activeTabId() && hasInput()) || byTab.has(id) || failedTabs.has(id),
+    needsFlush: token => hasInput() &&
       (!token || (token.generation === generation && synced < token.seq)),
     acknowledge(token) {
-      if (token.generation === generation) synced = Math.max(synced, token.seq);
+      if (token.tabId === activeTabId() && token.generation === generation) {
+        synced = Math.max(synced, token.seq);
+      }
     },
     get debounceTimer() { return timer; },
     set debounceTimer(value) { timer = value; },

@@ -146,6 +146,7 @@ async function withTab(run) {
   } finally {
     editor.deleteEditorTabState(0);
     editor.deleteEditorTabState(1);
+    editor.deleteEditorTabState(2);
     delete globalThis.requestAnimationFrame;
     state.displayPrefs.wordWrap = true;
     state.displayPrefs.spellcheck = false;
@@ -533,7 +534,8 @@ async function withWorkspace(run) {
   const previousDom = { ...dom };
   const element = () => ({
     dataset: {}, classList: { add() {}, remove() {}, toggle(name, on) { this[name] = on; } },
-    setAttribute() {}, addEventListener() {}, appendChild() {}, querySelectorAll: () => [],
+    setAttribute() {}, addEventListener(name, fn) { this[name] = fn; },
+    children: [], appendChild(child) { this.children.push(child); }, querySelectorAll: () => [],
   });
   globalThis.document = { createElement: element };
   try {
@@ -544,6 +546,7 @@ async function withWorkspace(run) {
     const pending = run();
     if (pending) await pending;
   } finally {
+    for (const tab of state.workspace.tabs) editBuffer.clearTab(tab.id);
     Object.assign(dom, previousDom);
     Object.assign(state, before);
     delete globalThis.document;
@@ -577,6 +580,194 @@ function withCheckpoint(app, run) {
     }
   }));
 }
+
+function closeFirstTab() {
+  const button = dom.tabList.children[0].children.find(child => child.className === "tab-close");
+  return button.click({ stopPropagation() {} });
+}
+
+const removedApp = await import("../frontend/app.js?removed-tab");
+test("#111 only an accepted workspace removal discards a failed background tab", () =>
+  withCheckpoint(removedApp, async ({ b }) => {
+    await editBuffer.trackFlush(1, Promise.resolve(false), "unsynced B");
+    const a = state.workspace.activeTab;
+    const remaining = { activeTabId: a.id, activeTab: a, tabs: [a] };
+    removedApp.applyWorkspace({ ...remaining, stateVersion: 0 });
+    expect(editBuffer.getFailedTabs()).toEqual([[b.id, "unsynced B"]]);
+    removedApp.applyWorkspace({ ...remaining, stateVersion: 2 });
+    expect(editBuffer.hasAnyPending()).toBe(false);
+    expect(editBuffer.getPendingContent(b.id)).toBeUndefined();
+  }));
+
+const closeFailedApp = await import("../frontend/app.js?close-failed");
+test("#111 closing A after its write fails preserves B's failed edit", () =>
+  withCheckpoint(closeFailedApp, async ({ b, select, type }) => {
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    core.invoke = async (cmd, args) => {
+      if (cmd === "close_tab") {
+        started.resolve(args.tabId);
+        return reply.promise;
+      }
+      if (cmd === "update_tab_content") throw new Error("offline");
+      throw new Error(cmd);
+    };
+    const closing = closeFirstTab();
+    expect(await started.promise).toBe(0);
+    type("A");
+    select(b, 2);
+    await state.editFlushPromise;
+    type("B");
+    await state.editDebounceTimer();
+    expect(editBuffer.getFailedTabs()).toEqual([[0, "A"], [1, "B"]]);
+    reply.resolve({ closed: true, workspace: {
+      stateVersion: 3, activeTabId: 1, activeTab: b, tabs: [b],
+    } });
+    expect(await closing).toBe(true);
+    expect(editBuffer.getFailedTabs()).toEqual([[1, "B"]]);
+    expect(editBuffer.getPendingContent(0)).toBeUndefined();
+  }));
+
+const closeLateApp = await import("../frontend/app.js?close-late");
+test("#111 closing A before its write fails recovers late input without retrying A on save or quit", () =>
+  withCheckpoint(closeLateApp, async ({ b, type }) => {
+    state.preferredViewMode = "edit";
+    const closeStarted = Promise.withResolvers();
+    const closeReply = Promise.withResolvers();
+    const writeStarted = Promise.withResolvers();
+    const writeReply = Promise.withResolvers();
+    const draft = { id: 2, content: "", revision: 0, dirty: false, title: "Draft" };
+    const snapshot = stateVersion => ({
+      stateVersion, activeTabId: 2, activeTab: { ...draft }, tabs: [b, { ...draft }],
+    });
+    const updates = [];
+    const commands = [];
+    core.invoke = async (cmd, args) => {
+      commands.push(cmd);
+      switch (cmd) {
+        case "close_tab": closeStarted.resolve(args.tabId); return closeReply.promise;
+        case "new_tab": return snapshot(3);
+        case "render_markdown": return "";
+        case "update_tab_content":
+          updates.push(args);
+          if (args.tabId === 0) {
+            writeStarted.resolve();
+            return writeReply.promise;
+          }
+          Object.assign(draft, { content: args.content, revision: 1, dirty: true });
+          return { tabId: args.tabId, revision: 1, dirty: true };
+        case "save_all_tabs":
+          draft.dirty = false;
+          return { workspace: snapshot(4), saved: [{ tabId: 2 }], failed: [], needsSaveAs: [] };
+        case "get_workspace": return snapshot(4);
+        case "confirm_close_window": return;
+        default: throw new Error(cmd);
+      }
+    };
+    const closing = closeFirstTab();
+    expect(await closeStarted.promise).toBe(0);
+    type("late");
+    const flush = state.editDebounceTimer();
+    await writeStarted.promise;
+    closeReply.resolve({ closed: true, workspace: {
+      stateVersion: 2, activeTabId: 1, activeTab: b, tabs: [b],
+    } });
+    expect(await closing).toBe(true);
+    writeReply.reject(new Error("tab closed"));
+    await Promise.all([flush, state.editFlushPromise]);
+    expect(state.workspace.activeTab).toMatchObject({ id: 2, content: "late", dirty: true });
+    expect(editor.getEditorText()).toBe("late");
+    expect(editBuffer.getFailedTabs()).toEqual([]);
+    expect(editBuffer.hasAnyPending()).toBe(false);
+    await closeLateApp.handleSaveAll();
+    await events.get("leafmark://close-requested")();
+    expect(commands).toContain("save_all_tabs");
+    expect(commands).toContain("confirm_close_window");
+    expect(updates).toEqual([{ tabId: 0, content: "late" }, { tabId: 2, content: "late" }]);
+  }));
+
+const failedApp = await import("../frontend/app.js?failed-flush");
+test("#111 failed outgoing edit survives tab selection and blocks closing until retry succeeds", () =>
+  withCheckpoint(failedApp, async ({ a, b, type }) => {
+    const opening = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const snapshot = (tab, stateVersion) => ({
+      stateVersion, activeTabId: tab.id, activeTab: { ...tab }, tabs: [{ ...a }, { ...b }],
+    });
+    let tabA;
+    dom.tabList.appendChild = item => { if (item.dataset.tabId === "0") tabA = item; };
+    const updates = [];
+    const commands = [];
+    let offline = true;
+    core.invoke = async (cmd, args) => {
+      commands.push(cmd);
+      switch (cmd) {
+        case "new_tab": opening.resolve(); return reply.promise;
+        case "set_active_tab": return snapshot(a, 3);
+        case "get_workspace": return snapshot(b, 2);
+        case "confirm_close_window": return;
+        case "update_tab_content":
+          updates.push(args);
+          if (offline) throw new Error("offline");
+          Object.assign([a, b][args.tabId], { content: args.content, dirty: true, revision: 1 });
+          return { tabId: args.tabId, dirty: true, revision: 1 };
+        case "save_all_tabs":
+          return { workspace: snapshot(a, 4), failed: [], saved: [], needsSaveAs: [] };
+        default: throw new Error(cmd);
+      }
+    };
+    const creating = failedApp.handleNewTab();
+    await opening.promise;
+    type("unsynced A");
+    reply.resolve(snapshot(b, 2));
+    await creating;
+    await Promise.allSettled([state.editFlushPromise]);
+    expect(state.workspace.activeTabId).toBe(1);
+    const pending = [editBuffer.getPendingContent(0), editBuffer.hasAnyPending()];
+    const close = events.get("leafmark://close-requested");
+    await close();
+    expect(commands).not.toContain("confirm_close_window");
+    expect(pending).toEqual(["unsynced A", true]);
+    expect(updates).toHaveLength(2);
+    await failedApp.handleReloadTabFromDisk(1);
+    await failedApp.handleSaveAll();
+    expect(commands).not.toContain("reload_tab_from_disk");
+    expect(commands).not.toContain("save_all_tabs");
+    expect(await tabA.click()).toBe(true);
+    expect(editor.getEditorText()).toBe("unsynced A");
+    expect(state.workspace.activeTab).toMatchObject({ id: 0, dirty: true });
+    const attempts = updates.length;
+    await close();
+    expect(updates).toHaveLength(attempts + 1);
+    expect(commands).not.toContain("confirm_close_window");
+    offline = false;
+    await failedApp.handleSaveAll();
+    expect(commands).toContain("save_all_tabs");
+    expect(a).toMatchObject({ content: "unsynced A", dirty: true });
+    expect(state.workspace.activeTab.dirty).toBe(true);
+    expect(editBuffer.getPendingContent(0)).toBeUndefined();
+    expect(editBuffer.hasAnyPending()).toBe(false);
+  }));
+
+const batchApp = await import("../frontend/app.js?failed-batch");
+test("#111 a failing live edit does not starve another tab's retry", () =>
+  withCheckpoint(batchApp, async ({ b, select, type }) => {
+    const writes = [];
+    core.invoke = async (cmd, args) => {
+      if (cmd !== "update_tab_content") throw new Error(cmd);
+      writes.push(args);
+      if (writes.length === 1 || args.tabId === b.id) throw new Error("offline");
+      return { tabId: args.tabId, revision: 1, dirty: true };
+    };
+    type("A");
+    select(b, 2);
+    await state.editFlushPromise;
+    type("B");
+    await batchApp.handleSaveAll();
+    expect(editBuffer.getFailedTabs()).toEqual([[1, "B"]]);
+    expect(state.workspace.tabs[0].dirty).toBe(true);
+    expect(editor.getEditorText()).toBe("B");
+  }));
 
 const checkpointApp = await import("../frontend/app.js?checkpoint");
 test("#106 recovery waits for the outgoing tab's queued final edit", () =>
