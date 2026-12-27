@@ -640,16 +640,22 @@ export async function handleReplaceAll() {
     });
     dom.searchError.classList.add("hidden");
     dom.searchError.textContent = "";
-    if (!hooks.applyWorkspace(res.workspace, { seq })) return;
-    hooks.scheduleRecoverySnapshot?.(300);
-    if (res.totalReplacements === 0) {
+    const applied = hooks.applyWorkspace(res.workspace, { seq });
+    if (res.totalReplacements > 0) hooks.scheduleRecoverySnapshot?.(300);
+    if (Array.isArray(res.skippedTabs) && res.skippedTabs.length > 0) {
+      setStatusMessage(t("search.replaceAllSkipped", {
+        total: res.totalReplacements, skipped: res.skippedTabs.length,
+      }), true, 7000);
+    } else if (!applied) {
+      return;
+    } else if (res.totalReplacements === 0) {
       setStatusMessage(t("search.replaceAllNone"));
     } else {
       setStatusMessage(
         t("search.replaceAllDone", { tabs: res.affectedTabs, total: res.totalReplacements })
       );
     }
-    await runSearch();
+    if (applied) await runSearch();
   } catch (err) {
     dom.searchError.textContent = String(err);
     dom.searchError.classList.remove("hidden");

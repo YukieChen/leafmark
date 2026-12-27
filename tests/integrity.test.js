@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { DICTS, setLanguage, t } from "../frontend/i18n.js";
 import "../frontend/vendor/codemirror-bundle.js";
 
 globalThis.window = { __TAURI__: { core: { async invoke(cmd) { throw new Error(cmd); } } } };
@@ -49,13 +50,55 @@ async function withDocument(flushPendingEdit, invoke, run) {
     initExport({ flushPendingEdit });
     await run();
   } finally {
-    initSearch({ flushPendingEdit: async () => true });
+    initSearch({ flushPendingEdit: async () => true, applyWorkspace: () => {},
+      scheduleRecoverySnapshot: () => {} });
     initExport({ flushPendingEdit: async () => true });
     tauriApi.core.invoke = originalInvoke;
     Object.assign(state, previous);
     Object.assign(dom, previousDom);
     delete globalThis.document;
   }
+}
+
+test("#101: superseded replacement still schedules recovery", async () => {
+  const delays = [];
+  await withDocument(async () => true, async () => ({
+    workspace: state.workspace, totalReplacements: 1, affectedTabs: 1,
+  }), async () => {
+    initSearch({ applyWorkspace: () => false, scheduleRecoverySnapshot: ms => delays.push(ms) });
+    await handleReplaceAll();
+    expect(delays).toEqual([300]);
+  });
+});
+
+for (const [lang, dict] of Object.entries(DICTS)) {
+  test(`#101: ${lang} reports skipped tabs even when none were replaced`, async () => {
+    let total = 7;
+    await withDocument(async () => true, async cmd => {
+      if (cmd === "search_documents") return { matches: [] };
+      if (cmd !== "replace_all_documents") throw new Error(cmd);
+      return { workspace: state.workspace, totalReplacements: total,
+        affectedTabs: total ? 1 : 0, skippedTabs: [2, 3] };
+    }, async () => {
+      dom.statusMessage = element();
+      initSearch({ applyWorkspace: () => true, scheduleRecoverySnapshot: () => {} });
+      setLanguage(lang);
+      try {
+        for (total of [7, 0]) {
+          await handleReplaceAll();
+          const message = dom.statusMessage.textContent;
+          expect(message).toBe(t("search.replaceAllSkipped", { total, skipped: 2 }));
+          expect(dict["search.replaceAllSkipped"]).toBeDefined();
+          expect(message).toContain(String(total));
+          expect(message).toContain("2");
+          expect(message).not.toContain("{");
+        }
+      } finally {
+        clearTimeout(state.statusClearTimer);
+        setLanguage("en");
+      }
+    });
+  });
 }
 
 test("failed_flush_aborts_all_document_actions", async () => {
@@ -80,9 +123,9 @@ for (const mode of ["source", "rendered"]) {
   test(`${mode} exports and print request Rust blocks only in rendered mode`, async () => {
     const calls = [];
     await withDocument(async () => { calls.push("flush"); return true; }, async (cmd, args) => {
-      calls.push([cmd, args.tabId]);
+      calls.push([cmd, args.tabId, args.expectedRevision]);
       if (cmd.startsWith("pick_export_")) return "output";
-      if (cmd === "extract_tab_mermaid_blocks") return [];
+      if (cmd === "extract_tab_mermaid_blocks") return { revision: 9, blocks: [] };
       return cmd === "build_print_document" ? { css: "", html: "" } : "output";
     }, async () => {
       state.mermaidExportMode = mode;
@@ -101,9 +144,9 @@ for (const mode of ["source", "rendered"]) {
           calls.length = 0;
           await action();
           const expected = ["flush"];
-          if (format) expected.push([`pick_export_${format}_path`, undefined]);
-          if (mode === "rendered") expected.push(["extract_tab_mermaid_blocks", 1]);
-          expected.push([command, 1]);
+          if (format) expected.push([`pick_export_${format}_path`, undefined, undefined]);
+          if (mode === "rendered") expected.push(["extract_tab_mermaid_blocks", 1, undefined]);
+          expected.push([command, 1, mode === "rendered" ? 9 : undefined]);
           expect(calls).toEqual(expected);
         }
       } finally {

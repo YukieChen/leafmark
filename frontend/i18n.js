@@ -271,6 +271,7 @@ const en = {
   "search.replaceFailed": "Replace failed: {err}",
   "search.replaceAllNone": "No matches found to replace",
   "search.replaceAllDone": "Replaced {total} occurrence(s) across {tabs} tab(s) (unsaved)",
+  "search.replaceAllSkipped": "Replaced {total} occurrence(s). Skipped {skipped} tab(s) that changed, closed, or became read-only.",
 
   // Go to line dialog
   "goto.title": "Go to Line",
@@ -385,6 +386,7 @@ const en = {
   "export.pdfSavedStatus": "Exported PDF: {path}",
   "export.browserNotFound": "Edge/Chrome executable not found. Click \"Print with Style\" and choose \"Save as PDF\".",
   "export.pdfFailed": "PDF export failed: {err}",
+  "export.staleRevision": "The document changed. Please try exporting again.",
   "export.generatingDocx": "Generating DOCX...",
   "export.docxSaved": "DOCX exported to: {path}",
   "export.docxSavedStatus": "Exported DOCX: {path}",
@@ -712,6 +714,7 @@ const zhTW = {
   "search.replaceFailed": "取代失敗：{err}",
   "search.replaceAllNone": "找不到可取代的項目",
   "search.replaceAllDone": "已取代 {tabs} 個頁籤共 {total} 處（尚未寫入磁碟）",
+  "search.replaceAllSkipped": "已取代 {total} 處，略過 {skipped} 個已變更、已關閉或轉為唯讀的頁籤。",
 
   // Go to line dialog
   "goto.title": "跳至指定行號",
@@ -826,6 +829,7 @@ const zhTW = {
   "export.pdfSavedStatus": "已匯出 PDF：{path}",
   "export.browserNotFound": "找不到 Edge/Chrome 執行檔，請點選「以此樣式列印」並選擇「另存為 PDF」。",
   "export.pdfFailed": "匯出 PDF 失敗：{err}",
+  "export.staleRevision": "文件已變更，請重新匯出。",
   "export.generatingDocx": "正在產生 DOCX...",
   "export.docxSaved": "DOCX 已匯出至：{path}",
   "export.docxSavedStatus": "已匯出 DOCX：{path}",
@@ -1153,6 +1157,7 @@ const zhCN = {
   "search.replaceFailed": "替换失败：{err}",
   "search.replaceAllNone": "未找到可替换的内容",
   "search.replaceAllDone": "已在 {tabs} 个标签页中替换 {total} 处（尚未写入磁盘）",
+  "search.replaceAllSkipped": "已替换 {total} 处，跳过 {skipped} 个已更改、已关闭或转为只读的标签页。",
 
   // Go to line dialog
   "goto.title": "跳转到指定行",
@@ -1267,6 +1272,7 @@ const zhCN = {
   "export.pdfSavedStatus": "已导出 PDF：{path}",
   "export.browserNotFound": "未找到 Edge/Chrome 可执行文件，请点击“使用此样式打印”并选择“另存为 PDF”。",
   "export.pdfFailed": "导出 PDF 失败：{err}",
+  "export.staleRevision": "文档已更改，请重新导出。",
   "export.generatingDocx": "正在生成 DOCX...",
   "export.docxSaved": "DOCX 已导出至：{path}",
   "export.docxSavedStatus": "已导出 DOCX：{path}",
@@ -1594,6 +1600,7 @@ const ja = {
   "search.replaceFailed": "置換に失敗しました: {err}",
   "search.replaceAllNone": "置換対象が見つかりません",
   "search.replaceAllDone": "{tabs} タブで計 {total} 件置換しました（未保存）",
+  "search.replaceAllSkipped": "{total} 件置換しました。変更、終了、または読み取り専用への切り替えにより、{skipped} 個のタブをスキップしました。",
 
   // Go to line dialog
   "goto.title": "指定行へ移動",
@@ -1708,6 +1715,7 @@ const ja = {
   "export.pdfSavedStatus": "PDF 出力完了: {path}",
   "export.browserNotFound": "Edge/Chrome が見つかりません。「このスタイルで印刷」から「PDF として保存」を選択してください。",
   "export.pdfFailed": "PDF エクスポートに失敗しました: {err}",
+  "export.staleRevision": "文書が変更されました。もう一度エクスポートしてください。",
   "export.generatingDocx": "DOCX を生成中...",
   "export.docxSaved": "DOCX を出力しました: {path}",
   "export.docxSavedStatus": "DOCX 出力完了: {path}",

@@ -170,8 +170,8 @@ impl RecoveryStore {
                     .path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
-                content: tab.content.clone(),
-                disk_fingerprint: tab.disk_fingerprint,
+                content: tab.content.to_string(),
+                disk_fingerprint: tab.disk_fingerprint(),
                 line_ending: tab.line_ending,
                 saved_at_ms: now_ms,
             });
@@ -471,7 +471,7 @@ mod tests {
         fs::write(&path, "A").unwrap();
         let mut ws = WorkspaceState::empty();
         let id = ws.open_loaded_document(path.clone(), "A".into(), LineEnding::Lf);
-        let baseline = ws.tab(id).unwrap().disk_fingerprint.unwrap();
+        let baseline = ws.tab(id).unwrap().disk_fingerprint().unwrap();
         ws.update_tab_content(id, "B".into()).unwrap();
         let store = RecoveryStore::new(dir.path.clone());
         store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
@@ -768,13 +768,14 @@ mod tests {
         assert_eq!(disk_tab.line_ending, LineEnding::Lf);
         assert_eq!(disk_tab.saved_content_hash, hash_content("original disk\n"));
         assert_eq!(disk_tab.saved_line_ending, LineEnding::Crlf);
-        assert!(disk_tab.disk_fingerprint.is_some());
+        assert_eq!(disk_tab.disk_baseline, crate::core::model::DiskBaseline::UnverifiedRecovery);
+        assert!(disk_tab.has_external_conflict());
         assert!(disk_tab.is_dirty());
 
         // 3. Merge into already open tab preserves original hash & fingerprint
         let open_path_id = ws.find_tab_by_path(&file_path).unwrap();
         let original_hash = ws.tab(open_path_id).unwrap().saved_content_hash;
-        let original_fp = ws.tab(open_path_id).unwrap().disk_fingerprint;
+        let original_fp = ws.tab(open_path_id).unwrap().disk_baseline;
         let updated_entry = RecoveryEntry {
             recovery_id: None,
             title: "note.md".to_string(),
@@ -791,7 +792,7 @@ mod tests {
         assert_eq!(merged_tab.content, "newer recovered draft");
         assert_eq!(merged_tab.line_ending, LineEnding::Crlf);
         assert_eq!(merged_tab.saved_content_hash, original_hash);
-        assert_eq!(merged_tab.disk_fingerprint, original_fp);
+        assert_eq!(merged_tab.disk_baseline, original_fp);
         assert!(merged_tab.is_dirty());
 
         // 4. Restore file whose disk copy no longer exists uses empty saved hash and stays dirty
@@ -809,7 +810,7 @@ mod tests {
         let gone_tab = ws.tab(gone_id).unwrap();
         assert_eq!(gone_tab.content, "orphan draft");
         assert_eq!(gone_tab.saved_content_hash, hash_content(""));
-        assert!(gone_tab.disk_fingerprint.is_none());
+        assert!(gone_tab.disk_fingerprint().is_none());
         assert!(gone_tab.is_dirty());
     }
 

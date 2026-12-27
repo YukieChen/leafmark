@@ -1,6 +1,6 @@
 // leafmark — PDF / DOCX / Print Export Style Manager (ES Module)
 import { t } from "../i18n.js";
-import { prepareMermaidExportAssets } from "./export-mermaid.js";
+import { prepareDiagramSnapshot } from "./export-mermaid.js";
 import {
   state,
   MERMAID_EXPORT_MODE_KEY,
@@ -14,6 +14,7 @@ import {
 
 let hooks = {
   flushPendingEdit: async () => {},
+  hasPendingEdit: () => false,
   closeGotoLineDialog: () => {},
   closeDisplayModal: () => {},
   closeThemeModal: () => {},
@@ -519,14 +520,23 @@ export async function handleDeleteExportStyle() {
   }
 }
 
-async function mermaidAssets(tabId, format, styleId) {
-  if (state.mermaidExportMode !== "rendered") return null;
-  const blocks = await invoke("extract_tab_mermaid_blocks", { tabId });
-  const style = state.exportStyles.find(s => s.id === styleId);
-  return prepareMermaidExportAssets(blocks, {
-    format,
-    grayscale: style?.grayscalePrint ?? (styleId === "print-bw"),
-  });
+async function submitExport(command, format, args) {
+  let diagrams;
+  try {
+    if (state.mermaidExportMode === "rendered") {
+      const snapshot = await invoke("extract_tab_mermaid_blocks", { tabId: args.tabId });
+      const styleId = args.styleId || state.printStyleId;
+      const style = state.exportStyles.find(s => s.id === styleId);
+      diagrams = await prepareDiagramSnapshot(snapshot, {
+        format, grayscale: style?.grayscalePrint ?? (styleId === "print-bw"),
+      });
+    }
+    if (hooks.hasPendingEdit()) throw new Error("STALE_EXPORT_REVISION");
+    return await invoke(command, { ...args, ...diagrams });
+  } catch (err) {
+    if (String(err).includes("STALE_EXPORT_REVISION")) throw t("export.staleRevision");
+    throw err;
+  }
 }
 
 export async function handlePrintDocument(styleId = null) {
@@ -547,10 +557,9 @@ export async function handlePrintDocument(styleId = null) {
     return;
   }
   try {
-    const doc = await invoke("build_print_document", {
+    const doc = await submitExport("build_print_document", "pdf", {
       tabId: activeId,
       styleId: styleId || null,
-      mermaidSvgs: await mermaidAssets(activeId, "pdf", styleId || state.printStyleId),
     });
     let styleEl = document.head.querySelector("style#print-style-sheet");
     if (!styleEl) {
@@ -586,8 +595,7 @@ export async function handleExportTabToHtml() {
     });
     if (!outputPath) return;
     status(t("export.generatingHtml"));
-    const savedPath = await invoke("export_markdown_html", {
-      mermaidSvgs: await mermaidAssets(activeTab.id, "html", styleId),
+    const savedPath = await submitExport("export_markdown_html", "html", {
       tabId: activeTab.id,
       styleId,
       outputPath,
@@ -611,8 +619,7 @@ export async function handleExportTabToDocx() {
     });
     if (!outputPath) return;
     status(t("export.generatingDocx"));
-    const savedPath = await invoke("export_tab_to_docx", {
-      mermaidPngs: await mermaidAssets(activeTab.id, "docx", styleId),
+    const savedPath = await submitExport("export_tab_to_docx", "docx", {
       tabId: activeTab.id,
       styleId,
       outputPath,
@@ -636,8 +643,7 @@ export async function handleExportTabToPdf() {
     });
     if (!outputPath) return;
     status(t("export.generatingPdf"));
-    const savedPath = await invoke("export_tab_to_pdf", {
-      mermaidSvgs: await mermaidAssets(activeTab.id, "pdf", styleId),
+    const savedPath = await submitExport("export_tab_to_pdf", "pdf", {
       tabId: activeTab.id,
       styleId,
       outputPath,

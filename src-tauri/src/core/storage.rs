@@ -1,6 +1,6 @@
 pub use crate::core::model::{read_disk_fingerprint, DiskFingerprint};
 use crate::core::model::{
-    fingerprint_from_metadata, normalize_path, strip_windows_verbatim_prefix, LineEnding,
+    canonical_path_key, fingerprint_from_metadata, normalize_path, strip_windows_verbatim_prefix, LineEnding,
     WorkspaceState, READONLY_CHUNK_BYTES,
     READONLY_FILE_THRESHOLD_BYTES, READ_ONLY_ERROR_MSG,
 };
@@ -137,16 +137,12 @@ fn read_opened_snapshot(
     })
 }
 
-fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), String> {
+fn create_unique_temp_file(parent: &Path, options: &OpenOptions) -> Result<(PathBuf, fs::File), String> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".leafmark-tmp-{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -176,7 +172,13 @@ fn rename_atomic(
             return Err("EXTERNAL_CONFLICT: File was modified or deleted externally".into());
         }
         match fs::rename(tmp_path, target_path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let _ = fs::File::open(parent_dir(target_path)).and_then(|dir| dir.sync_all());
+                }
+                return Ok(());
+            }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
                 retries -= 1;
                 std::thread::sleep(std::time::Duration::from_millis(15));
@@ -211,16 +213,36 @@ fn prepare_utf8(
     content: &str,
     line_ending: LineEnding,
 ) -> Result<PathBuf, String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    prepare_bytes(path, apply_line_ending(content, line_ending).as_bytes())
+}
 
-    let formatted = apply_line_ending(content, line_ending);
-    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent)?;
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn prepare_bytes(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let permissions = match fs::metadata(path) {
+        Ok(meta) => {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+            Some(meta.permissions())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("Failed to stat '{}': {err}", path.display())),
+    };
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent_dir(path), &options)?;
 
     let write_res = (|| -> std::io::Result<()> {
-        tmp_file.write_all(formatted.as_bytes())?;
+        #[cfg(unix)]
+        if let Some(permissions) = permissions {
+            tmp_file.set_permissions(permissions)?;
+        }
+        tmp_file.write_all(bytes)?;
         tmp_file.flush()?;
         tmp_file.sync_all()?;
         Ok(())
@@ -282,31 +304,11 @@ fn publish_replace(
 /// Writes to a unique temp file in the same directory, flushes + `sync_all()`,
 /// closes the handle, and atomically replaces the target file.
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_dir(path);
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
 
-    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent)?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        tmp_file.write_all(bytes)?;
-        tmp_file.flush()?;
-        tmp_file.sync_all()?;
-        Ok(())
-    })();
-    drop(tmp_file);
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to write output file '{}': {e}",
-            path.display()
-        ));
-    }
-
+    let tmp_path = prepare_bytes(path, bytes)?;
     publish_replace(&tmp_path, path, None)
 }
 
@@ -426,7 +428,7 @@ fn read_opened_chunk(
 /// in read-only chunked viewer mode without reading the entire file into memory.
 pub fn open_file_into_workspace(ws: &mut WorkspaceState, path: &Path) -> Result<u64, String> {
     if let Some(existing_id) = ws.find_tab_by_path(path) {
-        ws.active_tab_id = Some(existing_id);
+        ws.set_active_tab(existing_id)?;
         return Ok(existing_id);
     }
 
@@ -441,7 +443,7 @@ pub(crate) fn open_opened_file_into_workspace(
 ) -> Result<u64, String> {
     let path = strip_windows_verbatim_prefix(canonical_path);
     if let Some(id) = workspace.find_tab_by_normalized_path(&path) {
-        workspace.active_tab_id = Some(id);
+        workspace.set_active_tab(id)?;
         return Ok(id);
     }
     Ok(workspace.open_verified_document(read_opened_snapshot(path, file, meta, None)?))
@@ -468,6 +470,7 @@ pub fn save_tab_with_mode(
         .clone()
         .ok_or_else(|| format!("Tab '{}' has no file path yet; use Save As", tab.title))?;
     save_document(tab, &path, mode)?;
+    ws.record_change();
     Ok(path)
 }
 
@@ -497,21 +500,16 @@ pub fn save_tab_as(
         ));
     }
 
-    let (content, line_ending) = {
-        let tab = ws
-            .tab(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
-        (tab.content.clone(), tab.line_ending)
-    };
-
-    atomic_write_utf8(&clean_path, &content, line_ending)?;
-
-    if let Some(tab) = ws.tab_mut(tab_id) {
-        tab.mark_saved(Some(clean_path.clone()));
+    let tab = ws.tab_mut(tab_id).ok_or_else(|| format!("Tab {tab_id} not found"))?;
+    if tab.read_only {
+        return Err(READ_ONLY_ERROR_MSG.to_string());
     }
+    if tab.path.as_deref().is_some_and(|p| canonical_path_key(p) == canonical_path_key(&clean_path)) {
+        return save_tab(ws, tab_id);
+    }
+    atomic_write_utf8(&clean_path, &tab.content, tab.line_ending)?;
+    tab.mark_saved(Some(clean_path.clone()));
+    ws.record_change();
 
     Ok(clean_path)
 }
@@ -556,6 +554,9 @@ pub fn save_all_tabs(ws: &mut WorkspaceState) -> SaveAllSummary {
         }
     }
 
+    if !summary.saved.is_empty() {
+        ws.record_change();
+    }
     summary
 }
 
@@ -596,6 +597,57 @@ mod tests {
                     .starts_with(".leafmark-tmp-")
             })
             .count()
+    }
+
+    #[test]
+    fn same_path_save_as_checks_external_edits() {
+        let dir = TestDir::new("same-save");
+        let path = dir.path.join("doc.md");
+        fs::write(&path, "old").unwrap();
+        let mut ws = WorkspaceState::new();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        ws.update_tab_content(id, "local".into()).unwrap();
+        fs::write(&path, "external").unwrap();
+        let err = save_tab_as(&mut ws, id, dir.path.join("./doc.md")).unwrap_err();
+        assert!(err.starts_with("EXTERNAL_CONFLICT"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        assert!(ws.tab(id).unwrap().is_dirty());
+        save_tab_as(&mut ws, id, dir.path.join("copy.md")).unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("copy.md")).unwrap(), "local");
+    }
+
+    #[test]
+    fn missing_metadata_after_write_requires_confirmation() {
+        let dir = TestDir::new("unknown");
+        let path = dir.path.join("doc.md");
+        fs::write(&path, "old").unwrap();
+        let mut ws = WorkspaceState::new();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        fs::remove_file(&path).unwrap();
+        ws.tab_mut(id).unwrap().mark_saved(None);
+        assert_eq!(ws.tab(id).unwrap().disk_baseline, crate::core::model::DiskBaseline::UnknownAfterWrite);
+        fs::write(&path, "external").unwrap();
+        assert!(save_tab(&mut ws, id).unwrap_err().starts_with("EXTERNAL_CONFLICT"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        assert_eq!(ws.check_external_changes()[0].status, "modified");
+        save_tab_with_mode(&mut ws, id, SaveMode::Overwrite).unwrap();
+        assert!(!ws.tab(id).unwrap().has_external_conflict());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_preserve_unix_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("mode");
+        let path = dir.path.join("doc.md");
+        fs::write(&path, "old").unwrap();
+        for mode in [0o600, 0o751] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            atomic_write_utf8(&path, "text", LineEnding::Lf).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+            atomic_write_bytes(&path, b"bytes").unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+        }
     }
 
     #[test]
@@ -793,7 +845,7 @@ mod tests {
         let file = fs::File::open(&path).unwrap();
         let meta = file.metadata().unwrap();
         let id = open_opened_file_into_workspace(&mut ws, path.clone(), file, meta).unwrap();
-        let baseline = ws.tab(id).unwrap().disk_fingerprint;
+        let baseline = ws.tab(id).unwrap().disk_fingerprint();
         let last = READONLY_FILE_THRESHOLD_BYTES / READONLY_CHUNK_BYTES;
         let page = read_snapshot(path.clone(), Some(last)).unwrap();
         ws.set_tab_chunk(id, baseline, page).unwrap();
@@ -813,7 +865,7 @@ mod tests {
         assert_eq!(tab.content, "old");
         assert_eq!(tab.chunk_index, last);
         assert_eq!(tab.revision, 1);
-        assert_eq!(tab.disk_fingerprint, baseline);
+        assert_eq!(tab.disk_fingerprint(), baseline);
     }
 
     #[test]
@@ -823,12 +875,12 @@ mod tests {
         fs::write(&path, "original").unwrap();
         let mut ws = WorkspaceState::empty();
         let id = open_file_into_workspace(&mut ws, &path).unwrap();
-        let baseline = ws.tab(id).unwrap().disk_fingerprint;
+        let baseline = ws.tab(id).unwrap().disk_fingerprint();
         fs::write(&path, "external change").unwrap();
         let loaded = read_utf8_file(&path).unwrap();
         ws.update_tab_content(id, "draft".into()).unwrap();
         assert!(ws.reload_tab_from_disk(id, 0, loaded.clone()).is_err());
-        assert_eq!(ws.tab(id).unwrap().disk_fingerprint, baseline);
+        assert_eq!(ws.tab(id).unwrap().disk_fingerprint(), baseline);
         ws.tab_mut(id).unwrap().path = Some(dir.path.join("save-as.md"));
         assert!(ws.reload_tab_from_disk(id, 1, loaded).is_err());
         assert_eq!(ws.tab(id).unwrap().content, "draft");
@@ -843,7 +895,7 @@ mod tests {
         fs::write(&path, "v1").unwrap();
         let mut ws = WorkspaceState::empty();
         let id = open_file_into_workspace(&mut ws, &path).unwrap();
-        let baseline = ws.tab(id).unwrap().disk_fingerprint;
+        let baseline = ws.tab(id).unwrap().disk_fingerprint();
         ws.update_tab_content(id, "local".into()).unwrap();
         fs::write(&path, "external").unwrap();
         let changes = ws.check_external_changes();
@@ -852,19 +904,19 @@ mod tests {
         ws.dismiss_external_change(id, changes[0].fingerprint);
         assert!(ws.check_external_changes().is_empty());
         assert!(save_tab(&mut ws, id).unwrap_err().starts_with("EXTERNAL_CONFLICT:"));
-        assert_eq!(ws.tab(id).unwrap().disk_fingerprint, baseline);
+        assert_eq!(ws.tab(id).unwrap().disk_fingerprint(), baseline);
         assert_eq!(fs::read_to_string(&path).unwrap(), "external");
         fs::write(&path, "another version").unwrap();
         assert_eq!(ws.check_external_changes()[0].tab_id, id);
         save_tab_with_mode(&mut ws, id, SaveMode::Overwrite).unwrap();
         let saved = ws.tab(id).unwrap();
-        assert_eq!(saved.disk_fingerprint, read_disk_fingerprint(&path));
+        assert_eq!(saved.disk_fingerprint(), read_disk_fingerprint(&path));
         assert_eq!(saved.dismissed_external_fingerprint, None);
         fs::write(&path, "updated again").unwrap();
         ws.dismiss_external_change(id, read_disk_fingerprint(&path));
         ws.reload_tab_from_disk(id, 1, read_utf8_file(&path).unwrap()).unwrap();
         let reloaded = ws.tab(id).unwrap();
-        assert_eq!(reloaded.disk_fingerprint, read_disk_fingerprint(&path));
+        assert_eq!(reloaded.disk_fingerprint(), read_disk_fingerprint(&path));
         assert_eq!(reloaded.dismissed_external_fingerprint, None);
     }
 
