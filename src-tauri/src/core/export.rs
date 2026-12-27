@@ -24,6 +24,10 @@ use std::os::windows::process::CommandExt;
 
 pub const DEFAULT_STYLE_ID: &str = "default";
 pub const PRINT_BW_STYLE_ID: &str = "print-bw";
+pub const LATEX_SERIF_12PT_STYLE_ID: &str = "latex-serif-12pt";
+pub const LATEX_SERIF_SMALL_STYLE_ID: &str = "latex-serif-small";
+pub const LATEX_SANS_12PT_STYLE_ID: &str = "latex-sans-12pt";
+pub const LATEX_SANS_SMALL_STYLE_ID: &str = "latex-sans-small";
 pub const EXPORT_STYLES_SUBDIR: &str = "export-styles";
 pub const EXPORT_STATE_FILE: &str = "export-state.json";
 
@@ -55,14 +59,22 @@ pub fn export_markdown(
         ..Default::default()
     };
     guard.validate_tab(tab).map_err(|err| match err {
-        CommitError::RevisionChanged { .. } => "STALE_EXPORT_REVISION: Document changed during export".to_owned(),
+        CommitError::RevisionChanged { .. } => {
+            "STALE_EXPORT_REVISION: Document changed during export".to_owned()
+        }
         other => other.into(),
     })?;
     Ok(tab.content.to_string())
 }
 
-pub(crate) fn ensure_export_extension_safe(path: &Path, ext: &str) -> Result<(PathBuf, bool), String> {
-    if path.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext)) {
+pub(crate) fn ensure_export_extension_safe(
+    path: &Path,
+    ext: &str,
+) -> Result<(PathBuf, bool), String> {
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+    {
         return Ok((path.to_path_buf(), false));
     }
     let mut name = path
@@ -143,7 +155,11 @@ pub(crate) fn atomic_write_bytes_with_replace(
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_path = parent.join(format!(".leafmark-export-{}-{seq}", std::process::id()));
-        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&temp_path) {
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
             Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(format!("Cannot create '{}': {err}", temp_path.display())),
@@ -165,7 +181,10 @@ pub(crate) fn atomic_write_bytes_with_replace(
             }
         });
     }
-    Err(format!("Cannot allocate temporary file in '{}'", parent.display()))
+    Err(format!(
+        "Cannot allocate temporary file in '{}'",
+        parent.display()
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -421,6 +440,82 @@ pub fn default_print_bw_style_file() -> ExportStyleFile {
     }
 }
 
+const LATEX_SERIF: &str = r#""Latin Modern Roman", "Times New Roman", "Noto Serif TC", "Noto Serif CJK TC", "Source Han Serif TC", "PMingLiU", serif"#;
+const LATEX_SANS: &str = r#""Inter", "Segoe UI", "Noto Sans TC", "Noto Sans CJK TC", "Source Han Sans TC", "Microsoft JhengHei", sans-serif"#;
+
+enum LatexSize {
+    Regular,
+    Small,
+}
+
+fn latex_style_file(name: &str, family: &str, size: LatexSize) -> ExportStyleFile {
+    let (font_size_pt, line_height, [h1, h2, h3, h4, h5, h6]) = match size {
+        LatexSize::Regular => (12.0, 1.5, [20.0, 17.0, 14.5, 12.5, 12.0, 11.0]),
+        LatexSize::Small => (10.5, 1.45, [17.5, 14.5, 12.0, 11.0, 10.5, 10.0]),
+    };
+    let heading = |size_pt, color: &str| HeadingStyle {
+        size_pt,
+        color: color.to_owned(),
+    };
+    ExportStyleFile {
+        name: name.to_owned(),
+        page_background: "#ffffff".into(),
+        text_color: "#000000".into(),
+        headings: HeadingLevels {
+            h1: heading(h1, "#000000"),
+            h2: heading(h2, "#000000"),
+            h3: heading(h3, "#111111"),
+            h4: heading(h4, "#111111"),
+            h5: heading(h5, "#222222"),
+            h6: heading(h6, "#333333"),
+        },
+        link_color: "#1a365d".into(),
+        code_bg: "#f8f9fa".into(),
+        code_text: "#111111".into(),
+        code_border: "#d1d5db".into(),
+        blockquote_border: "#666666".into(),
+        blockquote_text: "#333333".into(),
+        font_size_pt,
+        line_height,
+        margin_mm: 25.0,
+        grayscale_print: false,
+        font_family: family.to_owned(),
+        code_font_family: r#""Latin Modern Mono", "Cascadia Mono", "Consolas", monospace"#.into(),
+    }
+}
+
+fn latex_serif_12pt_style_file() -> ExportStyleFile {
+    latex_style_file(
+        "LaTeX 學術 — 思源宋體 (12pt)",
+        LATEX_SERIF,
+        LatexSize::Regular,
+    )
+}
+
+fn latex_serif_small_style_file() -> ExportStyleFile {
+    latex_style_file(
+        "LaTeX 學術 — 思源宋體 (小字 10.5pt)",
+        LATEX_SERIF,
+        LatexSize::Small,
+    )
+}
+
+fn latex_sans_12pt_style_file() -> ExportStyleFile {
+    latex_style_file(
+        "LaTeX 學術 — 思源黑體 (12pt)",
+        LATEX_SANS,
+        LatexSize::Regular,
+    )
+}
+
+fn latex_sans_small_style_file() -> ExportStyleFile {
+    latex_style_file(
+        "LaTeX 學術 — 思源黑體 (小字 10.5pt)",
+        LATEX_SANS,
+        LatexSize::Small,
+    )
+}
+
 pub fn default_screen_color_style() -> ExportStyle {
     ExportStyle::from_file(
         DEFAULT_STYLE_ID.to_string(),
@@ -437,8 +532,20 @@ pub fn default_print_bw_style() -> ExportStyle {
     )
 }
 
+type PresetBuilder = fn() -> ExportStyleFile;
+const DEFAULT_PRESETS: &[(&str, PresetBuilder)] = &[
+    (DEFAULT_STYLE_ID, default_screen_color_style_file),
+    (PRINT_BW_STYLE_ID, default_print_bw_style_file),
+    (LATEX_SANS_12PT_STYLE_ID, latex_sans_12pt_style_file),
+    (LATEX_SANS_SMALL_STYLE_ID, latex_sans_small_style_file),
+    (LATEX_SERIF_12PT_STYLE_ID, latex_serif_12pt_style_file),
+    (LATEX_SERIF_SMALL_STYLE_ID, latex_serif_small_style_file),
+];
+
 pub fn is_default_preset_id(id: &str) -> bool {
-    id.eq_ignore_ascii_case(DEFAULT_STYLE_ID) || id.eq_ignore_ascii_case(PRINT_BW_STYLE_ID)
+    DEFAULT_PRESETS
+        .iter()
+        .any(|(key, _)| id.eq_ignore_ascii_case(key))
 }
 
 fn is_windows_reserved_name(id: &str) -> bool {
@@ -475,20 +582,26 @@ fn is_windows_reserved_name(id: &str) -> bool {
 /// and Windows reserved device names.
 pub fn validate_style_id(raw: &str) -> Result<String, String> {
     if raw != raw.trim() {
-        return Err(format!("Style profile ID must not have leading or trailing whitespace: {raw:?}"));
+        return Err(format!(
+            "Style profile ID must not have leading or trailing whitespace: {raw:?}"
+        ));
     }
     if raw.is_empty() {
         return Err("Style profile ID cannot be empty".to_string());
     }
     if raw.len() > MAX_STYLE_ID_LEN {
-        return Err(format!("Style profile ID must not exceed {MAX_STYLE_ID_LEN} characters"));
+        return Err(format!(
+            "Style profile ID must not exceed {MAX_STYLE_ID_LEN} characters"
+        ));
     }
     if raw.contains("..")
         || raw.contains('/')
         || raw.contains('\\')
         || raw.chars().any(|c| c.is_control())
     {
-        return Err(format!("Style profile ID contains unsafe path characters: {raw}"));
+        return Err(format!(
+            "Style profile ID contains unsafe path characters: {raw}"
+        ));
     }
     if !raw
         .bytes()
@@ -499,7 +612,9 @@ pub fn validate_style_id(raw: &str) -> Result<String, String> {
         ));
     }
     if is_windows_reserved_name(raw) {
-        return Err(format!("Style profile ID cannot use a reserved system name: {raw}"));
+        return Err(format!(
+            "Style profile ID cannot use a reserved system name: {raw}"
+        ));
     }
     Ok(raw.to_string())
 }
@@ -549,7 +664,9 @@ pub fn validate_css_font_family(raw: &str) -> Result<String, String> {
         return Err("Font family field cannot be empty".to_string());
     }
     if trimmed.len() > MAX_FONT_FAMILY_LEN {
-        return Err(format!("Font family field must not exceed {MAX_FONT_FAMILY_LEN} characters"));
+        return Err(format!(
+            "Font family field must not exceed {MAX_FONT_FAMILY_LEN} characters"
+        ));
     }
     let mut open_quote: Option<char> = None;
     for ch in trimmed.chars() {
@@ -559,14 +676,18 @@ pub fn validate_css_font_family(raw: &str) -> Result<String, String> {
                 '\\' | '(' | ')' | '@' | '!' | ';' | '{' | '}' | '<' | '>'
             )
         {
-            return Err(format!("Font family field contains unsafe CSS characters: {trimmed}"));
+            return Err(format!(
+                "Font family field contains unsafe CSS characters: {trimmed}"
+            ));
         }
         if ch == '\'' || ch == '"' {
             match open_quote {
                 None => open_quote = Some(ch),
                 Some(q) if q == ch => open_quote = None,
                 Some(_) => {
-                    return Err(format!("Font family field must not nest different quote types: {trimmed}"));
+                    return Err(format!(
+                        "Font family field must not nest different quote types: {trimmed}"
+                    ));
                 }
             }
         }
@@ -575,7 +696,9 @@ pub fn validate_css_font_family(raw: &str) -> Result<String, String> {
         return Err(format!("Font family field has unclosed quotes: {trimmed}"));
     }
     if trimmed.contains("/*") || trimmed.contains("*/") {
-        return Err(format!("Font family field must not contain CSS comments: {trimmed}"));
+        return Err(format!(
+            "Font family field must not contain CSS comments: {trimmed}"
+        ));
     }
     Ok(trimmed.to_string())
 }
@@ -674,7 +797,7 @@ impl ExportStyleStore {
         &self.styles_dir
     }
 
-    fn ensure_default_files(&mut self) {
+    fn ensure_default_presets(&mut self) {
         if let Err(e) = fs::create_dir_all(&self.styles_dir) {
             self.warnings.push(format!(
                 "Failed to create export styles directory '{}': {e}",
@@ -683,27 +806,24 @@ impl ExportStyleStore {
             return;
         }
 
-        let defaults = [
-            (DEFAULT_STYLE_ID, default_screen_color_style_file()),
-            (PRINT_BW_STYLE_ID, default_print_bw_style_file()),
-        ];
-
-        for (id, preset) in defaults {
+        for &(id, build) in DEFAULT_PRESETS {
             let path = self.styles_dir.join(format!("{id}.json"));
             // Never overwrite an existing user-edited preset file.
             if path.exists() {
                 continue;
             }
-            match serde_json::to_vec_pretty(&preset) {
+            match serde_json::to_vec_pretty(&build()) {
                 Ok(bytes) => {
-                    if let Err(e) = atomic_write_bytes(&path, &bytes) {
-                        self.warnings
-                            .push(format!("Failed to write default style file '{id}.json': {e}"));
+                    if let Err(e) = atomic_write_bytes_with_replace(&path, &bytes, false) {
+                        self.warnings.push(format!(
+                            "Failed to write default style file '{id}.json': {e}"
+                        ));
                     }
                 }
                 Err(e) => {
-                    self.warnings
-                        .push(format!("Failed to serialize default style '{id}.json': {e}"));
+                    self.warnings.push(format!(
+                        "Failed to serialize default style '{id}.json': {e}"
+                    ));
                 }
             }
         }
@@ -712,7 +832,7 @@ impl ExportStyleStore {
     /// Re-scans `export-styles/*.json` from disk and reloads `export-state.json`.
     pub fn reload_from_disk(&mut self) {
         self.warnings.clear();
-        self.ensure_default_files();
+        self.ensure_default_presets();
 
         let mut loaded: Vec<ExportStyle> = Vec::new();
         let entries = match fs::read_dir(&self.styles_dir) {
@@ -722,7 +842,7 @@ impl ExportStyleStore {
                     "Failed to read export styles directory '{}': {e}",
                     self.styles_dir.display()
                 ));
-                self.apply_fallback_if_empty(&mut loaded);
+                self.apply_missing_preset_fallbacks(&mut loaded);
                 self.styles = loaded;
                 self.reconcile_selected_ids();
                 return;
@@ -733,7 +853,8 @@ impl ExportStyleStore {
             let entry = match entry_res {
                 Ok(e) => e,
                 Err(e) => {
-                    self.warnings.push(format!("Failed to read directory entry: {e}"));
+                    self.warnings
+                        .push(format!("Failed to read directory entry: {e}"));
                     continue;
                 }
             };
@@ -795,8 +916,9 @@ impl ExportStyleStore {
             let parsed: ExportStyleFile = match serde_json::from_str(&stripped) {
                 Ok(p) => p,
                 Err(e) => {
-                    self.warnings
-                        .push(format!("Failed to parse JSON in style file '{file_name}': {e}"));
+                    self.warnings.push(format!(
+                        "Failed to parse JSON in style file '{file_name}': {e}"
+                    ));
                     continue;
                 }
             };
@@ -805,32 +927,33 @@ impl ExportStyleStore {
             match validate_export_style(&candidate) {
                 Ok(valid) => loaded.push(valid),
                 Err(reason) => {
-                    self.warnings
-                        .push(format!("Validation failed for style file '{file_name}': {reason}"));
+                    self.warnings.push(format!(
+                        "Validation failed for style file '{file_name}': {reason}"
+                    ));
                 }
             }
         }
 
-        self.apply_fallback_if_empty(&mut loaded);
+        self.apply_missing_preset_fallbacks(&mut loaded);
         sort_styles(&mut loaded);
         self.styles = loaded;
         self.reconcile_selected_ids();
     }
 
-    fn apply_fallback_if_empty(&mut self, loaded: &mut Vec<ExportStyle>) {
+    fn apply_missing_preset_fallbacks(&mut self, loaded: &mut Vec<ExportStyle>) {
         if loaded.is_empty() {
             self.warnings.push(
                 "No valid style files were loaded; using built-in defaults temporarily (existing files left untouched)".to_string(),
             );
+        }
+        for &(id, build) in DEFAULT_PRESETS {
+            if loaded.iter().any(|style| style.id.eq_ignore_ascii_case(id)) {
+                continue;
+            }
             loaded.push(ExportStyle::from_file(
-                DEFAULT_STYLE_ID.to_string(),
-                &self.styles_dir.join("default.json"),
-                default_screen_color_style_file(),
-            ));
-            loaded.push(ExportStyle::from_file(
-                PRINT_BW_STYLE_ID.to_string(),
-                &self.styles_dir.join("print-bw.json"),
-                default_print_bw_style_file(),
+                id.to_owned(),
+                &self.styles_dir.join(format!("{id}.json")),
+                build(),
             ));
         }
     }
@@ -842,7 +965,11 @@ impl ExportStyleStore {
             .unwrap_or_default();
 
         if let Some(last_id) = persisted.last_export_style_id {
-            if let Some(found) = self.styles.iter().find(|s| s.id.eq_ignore_ascii_case(&last_id)) {
+            if let Some(found) = self
+                .styles
+                .iter()
+                .find(|s| s.id.eq_ignore_ascii_case(&last_id))
+            {
                 self.active_style_id = found.id.clone();
             } else {
                 self.active_style_id = self.fallback_style_id(DEFAULT_STYLE_ID);
@@ -875,7 +1002,11 @@ impl ExportStyleStore {
     }
 
     fn fallback_style_id(&self, preferred: &str) -> String {
-        if let Some(found) = self.styles.iter().find(|s| s.id.eq_ignore_ascii_case(preferred)) {
+        if let Some(found) = self
+            .styles
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(preferred))
+        {
             return found.id.clone();
         }
         if let Some(found) = self
@@ -999,11 +1130,13 @@ impl ExportStyleStore {
     }
 
     /// Deletes a custom style file `export-styles/<id>.json`.
-    /// Protects `default` and `print-bw` presets (case-insensitively) so baseline profiles always exist.
+    /// Protects all built-in presets case-insensitively.
     pub fn delete_style_file(&mut self, id: &str) -> Result<ExportStylesSnapshot, String> {
         let valid_id = validate_style_id(id)?;
         if is_default_preset_id(&valid_id) {
-            return Err("Built-in default profiles (default.json / print-bw.json) cannot be deleted, but can be edited directly".to_string());
+            return Err(format!(
+                "Built-in profile '{valid_id}.json' cannot be deleted, but can be edited directly"
+            ));
         }
 
         let canonical_id = self
@@ -1076,53 +1209,55 @@ pub fn build_export_css(style: &ExportStyle, scope: Option<&str>) -> Result<Stri
     let root = scope.unwrap_or("body");
     let sel = |sub: &str| format!("{root} {sub}");
 
-    let (page_bg, text_color, link_color, h1_color, h2_color, h3_color, h4_color, h5_color, h6_color) =
-        if s.grayscale_print {
-            (
-                "#ffffff",
-                "#000000",
-                "#000000",
-                "#000000",
-                "#111111",
-                "#111111",
-                "#222222",
-                "#222222",
-                "#333333",
-            )
-        } else {
-            (
-                s.page_background.as_str(),
-                s.text_color.as_str(),
-                s.link_color.as_str(),
-                s.headings.h1.color.as_str(),
-                s.headings.h2.color.as_str(),
-                s.headings.h3.color.as_str(),
-                s.headings.h4.color.as_str(),
-                s.headings.h5.color.as_str(),
-                s.headings.h6.color.as_str(),
-            )
-        };
+    let (
+        page_bg,
+        text_color,
+        link_color,
+        h1_color,
+        h2_color,
+        h3_color,
+        h4_color,
+        h5_color,
+        h6_color,
+    ) = if s.grayscale_print {
+        (
+            "#ffffff", "#000000", "#000000", "#000000", "#111111", "#111111", "#222222", "#222222",
+            "#333333",
+        )
+    } else {
+        (
+            s.page_background.as_str(),
+            s.text_color.as_str(),
+            s.link_color.as_str(),
+            s.headings.h1.color.as_str(),
+            s.headings.h2.color.as_str(),
+            s.headings.h3.color.as_str(),
+            s.headings.h4.color.as_str(),
+            s.headings.h5.color.as_str(),
+            s.headings.h6.color.as_str(),
+        )
+    };
 
-    let (code_bg, code_text, code_border, bq_border, bq_text, table_head_bg) =
-        if s.grayscale_print {
-            (
-                "#ffffff",
-                "#000000",
-                "#444444",
-                "#444444",
-                "#000000",
-                "transparent",
-            )
-        } else {
-            (
-                s.code_bg.as_str(),
-                s.code_text.as_str(),
-                s.code_border.as_str(),
-                s.blockquote_border.as_str(),
-                s.blockquote_text.as_str(),
-                s.code_bg.as_str(),
-            )
-        };
+    let (code_bg, code_text, code_border, bq_border, bq_text, table_head_bg) = if s.grayscale_print
+    {
+        (
+            "#ffffff",
+            "#000000",
+            "#444444",
+            "#444444",
+            "#000000",
+            "transparent",
+        )
+    } else {
+        (
+            s.code_bg.as_str(),
+            s.code_text.as_str(),
+            s.code_border.as_str(),
+            s.blockquote_border.as_str(),
+            s.blockquote_text.as_str(),
+            s.code_bg.as_str(),
+        )
+    };
 
     let color_adjust = if s.grayscale_print {
         "economy"
@@ -1701,9 +1836,11 @@ impl Drop for TempExportGuard {
                 break;
             }
             let delay = Duration::from_millis(50);
-            if attempt == 4 || self.deadline.is_some_and(|end| {
-                end.saturating_duration_since(Instant::now()) <= delay
-            }) {
+            if attempt == 4
+                || self
+                    .deadline
+                    .is_some_and(|end| end.saturating_duration_since(Instant::now()) <= delay)
+            {
                 break;
             }
             std::thread::sleep(delay);
@@ -1823,10 +1960,11 @@ fn collect_stderr(stderr: ChildStderr) -> mpsc::Receiver<String> {
 }
 
 fn receive_stderr(rx: mpsc::Receiver<String>, deadline: Instant) -> Result<String, String> {
-    rx.recv_timeout(pdf_remaining(deadline)?).map_err(|err| match err {
-        mpsc::RecvTimeoutError::Timeout => PDF_TIMEOUT_ERROR.into(),
-        mpsc::RecvTimeoutError::Disconnected => "PDF stderr reader disconnected".into(),
-    })
+    rx.recv_timeout(pdf_remaining(deadline)?)
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => PDF_TIMEOUT_ERROR.into(),
+            mpsc::RecvTimeoutError::Disconnected => "PDF stderr reader disconnected".into(),
+        })
 }
 
 fn wait_for_valid_pdf(pdf_path: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
@@ -1977,16 +2115,24 @@ fn run_headless_pdf_export(
     if status.is_err() {
         let _ = child.kill();
         // Reap off the deadline path even if the OS delays termination.
-        std::thread::spawn(move || { let _ = child.wait(); });
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 
-    let stderr_msg = stderr.map(|rx| receive_stderr(rx, deadline)).transpose()?.unwrap_or_default();
+    let stderr_msg = stderr
+        .map(|rx| receive_stderr(rx, deadline))
+        .transpose()?
+        .unwrap_or_default();
     status
         .and_then(|status| {
             if !status.success() {
                 return Err(format!("PDF export failed (browser exit status: {status})"));
             }
-            wait_for_valid_pdf(&guard.pdf_path, deadline.min(Instant::now() + Duration::from_secs(5)))
+            wait_for_valid_pdf(
+                &guard.pdf_path,
+                deadline.min(Instant::now() + Duration::from_secs(5)),
+            )
         })
         .map_err(|err| {
             if stderr_msg.is_empty() {
@@ -2027,9 +2173,13 @@ mod tests {
         tab.set_content("```mermaid\ngraph TD\n```".into());
         let extracted = diagram_snapshot(&tab);
         assert_eq!(extracted.blocks, ["graph TD\n"]);
-        assert_eq!(export_markdown(&tab, Some(extracted.revision), true).unwrap(), &*tab.content);
+        assert_eq!(
+            export_markdown(&tab, Some(extracted.revision), true).unwrap(),
+            &*tab.content
+        );
         tab.set_content("new body".into());
-        assert!(export_markdown(&tab, Some(extracted.revision), true).unwrap_err()
+        assert!(export_markdown(&tab, Some(extracted.revision), true)
+            .unwrap_err()
             .starts_with("STALE_EXPORT_REVISION"));
         assert_eq!(export_markdown(&tab, None, false).unwrap(), "new body");
     }
@@ -2055,8 +2205,13 @@ mod tests {
     fn expired_pdf_deadline_prevents_launch() {
         let guard = TempExportGuard::new("html", None).unwrap();
         let err = run_headless_pdf_export(
-            Path::new("nonexistent-browser"), "--headless", &guard, "", Instant::now(),
-        ).unwrap_err();
+            Path::new("nonexistent-browser"),
+            "--headless",
+            &guard,
+            "",
+            Instant::now(),
+        )
+        .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
     }
 
@@ -2077,7 +2232,10 @@ mod tests {
         let writer_path = path.clone();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(120));
-            let mut file = fs::OpenOptions::new().append(true).open(writer_path).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(writer_path)
+                .unwrap();
             file.write_all(b"sample\n%%EOF\n").unwrap();
         });
         let result = wait_for_valid_pdf(&path, Instant::now() + Duration::from_secs(5));
@@ -2102,7 +2260,8 @@ mod tests {
         assert_eq!(result.unwrap(), PDF);
 
         fs::write(&path, b"not a PDF").unwrap();
-        let err = wait_for_valid_pdf(&path, Instant::now() + Duration::from_millis(150)).unwrap_err();
+        let err =
+            wait_for_valid_pdf(&path, Instant::now() + Duration::from_millis(150)).unwrap_err();
         assert!(err.contains("invalid PDF header"), "{err}");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2111,7 +2270,8 @@ mod tests {
     fn inferred_export_preserves_file_created_after_resolution() {
         let dir = temp_dir("publish");
         fs::create_dir(&dir).unwrap();
-        let (existing, inferred) = ensure_export_extension_safe(&dir.join("report"), "html").unwrap();
+        let (existing, inferred) =
+            ensure_export_extension_safe(&dir.join("report"), "html").unwrap();
         assert!(inferred);
         fs::write(&existing, b"original").unwrap();
 
@@ -2157,12 +2317,48 @@ mod tests {
         assert_eq!(color.page_background, "#ffffff");
         assert_eq!(color.text_color, "#1f2937");
         assert!(!color.grayscale_print);
-        assert_eq!(color.headings.h1, HeadingStyle { size_pt: 20.0, color: "#1d4ed8".to_string() });
-        assert_eq!(color.headings.h2, HeadingStyle { size_pt: 16.0, color: "#2563eb".to_string() });
-        assert_eq!(color.headings.h3, HeadingStyle { size_pt: 13.5, color: "#0369a1".to_string() });
-        assert_eq!(color.headings.h4, HeadingStyle { size_pt: 12.0, color: "#334155".to_string() });
-        assert_eq!(color.headings.h5, HeadingStyle { size_pt: 11.0, color: "#475569".to_string() });
-        assert_eq!(color.headings.h6, HeadingStyle { size_pt: 10.5, color: "#64748b".to_string() });
+        assert_eq!(
+            color.headings.h1,
+            HeadingStyle {
+                size_pt: 20.0,
+                color: "#1d4ed8".to_string()
+            }
+        );
+        assert_eq!(
+            color.headings.h2,
+            HeadingStyle {
+                size_pt: 16.0,
+                color: "#2563eb".to_string()
+            }
+        );
+        assert_eq!(
+            color.headings.h3,
+            HeadingStyle {
+                size_pt: 13.5,
+                color: "#0369a1".to_string()
+            }
+        );
+        assert_eq!(
+            color.headings.h4,
+            HeadingStyle {
+                size_pt: 12.0,
+                color: "#334155".to_string()
+            }
+        );
+        assert_eq!(
+            color.headings.h5,
+            HeadingStyle {
+                size_pt: 11.0,
+                color: "#475569".to_string()
+            }
+        );
+        assert_eq!(
+            color.headings.h6,
+            HeadingStyle {
+                size_pt: 10.5,
+                color: "#64748b".to_string()
+            }
+        );
         assert!(validate_export_style(&color).is_ok());
 
         let bw = default_print_bw_style();
@@ -2173,12 +2369,48 @@ mod tests {
         assert_eq!(bw.page_background, "#ffffff");
         assert_eq!(bw.text_color, "#000000");
         assert!(bw.grayscale_print);
-        assert_eq!(bw.headings.h1, HeadingStyle { size_pt: 20.0, color: "#000000".to_string() });
-        assert_eq!(bw.headings.h2, HeadingStyle { size_pt: 16.0, color: "#111111".to_string() });
-        assert_eq!(bw.headings.h3, HeadingStyle { size_pt: 13.5, color: "#111111".to_string() });
-        assert_eq!(bw.headings.h4, HeadingStyle { size_pt: 12.0, color: "#222222".to_string() });
-        assert_eq!(bw.headings.h5, HeadingStyle { size_pt: 11.0, color: "#222222".to_string() });
-        assert_eq!(bw.headings.h6, HeadingStyle { size_pt: 10.5, color: "#333333".to_string() });
+        assert_eq!(
+            bw.headings.h1,
+            HeadingStyle {
+                size_pt: 20.0,
+                color: "#000000".to_string()
+            }
+        );
+        assert_eq!(
+            bw.headings.h2,
+            HeadingStyle {
+                size_pt: 16.0,
+                color: "#111111".to_string()
+            }
+        );
+        assert_eq!(
+            bw.headings.h3,
+            HeadingStyle {
+                size_pt: 13.5,
+                color: "#111111".to_string()
+            }
+        );
+        assert_eq!(
+            bw.headings.h4,
+            HeadingStyle {
+                size_pt: 12.0,
+                color: "#222222".to_string()
+            }
+        );
+        assert_eq!(
+            bw.headings.h5,
+            HeadingStyle {
+                size_pt: 11.0,
+                color: "#222222".to_string()
+            }
+        );
+        assert_eq!(
+            bw.headings.h6,
+            HeadingStyle {
+                size_pt: 10.5,
+                color: "#333333".to_string()
+            }
+        );
         assert!(validate_export_style(&bw).is_ok());
     }
 
@@ -2249,40 +2481,176 @@ mod tests {
     }
 
     #[test]
+    fn latex_presets_validate_and_export_academic_typography() {
+        let dir = temp_dir("latex");
+        let store = ExportStyleStore::load_from_dir(dir.clone());
+        let serif = r#""Latin Modern Roman", "Times New Roman", "Noto Serif TC", "Noto Serif CJK TC", "Source Han Serif TC", "PMingLiU", serif"#;
+        let sans = r#""Inter", "Segoe UI", "Noto Sans TC", "Noto Sans CJK TC", "Source Han Sans TC", "Microsoft JhengHei", sans-serif"#;
+        let mono = r#""Latin Modern Mono", "Cascadia Mono", "Consolas", monospace"#;
+        let regular = (12.0, 1.5, [20.0, 17.0, 14.5, 12.5, 12.0, 11.0]);
+        let small = (10.5, 1.45, [17.5, 14.5, 12.0, 11.0, 10.5, 10.0]);
+        for (id, name, family, (size, height, sizes)) in [
+            (
+                "latex-serif-12pt",
+                "LaTeX 學術 — 思源宋體 (12pt)",
+                serif,
+                regular,
+            ),
+            (
+                "latex-serif-small",
+                "LaTeX 學術 — 思源宋體 (小字 10.5pt)",
+                serif,
+                small,
+            ),
+            (
+                "latex-sans-12pt",
+                "LaTeX 學術 — 思源黑體 (12pt)",
+                sans,
+                regular,
+            ),
+            (
+                "latex-sans-small",
+                "LaTeX 學術 — 思源黑體 (小字 10.5pt)",
+                sans,
+                small,
+            ),
+        ] {
+            assert_eq!(validate_style_id(id).unwrap(), id);
+            assert!(is_default_preset_id(id), "{id}");
+            let style = store.get_style(id).unwrap();
+            assert_eq!(validate_export_style(&style).unwrap(), style);
+            assert_eq!(style.name, name);
+            assert_eq!(style.font_family, family);
+            assert_eq!(style.code_font_family, mono);
+            assert_eq!(style.font_size_pt, size);
+            assert_eq!(style.line_height, height);
+            assert_eq!(style.margin_mm, 25.0);
+            assert!(!style.grayscale_print);
+            assert_eq!(style.page_background, "#ffffff");
+            assert_eq!(style.text_color, "#000000");
+            assert_eq!(style.link_color, "#1a365d");
+            assert_eq!(style.code_bg, "#f8f9fa");
+            assert_eq!(style.code_text, "#111111");
+            assert_eq!(style.code_border, "#d1d5db");
+            assert_eq!(style.blockquote_border, "#666666");
+            assert_eq!(style.blockquote_text, "#333333");
+            let h = &style.headings;
+            let headings = [&h.h1, &h.h2, &h.h3, &h.h4, &h.h5, &h.h6];
+            assert_eq!(headings.map(|level| level.size_pt), sizes);
+            assert_eq!(
+                headings.map(|level| level.color.as_str()),
+                ["#000000", "#000000", "#111111", "#111111", "#222222", "#333333"]
+            );
+
+            let html = build_export_html(name, "# 摘要\n\n`code`", &style).unwrap();
+            assert!(html.contains(&format!(
+                "font-family: {family};\n  font-size: {size:.2}pt;\n  line-height: {height:.2};"
+            )));
+            assert!(html.contains(&format!("font-family: {mono};")));
+            assert!(html.contains("margin: 25.00mm;"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn first_launch_creates_presets_and_never_overwrites_user_edits() {
         let dir = temp_dir("presets");
         let _ = fs::remove_dir_all(&dir);
 
-        let store = ExportStyleStore::load_from_dir(dir.clone());
+        let mut store = ExportStyleStore::load_from_dir(dir.clone());
         let styles_dir = dir.join(EXPORT_STYLES_SUBDIR);
-        assert!(styles_dir.join("default.json").is_file());
-        assert!(styles_dir.join("print-bw.json").is_file());
-        assert_eq!(store.list_styles().styles.len(), 2);
-        assert_eq!(store.list_styles().active_style_id, DEFAULT_STYLE_ID);
-        assert_eq!(store.list_styles().print_style_id, PRINT_BW_STYLE_ID);
-        assert!(store.list_styles().warnings.is_empty());
-
-        // Simulate user hand-editing default.json
-        let mut edited = default_screen_color_style_file();
-        edited.name = "使用者自訂 Default".to_string();
-        edited.headings.h1 = HeadingStyle {
-            size_pt: 24.0,
-            color: "#7c3aed".to_string(),
-        };
-        fs::write(
-            styles_dir.join("default.json"),
-            serde_json::to_vec_pretty(&edited).unwrap(),
-        )
-        .unwrap();
-
-        // Reload must NOT overwrite default.json
+        let snap = store.list_styles();
+        assert_eq!(snap.active_style_id, DEFAULT_STYLE_ID);
+        assert_eq!(snap.print_style_id, PRINT_BW_STYLE_ID);
+        assert!(snap.warnings.is_empty());
+        assert_eq!(
+            snap.styles
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "default",
+                "print-bw",
+                "latex-sans-12pt",
+                "latex-sans-small",
+                "latex-serif-12pt",
+                "latex-serif-small"
+            ]
+        );
+        for style in &snap.styles {
+            assert!(style.is_default_preset);
+            assert_eq!(validate_export_style(style).unwrap(), *style);
+            assert!(build_export_html("Test", "# Title", style).is_ok());
+            assert!(store.delete_style_file(&style.id).is_err());
+            assert!(store
+                .delete_style_file(&style.id.to_ascii_uppercase())
+                .is_err());
+            let path = styles_dir.join(format!("{}.json", style.id));
+            assert!(path.is_file());
+            let mut edited = style.to_file();
+            edited.name = format!("使用者自訂 {}", style.id);
+            edited.headings.h1 = HeadingStyle {
+                size_pt: 24.0,
+                color: "#7c3aed".to_string(),
+            };
+            fs::write(path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+        }
         let reloaded = ExportStyleStore::load_from_dir(dir.clone());
-        let def = reloaded.get_style(DEFAULT_STYLE_ID).unwrap();
-        assert_eq!(def.name, "使用者自訂 Default");
-        assert_eq!(def.headings.h1.size_pt, 24.0);
-        assert_eq!(def.headings.h1.color, "#7c3aed");
+        for style in snap.styles {
+            let edited = reloaded.get_style(&style.id).unwrap();
+            assert_eq!(edited.name, format!("使用者自訂 {}", style.id));
+            assert_eq!(edited.headings.h1.size_pt, 24.0);
+            assert_eq!(edited.headings.h1.color, "#7c3aed");
+        }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_latex_writes_keep_edited_presets_and_fill_missing_styles_in_memory() {
+        let dir = temp_dir("partial-fallback");
+        let styles = dir.join(EXPORT_STYLES_SUBDIR);
+        fs::create_dir_all(&styles).unwrap();
+        for &(id, build) in DEFAULT_PRESETS {
+            let path = styles.join(format!("{id}.json"));
+            if id.starts_with("latex-") {
+                // Dangling links block atomic publication even when running as root.
+                std::os::unix::fs::symlink("missing", path).unwrap();
+            } else {
+                let mut edited = build();
+                edited.name = format!("Edited {id}");
+                fs::write(path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+            }
+        }
+
+        let snap = ExportStyleStore::load_from_dir(dir.clone()).list_styles();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(snap.warnings.len(), 4);
+        assert_eq!(snap.styles.len(), 6);
+        for (style, &(id, build)) in snap.styles.iter().zip(DEFAULT_PRESETS) {
+            assert_eq!(style.id, id);
+            if id.starts_with("latex-") {
+                assert!(snap.warnings.iter().any(|warning| warning.contains(id)));
+                assert_eq!(style.to_file(), build());
+            } else {
+                assert_eq!(style.name, format!("Edited {id}"));
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_styles_directory_keeps_all_presets_in_memory() {
+        let dir = temp_dir("fallback");
+        fs::create_dir_all(&dir).unwrap();
+        let blocked = dir.join(EXPORT_STYLES_SUBDIR);
+        fs::write(&blocked, "existing file").unwrap();
+        let snap = ExportStyleStore::load_from_dir(dir.clone()).list_styles();
+        assert!(!snap.warnings.is_empty());
+        assert_eq!(snap.styles.len(), 6);
+        assert!(snap.styles.iter().all(|style| style.is_default_preset));
+        assert_eq!(fs::read_to_string(blocked).unwrap(), "existing file");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2310,8 +2678,12 @@ mod tests {
 
         let store = ExportStyleStore::load_from_dir(dir.clone());
         let snap = store.list_styles();
-        assert!(snap.warnings.is_empty(), "unexpected warnings: {:?}", snap.warnings);
-        assert_eq!(snap.styles.len(), 3);
+        assert!(
+            snap.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            snap.warnings
+        );
+        assert_eq!(snap.styles.len(), 7);
 
         let blue = store.get_style("screen-blue").unwrap();
         assert_eq!(blue.file_name, "screen-blue.json");
@@ -2351,7 +2723,7 @@ mod tests {
 
         let store = ExportStyleStore::load_from_dir(dir.clone());
         let snap = store.list_styles();
-        assert_eq!(snap.styles.len(), 2);
+        assert_eq!(snap.styles.len(), 6);
         assert!(
             snap.warnings.iter().any(|w| w.contains("broken.json")),
             "expected warning for broken.json, got {:?}",
@@ -2373,7 +2745,7 @@ mod tests {
 
         let mut store = ExportStyleStore::load_from_dir(dir.clone());
         let snap = store.list_styles();
-        assert_eq!(snap.styles.len(), 2);
+        assert_eq!(snap.styles.len(), 6);
         assert_eq!(snap.active_style_id, DEFAULT_STYLE_ID);
         assert_eq!(snap.print_style_id, PRINT_BW_STYLE_ID);
 
@@ -2393,19 +2765,22 @@ mod tests {
         assert_eq!(saved.id, "report-blue");
         assert_eq!(saved.file_name, "report-blue.json");
         assert!(!saved.is_default_preset);
-        assert!(dir.join(EXPORT_STYLES_SUBDIR).join("report-blue.json").is_file());
+        assert!(dir
+            .join(EXPORT_STYLES_SUBDIR)
+            .join("report-blue.json")
+            .is_file());
 
         // Persist last used style
         store.set_active_style(&saved.id).unwrap();
         let mut reloaded = ExportStyleStore::load_from_dir(dir.clone());
-        assert_eq!(reloaded.list_styles().styles.len(), 3);
+        assert_eq!(reloaded.list_styles().styles.len(), 7);
         assert_eq!(reloaded.active_style().id, "report-blue");
         assert_eq!(reloaded.active_style().headings.h1.color, "#0f766e");
         assert_eq!(reloaded.print_style().id, PRINT_BW_STYLE_ID);
 
         // Deleting active custom style falls back to default
         let after_del = reloaded.delete_style_file("report-blue").unwrap();
-        assert_eq!(after_del.styles.len(), 2);
+        assert_eq!(after_del.styles.len(), 6);
         assert_eq!(after_del.active_style_id, DEFAULT_STYLE_ID);
 
         // Simulate deleted lastExportStyleId in export-state.json -> safe fallback
@@ -2609,7 +2984,7 @@ mod tests {
         assert!(store.delete_style_file("Default").is_err());
         assert!(store.delete_style_file("PRINT-BW").is_err());
         assert!(store.delete_style_file(" default ").is_err());
-        assert_eq!(store.list_styles().styles.len(), 2);
+        assert_eq!(store.list_styles().styles.len(), 6);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2625,7 +3000,7 @@ mod tests {
         dup_default.id = "Default".to_string();
         dup_default.name = "Should Fail".to_string();
         assert!(store.save_style_file(dup_default, false).is_err());
-        assert_eq!(store.list_styles().styles.len(), 2);
+        assert_eq!(store.list_styles().styles.len(), 6);
 
         // allow_overwrite=true updates canonical "default" in place without creating duplicates
         let mut edit_default = default_screen_color_style();
@@ -2634,7 +3009,7 @@ mod tests {
         let saved_default = store.save_style_file(edit_default, true).unwrap();
         assert_eq!(saved_default.id, DEFAULT_STYLE_ID);
         assert!(saved_default.is_default_preset);
-        assert_eq!(store.list_styles().styles.len(), 2);
+        assert_eq!(store.list_styles().styles.len(), 6);
         assert_eq!(
             store.get_style(DEFAULT_STYLE_ID).unwrap().name,
             "Edited Default"
@@ -2652,13 +3027,14 @@ mod tests {
         custom.name = "Report Blue".to_string();
         let saved_custom = store.save_style_file(custom, false).unwrap();
         assert_eq!(saved_custom.id, "report-blue");
-        assert_eq!(store.list_styles().styles.len(), 3);
+        let before_duplicate = store.list_styles().styles;
+        assert_eq!(before_duplicate.len(), 7);
 
         let mut dup_custom = default_screen_color_style();
         dup_custom.id = "REPORT-BLUE".to_string();
         dup_custom.name = "Duplicate".to_string();
         assert!(store.save_style_file(dup_custom, false).is_err());
-        assert_eq!(store.list_styles().styles.len(), 3);
+        assert_eq!(store.list_styles().styles, before_duplicate);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2675,11 +3051,7 @@ mod tests {
         fs::write(styles_dir.join("bom-style.json"), bom_json.as_bytes()).unwrap();
 
         // Whitespace-padded filename should be skipped with a warning
-        fs::write(
-            styles_dir.join(" bad-name .json"),
-            r#"{"name":"Padded"}"#,
-        )
-        .unwrap();
+        fs::write(styles_dir.join(" bad-name .json"), r#"{"name":"Padded"}"#).unwrap();
 
         // Case-insensitive collision with default.json (on case-sensitive filesystems)
         fs::write(
@@ -2693,7 +3065,11 @@ mod tests {
         assert!(store.get_style("bom-style").is_some());
         assert_eq!(store.get_style("bom-style").unwrap().name, "BOM Profile");
         assert!(
-            snap.styles.iter().filter(|s| s.id.eq_ignore_ascii_case("default")).count() == 1,
+            snap.styles
+                .iter()
+                .filter(|s| s.id.eq_ignore_ascii_case("default"))
+                .count()
+                == 1,
             "expected exactly one default style, got {:?}",
             snap.styles.iter().map(|s| &s.id).collect::<Vec<_>>()
         );
@@ -2704,7 +3080,9 @@ mod tests {
         );
         #[cfg(not(windows))]
         assert!(
-            snap.warnings.iter().any(|w| w.contains("case-insensitive name conflict")),
+            snap.warnings
+                .iter()
+                .any(|w| w.contains("case-insensitive name conflict")),
             "expected warning for case collision, got {:?}",
             snap.warnings
         );
@@ -2776,10 +3154,9 @@ mod tests {
         let assets = dir.join("assets");
         fs::create_dir_all(&assets).unwrap();
         let png_1x1: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
         ];
         fs::write(assets.join("pic.png"), png_1x1).unwrap();
 
