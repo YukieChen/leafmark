@@ -94,6 +94,7 @@ const state = {
   modalOpen: false,
   closeRequestInFlight: false,
   editFlushPromise: null,
+  editFlushByTab: new Map(),
   editDebounceTimer: null,
   previewDebounceTimer: null,
   searchDebounceTimer: null,

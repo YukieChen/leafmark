@@ -1,7 +1,7 @@
 use crate::core::folder;
 use crate::core::model::{
     canonical_path_key, normalized_path_key, strip_windows_verbatim_prefix, DocumentTab,
-    WorkspaceState, READ_ONLY_ERROR_MSG,
+    DocumentText, WorkspaceState, READ_ONLY_ERROR_MSG,
 };
 use crate::core::storage::normalize_line_endings;
 use regex::{NoExpand, Regex, RegexBuilder};
@@ -94,6 +94,31 @@ pub struct ReplaceAllSummary {
     pub affected_tabs: usize,
     pub total_replacements: usize,
     pub updated_tabs: Vec<u64>,
+    pub skipped_tabs: Vec<u64>,
+}
+
+pub struct SearchTab {
+    pub id: u64,
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub revision: u64,
+    pub read_only: bool,
+    pub content: DocumentText,
+}
+
+pub fn snapshot_tabs(ws: &WorkspaceState, scope: SearchScope, writable_only: bool) -> Vec<SearchTab> {
+    ws.tabs.iter()
+        .filter(|tab| scope == SearchScope::AllOpenTabs || Some(tab.id) == ws.active_tab_id)
+        .filter(|tab| !writable_only || !tab.read_only)
+        .map(|tab| SearchTab {
+            id: tab.id,
+            title: tab.title.clone(),
+            path: tab.path.clone(),
+            revision: tab.revision,
+            read_only: tab.read_only,
+            content: tab.content.clone(),
+        })
+        .collect()
 }
 
 fn build_regex(options: &SearchOptions) -> Result<Option<Regex>, String> {
@@ -238,7 +263,7 @@ fn text_matches<'text, I: Iterator<Item = regex::Match<'text>>>(
     })
 }
 
-fn search_tab(tab: &DocumentTab, re: &Regex, result: &mut DocumentSearchResult) {
+fn search_tab(tab: &SearchTab, re: &Regex, result: &mut DocumentSearchResult) {
     let mut hits = re.find_iter(&tab.content);
     let start = result.matches.len();
     for m in text_matches(&tab.content, hits.by_ref().take(MAX_MATCHES_PER_TAB)) {
@@ -307,7 +332,7 @@ pub fn folder_tab_snapshot(root: &Path, tabs: &[DocumentTab]) -> Vec<(u64, PathB
                 return None;
             }
             // An excluded open buffer still shadows its on-disk version.
-            let text = searchable_text(&tab.content).then(|| tab.content.clone());
+            let text = searchable_text(&tab.content).then(|| tab.content.to_string());
             Some((tab.id, path.clone(), text))
         })
         .collect()
@@ -428,22 +453,20 @@ pub fn search_workspace(
     ws: &WorkspaceState,
     options: &SearchOptions,
 ) -> Result<DocumentSearchResult, String> {
+    search_snapshot(&snapshot_tabs(ws, options.scope, false), options)
+}
+
+pub fn search_snapshot(
+    tabs: &[SearchTab],
+    options: &SearchOptions,
+) -> Result<DocumentSearchResult, String> {
     let mut results = DocumentSearchResult::default();
     let Some(re) = build_regex(options)? else {
         return Ok(results);
     };
 
-    match options.scope {
-        SearchScope::CurrentTab => {
-            if let Some(tab) = ws.active_tab() {
-                search_tab(tab, &re, &mut results);
-            }
-        }
-        SearchScope::AllOpenTabs => {
-            for tab in &ws.tabs {
-                search_tab(tab, &re, &mut results);
-            }
-        }
+    for tab in tabs {
+        search_tab(tab, &re, &mut results);
     }
 
     Ok(results)
@@ -515,7 +538,9 @@ pub fn replace_one(
     new_content.push_str(&final_replacement);
     new_content.push_str(&tab.content[byte_end..]);
 
-    tab.commit_normalized_content(new_content);
+    if tab.commit_normalized_content(new_content) {
+        ws.record_change();
+    }
     Ok(())
 }
 
@@ -526,28 +551,30 @@ pub fn replace_all(
     options: &SearchOptions,
     replacement: &str,
 ) -> Result<ReplaceAllSummary, String> {
+    let tabs = snapshot_tabs(ws, options.scope, true);
+    let plan = plan_replacements(&tabs, options, replacement)?;
+    Ok(commit_replacements(ws, plan))
+}
+
+pub struct Replacement {
+    id: u64,
+    revision: u64,
+    count: usize,
+    changed_text: Option<DocumentText>,
+}
+
+pub fn plan_replacements(
+    tabs: &[SearchTab],
+    options: &SearchOptions,
+    replacement: &str,
+) -> Result<Vec<Replacement>, String> {
     let Some(re) = build_regex(options)? else {
-        return Ok(ReplaceAllSummary {
-            affected_tabs: 0,
-            total_replacements: 0,
-            updated_tabs: Vec::new(),
-        });
+        return Ok(Vec::new());
     };
 
     let normalized_replacement = replacement.replace("\r\n", "\n").replace('\r', "\n");
-    let target_ids: Vec<u64> = match options.scope {
-        SearchScope::CurrentTab => ws.active_tab_id.into_iter().collect(),
-        SearchScope::AllOpenTabs => ws.tabs.iter().map(|t| t.id).collect(),
-    };
-
-    let mut affected_tabs = 0usize;
-    let mut total_replacements = 0usize;
-    let mut updated_tabs = Vec::new();
-
-    for tab_id in target_ids {
-        let Some(tab) = ws.tab_mut(tab_id) else {
-            continue;
-        };
+    let mut plan = Vec::new();
+    for tab in tabs {
         if tab.read_only {
             continue;
         }
@@ -565,17 +592,44 @@ pub fn replace_all(
                 .into_owned()
         };
 
-        tab.set_content(new_content);
-        affected_tabs += 1;
-        total_replacements += count;
-        updated_tabs.push(tab_id);
+        plan.push(Replacement {
+            id: tab.id,
+            revision: tab.revision,
+            count,
+            changed_text: (tab.content != new_content.as_str()).then(|| new_content.into()),
+        });
     }
+    Ok(plan)
+}
 
-    Ok(ReplaceAllSummary {
-        affected_tabs,
+pub fn commit_replacements(ws: &mut WorkspaceState, plan: Vec<Replacement>) -> ReplaceAllSummary {
+    let mut updated_tabs = Vec::new();
+    let mut skipped_tabs = Vec::new();
+    let mut total_replacements = 0;
+    let mut changed = false;
+    for change in plan {
+        let Some(tab) = ws.tab_mut(change.id)
+            .filter(|tab| !tab.read_only && tab.revision == change.revision)
+        else {
+            skipped_tabs.push(change.id);
+            continue;
+        };
+        if let Some(text) = change.changed_text {
+            tab.install_changed_text(text);
+            changed = true;
+        }
+        total_replacements += change.count;
+        updated_tabs.push(change.id);
+    }
+    if changed {
+        ws.record_change();
+    }
+    ReplaceAllSummary {
+        affected_tabs: updated_tabs.len(),
         total_replacements,
         updated_tabs,
-    })
+        skipped_tabs,
+    }
 }
 
 #[cfg(test)]
@@ -681,7 +735,7 @@ mod tests {
         let mut ws = WorkspaceState::empty();
         let id = open_file_into_workspace(&mut ws, &path).unwrap();
         for content in ["binary\0".into(), "x".repeat(MAX_FOLDER_SEARCH_FILE_BYTES as usize + 1)] {
-            ws.tabs[0].content = content;
+            ws.tabs[0].content = content.into();
             let tabs = folder_tab_snapshot(&root.0.canonicalize().unwrap(), &ws.tabs);
             assert!(matches!(tabs.as_slice(), [(tab_id, _, None)] if *tab_id == id));
             let result = search_in_folder(&root.0, &tabs, &folder_query()).unwrap();
@@ -1060,6 +1114,65 @@ mod tests {
         // Content and revision must remain completely untouched
         assert_eq!(ws.tab(id).unwrap().content, "INSERTED alpha beta gamma");
         assert_eq!(ws.tab(id).unwrap().revision, 1);
+    }
+
+    #[test]
+    fn search_snapshot_shares_text_until_edit_and_preserves_old_revision() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document("note.md".into(), "original".into(), LineEnding::Lf);
+        let tabs = snapshot_tabs(&ws, SearchScope::CurrentTab, false);
+        assert_eq!(tabs[0].content.as_ptr(), ws.tab(id).unwrap().content.as_ptr());
+        ws.update_tab_content(id, "edited".into()).unwrap();
+        assert_eq!(tabs[0].content, "original");
+        assert_eq!(tabs[0].revision, 0);
+        let options = opts("edited", true, false, false, SearchScope::CurrentTab);
+        replace_all(&mut ws, &options, "original").unwrap();
+        assert!(!ws.tab(id).unwrap().is_dirty());
+        assert_eq!(ws.tab(id).unwrap().revision, 2);
+        replace_all(&mut ws, &opts("original", true, false, false, SearchScope::CurrentTab), "original").unwrap();
+        assert_eq!(ws.tab(id).unwrap().revision, 2);
+    }
+
+    #[test]
+    fn workspace_version_orders_replace_commit_after_intervening_tab_switch() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document("one.md".into(), "leaf".into(), LineEnding::Lf);
+        ws.new_tab();
+        let version = |ws: &WorkspaceState| {
+            serde_json::to_value(ws.snapshot()).unwrap()["stateVersion"].as_u64().unwrap()
+        };
+        let before = version(&ws);
+        let options = opts("leaf", true, false, false, SearchScope::AllOpenTabs);
+        let plan = plan_replacements(&snapshot_tabs(&ws, options.scope, true), &options, "tree").unwrap();
+        assert_eq!(version(&ws), before);
+        ws.set_active_tab(id).unwrap();
+        let switched = version(&ws);
+        assert!(switched > before);
+        commit_replacements(&mut ws, plan);
+        assert!(version(&ws) > switched);
+        assert!(ws.snapshot().active_tab.unwrap().dirty);
+    }
+
+    #[test]
+    fn replace_plan_skips_changed_closed_and_newly_read_only_tabs() {
+        let mut ws = WorkspaceState::empty();
+        let ids = ["edited", "closed", "readonly", "stable"].map(|name| {
+            ws.open_loaded_document(PathBuf::from(name), "葉1".into(), LineEnding::Lf)
+        });
+        let options = opts("葉(1)", true, false, true, SearchScope::AllOpenTabs);
+        let tabs = snapshot_tabs(&ws, options.scope, true);
+        let plan = plan_replacements(&tabs, &options, "第$1").unwrap();
+        ws.update_tab_content(ids[0], "new".into()).unwrap();
+        ws.tabs.retain(|tab| tab.id != ids[1]);
+        ws.tab_mut(ids[2]).unwrap().read_only = true;
+        let result = commit_replacements(&mut ws, plan);
+        assert_eq!(result.skipped_tabs, ids[..3]);
+        assert_eq!(result.updated_tabs, [ids[3]]);
+        assert_eq!(result.total_replacements, 1);
+        assert_eq!(ws.tab(ids[0]).unwrap().content, "new");
+        assert_eq!(ws.tab(ids[2]).unwrap().content, "葉1");
+        assert_eq!(ws.tab(ids[3]).unwrap().content, "第1");
+        assert_eq!(search_snapshot(&tabs, &options).unwrap().total_matches, 4);
     }
 
     #[test]

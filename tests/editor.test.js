@@ -4,14 +4,18 @@ import { EditorState, history, undo } from "../frontend/vendor/codemirror-bundle
 
 // state.js resolves browser references at import time. The commands use real CM states.
 const core = { async invoke(command) { throw new Error(`Unexpected command: ${command}`); } };
-globalThis.window = { __TAURI__: { core } };
+const events = new Map();
+globalThis.window = { __TAURI__: { core, event: { listen: (name, fn) => events.set(name, fn) } } };
 globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
 const editor = await import("../frontend/modules/editor.js");
 const { dom, state } = await import("../frontend/modules/state.js");
 delete globalThis.document;
 delete globalThis.window;
-const { applyWorkspace, handleEditorInput, handleReloadTabFromDisk, handleNewTab, handleSaveAll, openFilePaths } =
+const { applyWorkspace, handleEditorInput, handleReloadTabFromDisk, handleNewTab, handleSaveAll, openFilePaths, setupTauriEvents } =
   await import("../frontend/app.js");
+// Isolate the cross-tab scenario's workspace version and revision history.
+const crossTabApp = await import("../frontend/app.js?cross-tab");
+await setupTauriEvents();
 
 test("mixed CJK and alphanumeric runs", () => {
   expect(editor.countWordsAndReadingMinutes("a12中文B 𠀀あア한 café! 🚀")).toEqual({
@@ -386,6 +390,91 @@ test("clipboard image follows the selected text through edits while saving", () 
   expect(editor.getEditorText()).toBe("Xa![](pic.png)c");
 }));
 
+test("mixed drop aborts image import after open failure; image-only drop still inserts", () => withImageTab(async () => {
+  const calls = [];
+  core.invoke = async cmd => {
+    calls.push(cmd);
+    if (cmd === "open_files") throw new Error("missing");
+    return "pic.png";
+  };
+  const overlay = dom.dropOverlay;
+  dom.dropOverlay = { classList: { add() {} } };
+  try {
+    const drop = paths => events.get("tauri://drag-drop")({ payload: { paths } });
+    await drop(["missing.md", "pic.png"]);
+    expect(calls).toEqual(["open_files"]);
+    expect(editor.getEditorText()).toBe("a");
+    await drop(["pic.png"]);
+    expect(editor.getEditorText()).toBe("![](pic.png)a");
+  } finally {
+    dom.dropOverlay = overlay;
+  }
+}));
+
+for (const openedTabIds of [[0], []]) {
+  test(`#100: resolved open errors with ${openedTabIds.length} opened tabs stop mixed drop`, () =>
+    withImageTab(() => withWorkspace(async () => {
+      const tab = { id: 0, path: "a.txt", content: "a", revision: 0 };
+      state.workspace = { activeTabId: 0, activeTab: tab, tabs: [tab] };
+      dom.dropOverlay = { classList: { add() {} } };
+      const imports = [];
+      core.invoke = async (cmd, args) => {
+        if (cmd === "open_files") return {
+          workspace: state.workspace, openedTabIds, errors: [{ path: "missing.md", message: "missing" }],
+        };
+        if (cmd === "import_dropped_image") imports.push(args.tabId);
+        return "pic.png";
+      };
+      const drop = paths => events.get("tauri://drag-drop")({ payload: { paths } });
+      try {
+        await drop([...(openedTabIds.length ? ["a.txt"] : []), "missing.md", "pic.png"]);
+        expect(imports).toEqual([]);
+        expect(editor.getEditorText()).toBe("a");
+        expect(dom.statusMessage.textContent).toBe(t("status.openFilesFailedCount", { count: 1, msg: "missing" }));
+        await drop(["pic.png"]);
+        expect(imports).toEqual([0]);
+        expect(editor.getEditorText()).toBe("![](pic.png)a");
+      } finally {
+        clearTimeout(state.statusClearTimer);
+      }
+    })));
+}
+
+test("#100: mixed drop reports open errors despite pending local input", () => withImageTab(() =>
+  withWorkspace(async () => {
+    const tab = { id: 0, path: "a.txt", content: "a", revision: 0, dirty: false };
+    const workspace = { activeTabId: 0, activeTab: tab, tabs: [tab] };
+    state.workspace = workspace;
+    dom.dropOverlay = { classList: { add() {} } };
+    const opening = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const imports = [];
+    core.invoke = async (cmd, args) => {
+      if (cmd === "open_files") {
+        opening.resolve(args.paths);
+        return reply.promise;
+      }
+      if (cmd === "import_dropped_image") imports.push(args.tabId);
+      return "pic.png";
+    };
+    const paths = ["a.txt", "missing.md", "pic.png"];
+    const drop = events.get("tauri://drag-drop")({ payload: { paths } });
+    expect(await opening.promise).toEqual(["a.txt", "missing.md"]);
+    view.dispatch({ changes: { from: 1, insert: "!" } });
+    state.editDebounceTimer = setTimeout(() => {}, 1000);
+    try {
+      reply.resolve({ workspace, openedTabIds: [0], errors: [{ path: "missing.md", message: "missing" }] });
+      await drop;
+      expect(imports).toEqual([]);
+      expect(editor.getEditorText()).toBe("a!");
+      expect(dom.statusMessage.textContent).toBe(t("status.openFilesFailedCount", { count: 1, msg: "missing" }));
+    } finally {
+      clearTimeout(state.editDebounceTimer);
+      clearTimeout(state.statusClearTimer);
+    }
+  })
+));
+
 test("image drop uses the original range even after selection moves", () => withImageTab(async () => {
   core.invoke = async () => "pic.png";
   const pending = editor.handleDroppedImages(["pic.png"]);
@@ -450,7 +539,7 @@ async function withWorkspace(run) {
   try {
     for (const key of ["tabList", "folderTree", "quickOpen", "emptyState", "workspace",
       "statusPath", "statusEol", "preview", "previewPane", "outlineList", "outlinePane",
-      "btnOutline", "miOutline"]) dom[key] = element();
+      "btnOutline", "miOutline", "searchResults", "searchSummary", "searchTruncated"]) dom[key] = element();
     state.displayPrefs = { ...state.displayPrefs, outlineOpen: true };
     const pending = run();
     if (pending) await pending;
@@ -460,6 +549,117 @@ async function withWorkspace(run) {
     delete globalThis.document;
   }
 }
+
+test("#101: later Rust commit wins despite earlier Replace All request", () => withTab(() =>
+  withWorkspace(async () => {
+    const { initSearch, handleReplaceAll } = await import("../frontend/modules/search.js");
+    const { invoke } = core;
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const tab = { id: 0, path: "a.txt", content: "a", revision: 0, dirty: false };
+    const first = { stateVersion: 1, tabs: [tab], activeTabId: 0, activeTab: tab };
+    const changed = { ...tab, content: "b", revision: 1, dirty: true };
+    const second = { ...first, stateVersion: 2, tabs: [changed], activeTab: changed };
+    state.workspace = first;
+    state.searchOptions = { scope: "allOpenTabs" };
+    dom.searchInput = { value: "a" };
+    dom.replaceInput = { value: "b" };
+    dom.searchError = { classList: { add() {}, remove() {} } };
+    dom.statusMessage = { classList: { toggle() {} } };
+    const recovery = [];
+    initSearch({ beginWorkspaceMutation: () => 1, applyWorkspace,
+      flushPendingEdit: async () => true,
+      scheduleRecoverySnapshot: ms => recovery.push([ms, state.workspace.tabs[0].dirty]) });
+    core.invoke = async cmd => {
+      if (cmd === "search_documents") return { matches: [] };
+      if (cmd !== "replace_all_documents") throw new Error(cmd);
+      started.resolve();
+      return reply.promise;
+    };
+    try {
+      const pending = handleReplaceAll();
+      await started.promise;
+      expect(applyWorkspace(first, { seq: 2 })).toBe(true);
+      reply.resolve({ workspace: second, totalReplacements: 1, affectedTabs: 1 });
+      await pending;
+      expect(editor.getEditorText()).toBe("b");
+      expect(state.workspace.tabs[0].dirty).toBe(true);
+      expect(state.workspace.activeTab.dirty).toBe(true);
+      expect(recovery).toEqual([[300, true]]);
+      expect(applyWorkspace({ ...first, activeTab: null, activeTabId: null }, { seq: 3 })).toBe(false);
+      expect(applyWorkspace(second, { seq: 1 })).toBe(true);
+      view.dispatch({ changes: { from: 1, insert: "!" } });
+      state.editFlushPromise = new Promise(() => {});
+      state.editFlushByTab = new Map([[0, state.editFlushPromise]]);
+      expect(applyWorkspace({ ...second, stateVersion: 3 }, { seq: 1 })).toBe(false);
+      expect(editor.getEditorText()).toBe("b!");
+    } finally {
+      clearTimeout(state.statusClearTimer);
+      core.invoke = invoke;
+    }
+  })
+));
+
+test("#101: Replace All updates B while A is still flushing", () => withImageTab(() =>
+  withWorkspace(async () => {
+    const { initSearch, handleReplaceAll } = await import("../frontend/modules/search.js");
+    const a = { id: 0, path: "a.txt", content: "a", revision: 0, dirty: false };
+    const b = { id: 1, path: "b.txt", content: "leaf", revision: 0, dirty: false };
+    state.workspace = { stateVersion: 1, tabs: [a, b], activeTabId: 0, activeTab: a };
+    state.searchOptions = { scope: "allOpenTabs" };
+    dom.searchInput = { value: "leaf" };
+    dom.replaceInput = { value: "tree" };
+    dom.searchError = { classList: { add() {}, remove() {} } };
+    const recovery = [];
+    initSearch({ beginWorkspaceMutation: () => 0, applyWorkspace: crossTabApp.applyWorkspace,
+      flushPendingEdit: async () => true, scheduleRecoverySnapshot: ms => recovery.push(ms) });
+    const replacing = Promise.withResolvers();
+    const replaceReply = Promise.withResolvers();
+    const opening = Promise.withResolvers();
+    const openReply = Promise.withResolvers();
+    const flushing = Promise.withResolvers();
+    const flushReply = Promise.withResolvers();
+    core.invoke = async (cmd, args) => {
+      switch (cmd) {
+        case "replace_all_documents": replacing.resolve(); return replaceReply.promise;
+        case "open_files": opening.resolve(); return openReply.promise;
+        case "update_tab_content": flushing.resolve(args); return flushReply.promise;
+        case "search_documents": return { matches: [] };
+        default: throw new Error(cmd);
+      }
+    };
+    try {
+      const replace = handleReplaceAll();
+      await replacing.promise;
+      const open = crossTabApp.openFilePaths(["b.txt"]);
+      await opening.promise;
+      view.dispatch({ changes: { from: 1, insert: "!" } });
+      crossTabApp.handleEditorInput();
+      const workspace = { stateVersion: 2, tabs: [a, b], activeTabId: 1, activeTab: b };
+      openReply.resolve({ workspace, openedTabIds: [1], errors: [] });
+      await open;
+      expect(editor.getEditorText()).toBe("leaf");
+      expect(await flushing.promise).toEqual({ tabId: 0, content: "a!" });
+      const changed = { ...b, content: "tree", revision: 1, dirty: true };
+      replaceReply.resolve({ totalReplacements: 1, affectedTabs: 1,
+        workspace: { ...workspace, stateVersion: 3, tabs: [a, changed], activeTab: changed } });
+      await replace;
+      expect(editor.getEditorText()).toBe("tree");
+      expect(state.workspace.activeTab).toMatchObject(changed);
+      expect(state.workspace.tabs[1]).toMatchObject({ revision: 1, dirty: true });
+      expect(recovery).toEqual([300]);
+    } finally {
+      flushReply.resolve({ tabId: 0, revision: 1, dirty: true });
+      await state.editFlushPromise;
+      clearTimeout(state.editDebounceTimer);
+      clearTimeout(state.statusClearTimer);
+      clearTimeout(state.recoveryDebounceTimer);
+      clearInterval(state.recoveryMaxTimer);
+    }
+    expect(editor.getEditorText()).toBe("tree");
+    expect(state.workspace.tabs[0].dirty).toBe(true);
+  })
+));
 
 test("reload_preserves_edits_made_after_request", () => withTab(() =>
   withWorkspace(async () => {
@@ -652,6 +852,7 @@ test("Save As switches Markdown to Python without losing pending edits or contin
     expect(cm.markdownLanguage.isActiveAt(view.state, 0)).toBe(true);
     view.dispatch({ changes: { from: 4, insert: "b" }, selection: { anchor: 5 } });
     state.editFlushPromise = new Promise(() => {});
+    state.editFlushByTab = new Map([[0, state.editFlushPromise]]);
 
     applyWorkspace({ activeTabId: 0, activeTab: { ...saved, content: "1. " }, tabs: [saved] });
 

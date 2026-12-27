@@ -1,6 +1,7 @@
 use crate::core::storage::LoadedFile;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// File size threshold above which an editable file enters large-file mode (2 MiB).
 pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
@@ -183,17 +184,52 @@ pub struct ExternalChange {
     pub is_dirty: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskBaseline {
+    Untitled,
+    Known(DiskFingerprint),
+    UnknownAfterWrite,
+    UnverifiedRecovery,
+}
+
+/// Immutable LF text. Snapshots share the buffer; its dirty-check hash cannot drift.
+#[derive(Debug, Clone)]
+pub struct DocumentText {
+    text: Arc<String>,
+    hash: u64,
+}
+
+impl From<String> for DocumentText {
+    fn from(text: String) -> Self {
+        Self { hash: hash_content(&text), text: Arc::new(text) }
+    }
+}
+
+impl std::ops::Deref for DocumentText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq<&str> for DocumentText {
+    fn eq(&self, other: &&str) -> bool {
+        self.text.as_str() == *other
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentTab {
     pub id: u64,
     pub recovery_id: String,
     pub path: Option<PathBuf>,
     pub title: String,
-    pub content: String,
+    pub content: DocumentText,
     pub saved_content_hash: u64,
     pub line_ending: LineEnding,
     pub saved_line_ending: LineEnding,
-    pub disk_fingerprint: Option<DiskFingerprint>,
+    pub disk_baseline: DiskBaseline,
     pub dismissed_external_fingerprint: Option<DiskFingerprint>,
     pub disk_deleted_dismissed: bool,
     pub read_only: bool,
@@ -214,8 +250,8 @@ fn new_recovery_id() -> String {
 
 impl DocumentTab {
     pub fn new_untitled(id: u64, untitled_index: u64) -> Self {
-        let content = String::new();
-        let saved_content_hash = hash_content(&content);
+        let content = DocumentText::from(String::new());
+        let saved_content_hash = content.hash;
         Self {
             id,
             recovery_id: new_recovery_id(),
@@ -225,7 +261,7 @@ impl DocumentTab {
             saved_content_hash,
             line_ending: LineEnding::Lf,
             saved_line_ending: LineEnding::Lf,
-            disk_fingerprint: None,
+            disk_baseline: DiskBaseline::Untitled,
             dismissed_external_fingerprint: None,
             disk_deleted_dismissed: false,
             read_only: false,
@@ -255,21 +291,22 @@ impl DocumentTab {
         line_ending: LineEnding,
         disk_fingerprint: Option<DiskFingerprint>,
     ) -> Self {
-        let saved_content_hash = hash_content(&normalized_content);
+        let content = DocumentText::from(normalized_content);
+        let saved_content_hash = content.hash;
         let title = extract_title(&clean_path);
         let file_size_bytes = disk_fingerprint
             .map(|fp| fp.len)
-            .unwrap_or(normalized_content.len() as u64);
+            .unwrap_or(content.len() as u64);
         Self {
             id,
             recovery_id: new_recovery_id(),
             path: Some(clean_path),
             title,
-            content: normalized_content,
+            content,
             saved_content_hash,
             line_ending,
             saved_line_ending: line_ending,
-            disk_fingerprint,
+            disk_baseline: disk_fingerprint.map_or(DiskBaseline::UnverifiedRecovery, DiskBaseline::Known),
             dismissed_external_fingerprint: None,
             disk_deleted_dismissed: false,
             read_only: false,
@@ -308,7 +345,7 @@ impl DocumentTab {
         if self.read_only {
             return false;
         }
-        hash_content(&self.content) != self.saved_content_hash
+        self.content.hash != self.saved_content_hash
             || self.line_ending != self.saved_line_ending
     }
 
@@ -321,17 +358,28 @@ impl DocumentTab {
 
     /// Commit already LF-normalized content and advance `revision` only when it actually changed.
     pub(crate) fn commit_normalized_content(&mut self, new_content: String) -> bool {
-        if new_content == self.content {
+        if self.content == new_content.as_str() {
             return false;
         }
-        self.content = new_content;
-        self.revision += 1;
+        self.install_changed_text(new_content.into());
         true
+    }
+
+    pub(super) fn install_changed_text(&mut self, content: DocumentText) {
+        self.content = content;
+        self.revision += 1;
     }
 
     pub fn set_content(&mut self, content: String) -> bool {
         let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
         self.commit_normalized_content(normalized)
+    }
+
+    pub fn disk_fingerprint(&self) -> Option<DiskFingerprint> {
+        match self.disk_baseline {
+            DiskBaseline::Known(fp) => Some(fp),
+            DiskBaseline::Untitled | DiskBaseline::UnknownAfterWrite | DiskBaseline::UnverifiedRecovery => None,
+        }
     }
 
     pub fn mark_saved(&mut self, new_path: Option<PathBuf>) {
@@ -341,11 +389,15 @@ impl DocumentTab {
             self.path = Some(clean);
         }
         self.recovery_id = new_recovery_id();
-        self.saved_content_hash = hash_content(&self.content);
+        self.saved_content_hash = self.content.hash;
         self.saved_line_ending = self.line_ending;
-        self.disk_fingerprint = self.path.as_deref().and_then(read_disk_fingerprint);
+        self.disk_baseline = match self.path.as_deref() {
+            None => DiskBaseline::Untitled,
+            Some(path) => read_disk_fingerprint(path)
+                .map_or(DiskBaseline::UnknownAfterWrite, DiskBaseline::Known),
+        };
         self.file_size_bytes = self
-            .disk_fingerprint
+            .disk_fingerprint()
             .map(|fp| fp.len)
             .unwrap_or(self.content.len() as u64);
         self.disk_deleted_dismissed = false;
@@ -358,14 +410,9 @@ impl DocumentTab {
         let Some(ref path) = self.path else {
             return false;
         };
-        let current_fp = read_disk_fingerprint(path);
         // Dismissing the notification never authorizes a write.
-        match current_fp {
-            None => self.disk_fingerprint.is_some(),
-            Some(current) => {
-                self.disk_deleted_dismissed || self.disk_fingerprint.is_some_and(|fp| fp != current)
-            }
-        }
+        self.disk_deleted_dismissed || self.disk_fingerprint().is_none()
+            || self.disk_fingerprint() != read_disk_fingerprint(path)
     }
 
     pub fn to_summary(&self) -> TabSummary {
@@ -389,7 +436,7 @@ impl DocumentTab {
             id: self.id,
             path: self.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             title: self.title.clone(),
-            content: self.content.clone(),
+            content: self.content.to_string(),
             dirty: self.is_dirty(),
             line_ending: self.line_ending,
             revision: self.revision,
@@ -438,6 +485,7 @@ pub struct TabDetail {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceSnapshot {
+    pub state_version: u64,
     pub tabs: Vec<TabSummary>,
     pub active_tab_id: Option<u64>,
     pub active_tab: Option<TabDetail>,
@@ -458,6 +506,7 @@ pub enum CloseTabOutcome {
 
 #[derive(Debug)]
 pub struct WorkspaceState {
+    state_version: u64,
     pub tabs: Vec<DocumentTab>,
     pub active_tab_id: Option<u64>,
     pub next_id: u64,
@@ -481,10 +530,23 @@ impl WorkspaceState {
     /// Create an empty workspace with no open tabs.
     pub fn empty() -> Self {
         Self {
+            state_version: 0,
             tabs: Vec::new(),
             active_tab_id: None,
             next_id: 1,
             untitled_counter: 1,
+        }
+    }
+
+    /// Order commits under the workspace lock, not requests or snapshot reads.
+    pub(crate) fn record_change(&mut self) {
+        self.state_version = self.state_version.saturating_add(1);
+    }
+
+    fn activate_existing(&mut self, id: u64) {
+        if self.active_tab_id != Some(id) {
+            self.active_tab_id = Some(id);
+            self.record_change();
         }
     }
 
@@ -501,6 +563,7 @@ impl WorkspaceState {
         let tab = DocumentTab::new_untitled(id, untitled_idx);
         self.tabs.push(tab);
         self.active_tab_id = Some(id);
+        self.record_change();
         self.tabs.last().expect("tab was just pushed")
     }
 
@@ -544,7 +607,7 @@ impl WorkspaceState {
         line_ending: LineEnding,
     ) -> u64 {
         if let Some(existing_id) = self.find_tab_by_path(&path) {
-            self.active_tab_id = Some(existing_id);
+            self.activate_existing(existing_id);
             return existing_id;
         }
 
@@ -563,7 +626,7 @@ impl WorkspaceState {
         chunk_count: u64,
     ) -> u64 {
         if let Some(existing_id) = self.find_tab_by_path(&path) {
-            self.active_tab_id = Some(existing_id);
+            self.activate_existing(existing_id);
             return existing_id;
         }
 
@@ -602,6 +665,7 @@ impl WorkspaceState {
         }
 
         self.active_tab_id = Some(id);
+        self.record_change();
         id
     }
 
@@ -620,11 +684,12 @@ impl WorkspaceState {
             if let Some(id) = &entry.recovery_id {
                 tab.recovery_id.clone_from(id);
             }
-            tab.content = content;
+            tab.content = content.into();
             tab.line_ending = entry.line_ending;
             tab.revision += 1;
         }
         self.active_tab_id = Some(target_id);
+        self.record_change();
         target_id
     }
 
@@ -641,16 +706,13 @@ impl WorkspaceState {
                 tab.recovery_id.clone_from(id);
             }
             if let Some(original) = entry.disk_fingerprint {
-                tab.disk_fingerprint = Some(original);
-            } else if tab.disk_fingerprint.is_some()
+                tab.disk_baseline = DiskBaseline::Known(original);
+            } else if tab.disk_fingerprint().is_some()
                 && (tab.saved_content_hash != hash_content(&normalized_content)
                     || tab.saved_line_ending != entry.line_ending)
             {
                 // Legacy snapshots cannot prove the differing disk copy is safe to replace.
-                tab.disk_fingerprint = Some(DiskFingerprint {
-                    modified_ms: Some(0),
-                    len: u64::MAX,
-                });
+                tab.disk_baseline = DiskBaseline::UnverifiedRecovery;
             }
         };
 
@@ -668,14 +730,15 @@ impl WorkspaceState {
                 if let Some(tab) = self.tab_mut(existing_id) {
                     restore_baseline(tab);
                     let changed =
-                        tab.content != normalized_content || tab.line_ending != entry.line_ending;
-                    tab.content = normalized_content;
+                        tab.content != normalized_content.as_str() || tab.line_ending != entry.line_ending;
+                    tab.content = normalized_content.into();
                     tab.line_ending = entry.line_ending;
                     if changed {
                         tab.revision += 1;
                     }
                 }
                 self.active_tab_id = Some(existing_id);
+                self.record_change();
                 return (existing_id, true);
             }
 
@@ -697,22 +760,16 @@ impl WorkspaceState {
                     Some(loaded.fingerprint),
                 ),
                 None => {
-                    // If a file still exists on disk (e.g. > 20 MiB or non-UTF-8),
-                    // set a sentinel fingerprint so saving forces external conflict confirmation.
-                    let sentinel_fp = read_disk_fingerprint(&clean_path).map(|_| DiskFingerprint {
-                        modified_ms: Some(0),
-                        len: u64::MAX,
-                    });
                     DocumentTab {
                         id,
                         recovery_id: new_recovery_id(),
                         path: Some(clean_path.clone()),
                         title: extract_title(&clean_path),
-                        content: String::new(),
+                        content: String::new().into(),
                         saved_content_hash: hash_content(""),
                         line_ending: LineEnding::Lf,
                         saved_line_ending: LineEnding::Lf,
-                        disk_fingerprint: sentinel_fp,
+                        disk_baseline: DiskBaseline::UnverifiedRecovery,
                         dismissed_external_fingerprint: None,
                         disk_deleted_dismissed: false,
                         read_only: false,
@@ -724,17 +781,11 @@ impl WorkspaceState {
                 }
             };
             restore_baseline(&mut restored_tab);
-            restored_tab.content = normalized_content;
+            restored_tab.content = normalized_content.into();
             restored_tab.line_ending = entry.line_ending;
             restored_tab.revision += 1;
 
-            if self.tabs.len() == 1 && self.tabs[0].is_pristine_untitled() {
-                self.tabs[0] = restored_tab;
-            } else {
-                self.tabs.push(restored_tab);
-            }
-            self.active_tab_id = Some(id);
-            return (id, true);
+            return (self.activate_loaded(restored_tab), true);
         }
 
         let target_id = self.restore_as_untitled_draft(normalized_content, entry);
@@ -754,12 +805,13 @@ impl WorkspaceState {
         }
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
+        self.record_change();
         Ok(true)
     }
 
     pub fn set_active_tab(&mut self, tab_id: u64) -> Result<(), String> {
         if self.tabs.iter().any(|t| t.id == tab_id) {
-            self.active_tab_id = Some(tab_id);
+            self.activate_existing(tab_id);
             Ok(())
         } else {
             Err(format!("Tab {tab_id} not found"))
@@ -791,8 +843,12 @@ impl WorkspaceState {
         if tab.read_only {
             return Err(READ_ONLY_ERROR_MSG.to_string());
         }
-        tab.set_content(content);
-        Ok(tab.is_dirty())
+        let changed = tab.set_content(content);
+        let dirty = tab.is_dirty();
+        if changed {
+            self.record_change();
+        }
+        Ok(dirty)
     }
 
     pub fn set_tab_line_ending(
@@ -809,6 +865,7 @@ impl WorkspaceState {
         if tab.line_ending != line_ending {
             tab.line_ending = line_ending;
             tab.revision += 1;
+            self.record_change();
         }
         Ok(self.snapshot())
     }
@@ -826,7 +883,7 @@ impl WorkspaceState {
             return Err("This tab is not in read-only chunk viewer mode".to_string());
         }
         if tab.path.as_ref() != Some(&loaded.path)
-            || tab.disk_fingerprint != baseline
+            || tab.disk_fingerprint() != baseline
             || baseline != Some(loaded.fingerprint)
         {
             return Err("STALE_CHUNK: File changed; reload before navigating".into());
@@ -834,13 +891,13 @@ impl WorkspaceState {
         let (chunk_index, chunk_count) = loaded.chunk.ok_or("Expected a read-only chunk")?;
         let file_size_bytes = loaded.fingerprint.len;
         let line_ending = loaded.line_ending;
-        let changed = loaded.content != tab.content
+        let changed = tab.content != loaded.content.as_str()
             || line_ending != tab.line_ending
             || chunk_index != tab.chunk_index
             || chunk_count != tab.chunk_count
             || file_size_bytes != tab.file_size_bytes;
-        tab.content = loaded.content;
-        tab.saved_content_hash = hash_content(&tab.content);
+        tab.content = loaded.content.into();
+        tab.saved_content_hash = tab.content.hash;
         tab.line_ending = line_ending;
         tab.saved_line_ending = line_ending;
         tab.file_size_bytes = file_size_bytes;
@@ -848,6 +905,7 @@ impl WorkspaceState {
         tab.chunk_count = chunk_count.max(1);
         if changed {
             tab.revision += 1;
+            self.record_change();
         }
         Ok(self.snapshot())
     }
@@ -867,6 +925,7 @@ impl WorkspaceState {
         }
 
         let removed = self.tabs.remove(idx);
+        self.record_change();
 
         if self.active_tab_id == Some(tab_id) {
             self.active_tab_id = if self.tabs.is_empty() {
@@ -904,9 +963,9 @@ impl WorkspaceState {
             };
             let fingerprint = read_disk_fingerprint(path);
             let status = match fingerprint {
-                None if !tab.disk_deleted_dismissed && tab.disk_fingerprint.is_some() => "deleted",
+                None if !tab.disk_deleted_dismissed => "deleted",
                 Some(current) if tab.disk_deleted_dismissed
-                    || (tab.disk_fingerprint.is_some_and(|fp| fp != current)
+                    || (tab.disk_fingerprint() != Some(current)
                         && fingerprint != tab.dismissed_external_fingerprint) => "modified",
                 _ => continue,
             };
@@ -935,23 +994,24 @@ impl WorkspaceState {
             return Err("STALE_RELOAD: Document revision or path changed".into());
         }
         let (index, count) = loaded.chunk.unwrap_or((0, 1));
-        let changed = loaded.content != tab.content || loaded.line_ending != tab.line_ending
+        let changed = tab.content != loaded.content.as_str() || loaded.line_ending != tab.line_ending
             || loaded.chunk.is_some() != tab.read_only || index != tab.chunk_index
             || count != tab.chunk_count || loaded.fingerprint.len != tab.file_size_bytes;
-        tab.content = loaded.content;
-        tab.saved_content_hash = hash_content(&tab.content);
+        tab.content = loaded.content.into();
+        tab.saved_content_hash = tab.content.hash;
         tab.line_ending = loaded.line_ending;
         tab.saved_line_ending = loaded.line_ending;
         tab.read_only = loaded.chunk.is_some();
         tab.chunk_index = index;
         tab.chunk_count = count;
-        tab.disk_fingerprint = Some(loaded.fingerprint);
+        tab.disk_baseline = DiskBaseline::Known(loaded.fingerprint);
         tab.dismissed_external_fingerprint = None;
         tab.file_size_bytes = loaded.fingerprint.len;
         tab.disk_deleted_dismissed = false;
         if changed {
             tab.revision += 1;
         }
+        self.record_change();
         Ok(self.snapshot())
     }
 
@@ -959,6 +1019,7 @@ impl WorkspaceState {
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.dismissed_external_fingerprint = fp;
             tab.disk_deleted_dismissed = fp.is_none();
+            self.record_change();
         }
     }
 
@@ -966,6 +1027,7 @@ impl WorkspaceState {
         let tabs = self.tabs.iter().map(DocumentTab::to_summary).collect();
         let active_tab = self.active_tab().map(DocumentTab::to_detail);
         WorkspaceSnapshot {
+            state_version: self.state_version,
             tabs,
             active_tab_id: self.active_tab_id,
             active_tab,
@@ -1341,7 +1403,7 @@ mod tests {
         // Dismiss clears external change until modified again.
         ws.dismiss_external_change(del_id, None);
         assert!(ws.tab(del_id).unwrap().disk_deleted_dismissed);
-        assert!(ws.tab(del_id).unwrap().disk_fingerprint.is_some());
+        assert!(ws.tab(del_id).unwrap().disk_fingerprint().is_some());
         let remaining = ws.check_external_changes();
         assert!(remaining.is_empty());
         assert!(ws.tab(del_id).unwrap().has_external_conflict());

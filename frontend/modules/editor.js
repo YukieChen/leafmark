@@ -1008,7 +1008,8 @@ async function handleImagePaste(file, view) {
   }
 }
 
-export async function handleDroppedImages(imagePaths) {
+export async function handleDroppedImages(imagePaths, expectedTabId = state.workspace.activeTabId) {
+  if (state.workspace.activeTabId !== expectedTabId) return;
   if (!editorView || !imagePaths || imagePaths.length === 0) return;
   if (state.workspace.activeTab?.readOnly || editorView.state.readOnly) {
     setStatusMessage(t("image.readOnlyDrop"), true);

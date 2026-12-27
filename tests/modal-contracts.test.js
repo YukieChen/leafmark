@@ -358,6 +358,39 @@ test("#93: consecutive dismissals accept only the latest refresh and stop checki
   expect(checks).toHaveLength(3);
 });
 
+test("recovery failures back off, stop, and reset after edits and success", async () => {
+  const tab = state.workspace.activeTab;
+  Object.assign(tab, { id: 104, path: "draft.txt", dirty: true, content: "", revision: 1 });
+  state.workspace.activeTabId = tab.id;
+  const timers = { setTimeout, clearTimeout };
+  let attempts = 0;
+  tauriApi.core.invoke = async cmd => {
+    if (cmd === "update_tab_content") return { tabId: tab.id, dirty: true, revision: ++tab.revision };
+    if (cmd === "save_recovery_snapshot" && ++attempts !== 6) throw new Error("disk full");
+  };
+  try {
+    globalThis.setTimeout = (fn, delay) => Object.assign(() => fn(), { delay });
+    globalThis.clearTimeout = () => {};
+    app.handleEditorInput();
+    for (const delay of [5000, 15000, 30000]) {
+      await state.recoveryDebounceTimer();
+      expect(state.recoveryDebounceTimer?.delay).toBe(delay);
+    }
+    await state.recoveryDebounceTimer();
+    expect(state.recoveryDebounceTimer).toBeNull();
+    expect(state.recoveryMaxTimer).toBeNull();
+    app.handleEditorInput();
+    await state.recoveryDebounceTimer();
+    expect(state.recoveryDebounceTimer.delay).toBe(5000);
+    await state.recoveryDebounceTimer();
+    expect(attempts).toBe(6);
+    expect(state.recoveryDebounceTimer).toBeNull();
+    expect(state.recoveryMaxTimer).toBeNull();
+  } finally {
+    Object.assign(globalThis, timers);
+  }
+});
+
 test("failed_close_retries_paused_checkpoint_without_new_input", async () => {
   const tab = state.workspace.activeTab;
   Object.assign(tab, { id: 95, path: "draft.txt", dirty: true, content: "", revision: 1 });
@@ -919,7 +952,36 @@ const formats = [
   ["docx", "btnExportRunDocx", "export_tab_to_docx"],
   ["pdf", "btnExportRunPdf", "export_tab_to_pdf"],
 ];
+test("pending input during diagram extraction cancels export before IPC", async () => {
+  await ex.openExportModal("html");
+  state.mermaidExportMode = "rendered";
+  let pending = false;
+  ex.initExport({ hasPendingEdit: () => pending });
+  try {
+    const extraction = deferCommand("extract_tab_mermaid_blocks");
+    const run = dom.btnExportRunHtml.emit("click");
+    await extraction.started;
+    pending = true;
+    extraction.resolve({ revision: 8, blocks: [] });
+    await run;
+    expect(calls.some(([cmd]) => cmd === "export_markdown_html")).toBe(false);
+    expect(dom.exportStatus.textContent).not.toBe("");
+  } finally {
+    ex.initExport({ hasPendingEdit: () => false });
+  }
+});
+
 for (const [format, key, command] of formats) {
+  test(`${format}: rendered export submits extraction revision even for empty blocks`, async () => {
+    await ex.openExportModal(format);
+    state.mermaidExportMode = "rendered";
+    const extraction = deferCommand("extract_tab_mermaid_blocks");
+    const run = dom[key].emit("click");
+    await extraction.started;
+    extraction.resolve({ revision: 7, blocks: [] });
+    await run;
+    expect(calls.find(([cmd]) => cmd === command)?.[1].expectedRevision).toBe(7);
+  });
   for (const outcome of ["success", "failure"]) {
     test(`R2-m-01: late ${format} ${outcome} cannot write into a reopened dialog`, async () => {
       await ex.openExportModal(format);

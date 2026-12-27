@@ -1,5 +1,14 @@
 import { renderMermaidDiagram } from "./preview-enhance.js";
 
+export async function prepareDiagramSnapshot({ revision, blocks }, options) {
+  if (!Number.isSafeInteger(revision) || !Array.isArray(blocks)) {
+    throw new Error("STALE_EXPORT_REVISION");
+  }
+  const assets = await prepareMermaidExportAssets(blocks, options);
+  const field = options.format === "docx" ? "mermaidPngs" : "mermaidSvgs";
+  return { expectedRevision: revision, [field]: assets };
+}
+
 export async function prepareMermaidExportAssets(blocks, {
   mode = "rendered",
   format = "html",

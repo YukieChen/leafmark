@@ -4,6 +4,7 @@
 
 use crate::core::assets::inline_local_images_in_html;
 use crate::core::markdown::render_markdown_for_export;
+use crate::core::model::{DocumentTab, READ_ONLY_ERROR_MSG};
 use crate::core::paths::resolve_app_data_dir;
 use crate::core::storage;
 use crate::core::syntax::escape_html;
@@ -15,7 +16,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::LazyLock;
+use std::sync::{mpsc, LazyLock};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -25,6 +26,36 @@ pub const DEFAULT_STYLE_ID: &str = "default";
 pub const PRINT_BW_STYLE_ID: &str = "print-bw";
 pub const EXPORT_STYLES_SUBDIR: &str = "export-styles";
 pub const EXPORT_STATE_FILE: &str = "export-state.json";
+
+#[derive(Serialize)]
+pub struct DiagramSnapshot {
+    pub revision: u64,
+    pub blocks: Vec<String>,
+}
+
+pub fn diagram_snapshot(tab: &DocumentTab) -> DiagramSnapshot {
+    DiagramSnapshot {
+        revision: tab.revision,
+        blocks: crate::core::markdown::extract_mermaid_blocks(&tab.content),
+    }
+}
+
+pub fn export_markdown(
+    tab: &DocumentTab,
+    expected_revision: Option<u64>,
+    has_diagram_assets: bool,
+) -> Result<String, String> {
+    if has_diagram_assets && expected_revision.is_none() {
+        return Err("STALE_EXPORT_REVISION: Missing diagram revision".into());
+    }
+    if expected_revision.is_some_and(|expected| expected != tab.revision) {
+        return Err("STALE_EXPORT_REVISION: Document changed during export".into());
+    }
+    if tab.read_only {
+        return Err(READ_ONLY_ERROR_MSG.into());
+    }
+    Ok(tab.content.to_string())
+}
 
 pub(crate) fn ensure_export_extension_safe(path: &Path, ext: &str) -> Result<(PathBuf, bool), String> {
     if path.extension().is_some_and(|s| s.eq_ignore_ascii_case(ext)) {
@@ -1625,13 +1656,14 @@ pub fn build_print_document_with_base_dir(
 }
 
 struct TempExportGuard {
+    deadline: Option<Instant>,
     html_path: PathBuf,
     pdf_path: PathBuf,
     profile_dir: PathBuf,
 }
 
 impl TempExportGuard {
-    fn new(html: &str) -> Result<Self, String> {
+    fn new(html: &str, deadline: Option<Instant>) -> Result<Self, String> {
         let pid = std::process::id();
         let tmp_root = std::env::temp_dir();
         // Never reuse a profile left by a previous process with the same PID.
@@ -1645,6 +1677,7 @@ impl TempExportGuard {
             }
         };
         let guard = Self {
+            deadline,
             html_path: profile_dir.join("input.html"),
             pdf_path: profile_dir.join("output.pdf"),
             profile_dir,
@@ -1663,9 +1696,13 @@ impl Drop for TempExportGuard {
             if fs::remove_dir_all(&self.profile_dir).is_ok() || !self.profile_dir.exists() {
                 break;
             }
-            if attempt < 4 {
-                std::thread::sleep(Duration::from_millis(50));
+            let delay = Duration::from_millis(50);
+            if attempt == 4 || self.deadline.is_some_and(|end| {
+                end.saturating_duration_since(Instant::now()) <= delay
+            }) {
+                break;
             }
+            std::thread::sleep(delay);
         }
     }
 }
@@ -1763,12 +1800,32 @@ fn drain_stderr_capped(mut stderr: ChildStderr, max_bytes: usize) -> String {
     String::from_utf8_lossy(&captured).trim().to_string()
 }
 
-fn join_stderr(handle: Option<std::thread::JoinHandle<String>>) -> String {
-    handle.and_then(|h| h.join().ok()).unwrap_or_default()
+const PDF_TIMEOUT_ERROR: &str = "PDF export timed out";
+
+fn pdf_remaining(deadline: Instant) -> Result<Duration, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(PDF_TIMEOUT_ERROR.into());
+    }
+    Ok(remaining)
 }
 
-fn wait_for_valid_pdf(pdf_path: &Path, timeout: Duration) -> Result<Vec<u8>, String> {
-    let start = Instant::now();
+fn collect_stderr(stderr: ChildStderr) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(drain_stderr_capped(stderr, MAX_STDERR_CAPTURE_BYTES));
+    });
+    rx
+}
+
+fn receive_stderr(rx: mpsc::Receiver<String>, deadline: Instant) -> Result<String, String> {
+    rx.recv_timeout(pdf_remaining(deadline)?).map_err(|err| match err {
+        mpsc::RecvTimeoutError::Timeout => PDF_TIMEOUT_ERROR.into(),
+        mpsc::RecvTimeoutError::Disconnected => "PDF stderr reader disconnected".into(),
+    })
+}
+
+fn wait_for_valid_pdf(pdf_path: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut previous_len = None;
     loop {
         let mut interval = PDF_POLL_INTERVAL;
@@ -1797,7 +1854,7 @@ fn wait_for_valid_pdf(pdf_path: &Path, timeout: Duration) -> Result<Vec<u8>, Str
                 err
             }
         };
-        let remaining = timeout.saturating_sub(start.elapsed());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || (previous_len.is_some() && remaining < interval) {
             return Err(format!(
                 "Failed to read PDF '{}': {err}",
@@ -1839,6 +1896,7 @@ pub(crate) fn export_markdown_to_pdf_with_mermaid(
     output_path: &Path,
     mermaid_svgs: Option<&[Option<String>]>,
 ) -> Result<(), String> {
+    let deadline = Instant::now() + PDF_EXPORT_TIMEOUT;
     let browsers = discover_browser_binaries();
     if browsers.is_empty() {
         return Err("BROWSER_NOT_FOUND: Microsoft Edge or Chrome/Chromium was not found. Use Print (Ctrl+P) and choose Save as PDF instead (white-background export style is applied).".to_string());
@@ -1847,10 +1905,14 @@ pub(crate) fn export_markdown_to_pdf_with_mermaid(
     let mut attempt_errors = Vec::new();
     for browser in browsers {
         for flag in ["--headless=new", "--headless"] {
-            let guard = TempExportGuard::new(&html)?;
+            pdf_remaining(deadline)?;
+            let guard = TempExportGuard::new(&html, Some(deadline))?;
             let file_url = path_to_file_url(&guard.html_path);
-            match run_headless_pdf_export(&browser, flag, &guard, &file_url) {
-                Ok(bytes) => return atomic_write_bytes(output_path, &bytes),
+            match run_headless_pdf_export(&browser, flag, &guard, &file_url, deadline) {
+                Ok(bytes) => {
+                    pdf_remaining(deadline)?;
+                    return atomic_write_bytes(output_path, &bytes);
+                }
                 Err(err) => attempt_errors.push(format!("{} {flag}: {err}", browser.display())),
             }
         }
@@ -1863,6 +1925,7 @@ fn run_headless_pdf_export(
     headless_flag: &str,
     guard: &TempExportGuard,
     file_url: &str,
+    deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(browser);
     cmd.arg(headless_flag)
@@ -1891,37 +1954,35 @@ fn run_headless_pdf_export(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    pdf_remaining(deadline)?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch headless browser: {e}"))?;
 
-    let stderr_handle = child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || drain_stderr_capped(stderr, MAX_STDERR_CAPTURE_BYTES))
-    });
-
-    let start = Instant::now();
+    let stderr = child.stderr.take().map(collect_stderr);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if start.elapsed() < PDF_EXPORT_TIMEOUT => {
-                std::thread::sleep(PDF_POLL_INTERVAL);
-            }
-            Ok(None) => break Err("PDF export timed out (exceeded 30 seconds)".to_string()),
+            Ok(None) => match pdf_remaining(deadline) {
+                Ok(remaining) => std::thread::sleep(PDF_POLL_INTERVAL.min(remaining)),
+                Err(err) => break Err(err),
+            },
             Err(e) => break Err(format!("Error waiting for headless browser: {e}")),
         }
     };
     if status.is_err() {
         let _ = child.kill();
-        let _ = child.wait();
+        // Reap off the deadline path even if the OS delays termination.
+        std::thread::spawn(move || { let _ = child.wait(); });
     }
 
-    let stderr_msg = join_stderr(stderr_handle);
+    let stderr_msg = stderr.map(|rx| receive_stderr(rx, deadline)).transpose()?.unwrap_or_default();
     status
         .and_then(|status| {
             if !status.success() {
                 return Err(format!("PDF export failed (browser exit status: {status})"));
             }
-            wait_for_valid_pdf(&guard.pdf_path, Duration::from_secs(5))
+            wait_for_valid_pdf(&guard.pdf_path, deadline.min(Instant::now() + Duration::from_secs(5)))
         })
         .map_err(|err| {
             if stderr_msg.is_empty() {
@@ -1946,6 +2007,64 @@ mod tests {
     }
 
     #[test]
+    fn diagram_assets_require_revision_but_source_does_not() {
+        let mut tab = DocumentTab::new_untitled(1, 1);
+        tab.set_content("source".into());
+        assert_eq!(
+            export_markdown(&tab, None, true).unwrap_err(),
+            "STALE_EXPORT_REVISION: Missing diagram revision"
+        );
+        assert_eq!(export_markdown(&tab, None, false).unwrap(), "source");
+    }
+
+    #[test]
+    fn export_rejects_edits_after_diagram_extraction() {
+        let mut tab = crate::core::model::DocumentTab::new_untitled(1, 1);
+        tab.set_content("```mermaid\ngraph TD\n```".into());
+        let extracted = diagram_snapshot(&tab);
+        assert_eq!(extracted.blocks, ["graph TD\n"]);
+        assert_eq!(export_markdown(&tab, Some(extracted.revision), true).unwrap(), &*tab.content);
+        tab.set_content("new body".into());
+        assert!(export_markdown(&tab, Some(extracted.revision), true).unwrap_err()
+            .starts_with("STALE_EXPORT_REVISION"));
+        assert_eq!(export_markdown(&tab, None, false).unwrap(), "new body");
+    }
+
+    #[test]
+    fn expired_pdf_cleanup_attempts_removal_without_retry_delay() {
+        let mut guard = TempExportGuard::new("html", Some(Instant::now())).unwrap();
+        let dir = guard.profile_dir.clone();
+        let html = guard.html_path.clone();
+        // A regular file cannot be removed by remove_dir_all, even as root.
+        guard.profile_dir = dir.join("locked");
+        fs::write(&guard.profile_dir, "locked").unwrap();
+        let start = Instant::now();
+        drop(guard);
+        let elapsed = start.elapsed();
+        let removed = !html.exists();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(removed);
+        assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+    }
+
+    #[test]
+    fn expired_pdf_deadline_prevents_launch() {
+        let guard = TempExportGuard::new("html", None).unwrap();
+        let err = run_headless_pdf_export(
+            Path::new("nonexistent-browser"), "--headless", &guard, "", Instant::now(),
+        ).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn stderr_open_past_deadline_is_bounded() {
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        assert!(receive_stderr(receiver, start + Duration::from_millis(15)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn wait_for_valid_pdf_waits_for_body_after_preexisting_header() {
         let dir = temp_dir("partial_pdf");
         fs::create_dir(&dir).unwrap();
@@ -1957,7 +2076,7 @@ mod tests {
             let mut file = fs::OpenOptions::new().append(true).open(writer_path).unwrap();
             file.write_all(b"sample\n%%EOF\n").unwrap();
         });
-        let result = wait_for_valid_pdf(&path, Duration::from_secs(5));
+        let result = wait_for_valid_pdf(&path, Instant::now() + Duration::from_secs(5));
         writer.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(result.unwrap(), b"%PDF-1.4\nsample\n%%EOF\n");
@@ -1974,12 +2093,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(120));
             fs::write(writer_path, PDF).unwrap();
         });
-        let result = wait_for_valid_pdf(&path, Duration::from_secs(5));
+        let result = wait_for_valid_pdf(&path, Instant::now() + Duration::from_secs(5));
         writer.join().unwrap();
         assert_eq!(result.unwrap(), PDF);
 
         fs::write(&path, b"not a PDF").unwrap();
-        let err = wait_for_valid_pdf(&path, Duration::from_millis(150)).unwrap_err();
+        let err = wait_for_valid_pdf(&path, Instant::now() + Duration::from_millis(150)).unwrap_err();
         assert!(err.contains("invalid PDF header"), "{err}");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2420,10 +2539,9 @@ mod tests {
             .expect("spawn sh");
 
         let stderr = child.stderr.take().expect("stderr piped");
-        let handle =
-            std::thread::spawn(move || drain_stderr_capped(stderr, MAX_STDERR_CAPTURE_BYTES));
+        let receiver = collect_stderr(stderr);
         let status = child.wait().expect("wait sh");
-        let captured = join_stderr(Some(handle));
+        let captured = receive_stderr(receiver, Instant::now() + Duration::from_secs(5)).unwrap();
 
         assert!(status.success());
         assert_eq!(captured.len(), MAX_STDERR_CAPTURE_BYTES);
@@ -2450,6 +2568,7 @@ mod tests {
 
         {
             let _guard = TempExportGuard {
+                deadline: None,
                 html_path: html_path.clone(),
                 pdf_path: pdf_path.clone(),
                 profile_dir: profile_dir.clone(),

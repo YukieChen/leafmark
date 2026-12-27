@@ -11,10 +11,10 @@ use crate::core::export::{
     build_print_document_with_base_dir, ensure_export_extension_safe,
     export_markdown_to_html_with_mermaid, export_markdown_to_pdf_with_mermaid,
     inject_rendered_mermaid_svgs, ExportStyle, ExportStyleStore, ExportStylesSnapshot,
-    PrintDocument,
+    diagram_snapshot, export_markdown, DiagramSnapshot, PrintDocument,
 };
 use crate::core::markdown::{
-    extract_mermaid_blocks, extract_outline, render_markdown_preview_safe, OutlineHeading,
+    extract_outline, render_markdown_preview_safe, OutlineHeading,
 };
 use crate::core::theme::{InstallThemeResult, LeafmarkTheme, ThemeStore};
 use crate::core::model::{
@@ -28,7 +28,8 @@ use crate::core::prefs::{
 };
 use crate::core::recovery::{RecoveryCheckpoint, RecoverySaveResult, RecoveryStore};
 use crate::core::search::{
-    replace_all, replace_one, search_workspace, DocumentSearchResult, FolderSearchResult, SearchOptions,
+    commit_replacements, plan_replacements, replace_one, search_snapshot, snapshot_tabs,
+    DocumentSearchResult, FolderSearchResult, SearchOptions,
     SearchQuery,
 };
 use crate::core::storage::{
@@ -456,6 +457,7 @@ pub struct ReplaceAllResult {
     pub affected_tabs: usize,
     pub total_replacements: usize,
     pub updated_tabs: Vec<u64>,
+    pub skipped_tabs: Vec<u64>,
     pub workspace: WorkspaceSnapshot,
 }
 
@@ -507,7 +509,7 @@ fn load_tab_chunk(
         let path = tab.path
             .clone()
             .ok_or_else(|| "This tab has no associated file on disk".to_string())?;
-        (path, tab.disk_fingerprint)
+        (path, tab.disk_fingerprint())
     };
 
     let loaded = storage::read_snapshot(path, Some(chunk_index))?;
@@ -828,12 +830,17 @@ async fn search_in_folder(
 }
 
 #[tauri::command]
-fn search_documents(
+async fn search_documents(
     options: SearchOptions,
     state: State<'_, AppState>,
 ) -> Result<DocumentSearchResult, String> {
-    let ws = lock_workspace(&state)?;
-    search_workspace(&ws, &options)
+    let tabs = {
+        let ws = lock_workspace(&state)?;
+        snapshot_tabs(&ws, options.scope, false)
+    };
+    tauri::async_runtime::spawn_blocking(move || search_snapshot(&tabs, &options))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -863,17 +870,27 @@ fn replace_single(
 }
 
 #[tauri::command]
-fn replace_all_documents(
+async fn replace_all_documents(
     options: SearchOptions,
     replacement: String,
     state: State<'_, AppState>,
 ) -> Result<ReplaceAllResult, String> {
+    let tabs = {
+        let ws = lock_workspace(&state)?;
+        snapshot_tabs(&ws, options.scope, true)
+    };
+    let plan = tauri::async_runtime::spawn_blocking(move || {
+        plan_replacements(&tabs, &options, &replacement)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let mut ws = lock_workspace(&state)?;
-    let summary = replace_all(&mut ws, &options, &replacement)?;
+    let summary = commit_replacements(&mut ws, plan);
     Ok(ReplaceAllResult {
         affected_tabs: summary.affected_tabs,
         total_replacements: summary.total_replacements,
         updated_tabs: summary.updated_tabs,
+        skipped_tabs: summary.skipped_tabs,
         workspace: ws.snapshot(),
     })
 }
@@ -1054,6 +1071,7 @@ fn rename_folder_file(
         // A rename is not a save: retain dirty content and the disk fingerprint.
         tab.title = core::model::extract_title(&path);
         tab.path = Some(core::model::normalize_path(&path));
+        ws.record_change();
     }
     Ok(ws.snapshot())
 }
@@ -1270,17 +1288,18 @@ fn set_active_export_style(
 fn extract_tab_mermaid_blocks(
     tab_id: u64,
     state: State<'_, AppState>,
-) -> Result<Vec<String>, String> {
+) -> Result<DiagramSnapshot, String> {
     let ws = lock_workspace(&state)?;
     let tab = ws
         .tab(tab_id)
         .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-    Ok(extract_mermaid_blocks(&tab.content))
+    Ok(diagram_snapshot(tab))
 }
 
 #[tauri::command]
 fn build_print_document(
     tab_id: Option<u64>,
+    expected_revision: Option<u64>,
     style_id: Option<String>,
     mermaid_svgs: Option<Vec<Option<String>>>,
     state: State<'_, AppState>,
@@ -1291,15 +1310,13 @@ fn build_print_document(
         let tab = target_id
             .and_then(|id| ws.tab(id))
             .ok_or_else(|| "No document tab available for printing".to_string())?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let markdown = export_markdown(tab, expected_revision, mermaid_svgs.is_some())?;
         let doc_dir = tab
             .path
             .as_deref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf);
-        (tab.title.clone(), tab.content.clone(), doc_dir)
+        (tab.title.clone(), markdown, doc_dir)
     };
     let style = {
         let store = lock_export_styles(&state)?;
@@ -1416,6 +1433,7 @@ async fn pick_export_html_path(
 #[tauri::command]
 async fn export_markdown_html(
     tab_id: u64,
+    expected_revision: Option<u64>,
     style_id: String,
     output_path: String,
     mermaid_svgs: Option<Vec<Option<String>>>,
@@ -1426,15 +1444,13 @@ async fn export_markdown_html(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let markdown = export_markdown(tab, expected_revision, mermaid_svgs.is_some())?;
         let doc_dir = tab
             .path
             .as_deref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf);
-        (tab.title.clone(), tab.content.clone(), doc_dir)
+        (tab.title.clone(), markdown, doc_dir)
     };
 
     let trimmed = output_path.trim();
@@ -1482,6 +1498,7 @@ async fn export_markdown_html(
 #[tauri::command]
 async fn export_tab_to_docx(
     tab_id: u64,
+    expected_revision: Option<u64>,
     style_id: String,
     output_path: String,
     mermaid_pngs: Option<Vec<Option<String>>>,
@@ -1492,15 +1509,13 @@ async fn export_tab_to_docx(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let markdown = export_markdown(tab, expected_revision, mermaid_pngs.is_some())?;
         let doc_dir = tab
             .path
             .as_deref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf);
-        (tab.content.clone(), doc_dir)
+        (markdown, doc_dir)
     };
 
     let trimmed = output_path.trim();
@@ -1541,6 +1556,7 @@ async fn export_tab_to_docx(
 #[tauri::command]
 async fn export_tab_to_pdf(
     tab_id: u64,
+    expected_revision: Option<u64>,
     style_id: String,
     output_path: String,
     mermaid_svgs: Option<Vec<Option<String>>>,
@@ -1551,15 +1567,13 @@ async fn export_tab_to_pdf(
         let tab = ws
             .tab(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let markdown = export_markdown(tab, expected_revision, mermaid_svgs.is_some())?;
         let doc_dir = tab
             .path
             .as_deref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf);
-        (tab.title.clone(), tab.content.clone(), doc_dir)
+        (tab.title.clone(), markdown, doc_dir)
     };
     let style = {
         let store = lock_export_styles(&state)?;
