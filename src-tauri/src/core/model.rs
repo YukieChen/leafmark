@@ -513,6 +513,96 @@ pub struct WorkspaceState {
     untitled_counter: u64,
 }
 
+const STALE_CHUNK: &str = "STALE_CHUNK: File changed; reload before navigating";
+const STALE_RELOAD: &str = "STALE_RELOAD: Document revision or path changed";
+
+#[derive(Clone, Copy, Default)]
+pub enum CommitAccess {
+    #[default]
+    Any,
+    Writable,
+    ChunkViewer,
+    Export,
+}
+
+/// Preconditions captured before an operation releases the workspace lock.
+#[derive(Clone, Copy, Default)]
+pub struct DocumentCommitGuard<'a> {
+    pub tab_id: u64,
+    pub expected_revision: Option<u64>,
+    pub expected_path: Option<&'a Path>,
+    pub access: CommitAccess,
+    pub require_active: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommitError {
+    Missing(u64),
+    Inactive,
+    ReadOnly,
+    NotChunkViewer,
+    NoPath,
+    PathChanged,
+    RevisionChanged { expected: u64, actual: u64 },
+}
+
+impl From<CommitError> for String {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::Missing(id) => format!("Tab {id} not found"),
+            CommitError::Inactive => "STALE_SEARCH_SCOPE: Active tab changed".into(),
+            CommitError::ReadOnly => READ_ONLY_ERROR_MSG.into(),
+            CommitError::NotChunkViewer => "This tab is not in read-only chunk viewer mode".into(),
+            CommitError::NoPath | CommitError::PathChanged | CommitError::RevisionChanged { .. } => STALE_RELOAD.into(),
+        }
+    }
+}
+
+impl<'a> DocumentCommitGuard<'a> {
+    pub fn writable(tab_id: u64) -> Self {
+        Self { tab_id, access: CommitAccess::Writable, ..Self::default() }
+    }
+
+    pub fn reload(tab_id: u64, revision: u64, path: &'a Path) -> Self {
+        Self {
+            tab_id,
+            expected_revision: Some(revision),
+            expected_path: Some(path),
+            ..Self::default()
+        }
+    }
+
+    pub fn chunk(tab_id: u64, path: Option<&'a Path>) -> Self {
+        Self { tab_id, expected_path: path, access: CommitAccess::ChunkViewer, ..Self::default() }
+    }
+
+    pub(crate) fn validate_tab(self, tab: &DocumentTab) -> Result<(), CommitError> {
+        if tab.id != self.tab_id {
+            return Err(CommitError::Missing(self.tab_id));
+        }
+        match self.access {
+            CommitAccess::Writable if tab.read_only => return Err(CommitError::ReadOnly),
+            CommitAccess::ChunkViewer if !tab.read_only => return Err(CommitError::NotChunkViewer),
+            CommitAccess::Any | CommitAccess::Writable | CommitAccess::ChunkViewer | CommitAccess::Export => {}
+        }
+        if let Some(expected) = self.expected_path {
+            if tab.path.as_deref().ok_or(CommitError::NoPath)? != expected {
+                return Err(CommitError::PathChanged);
+            }
+        }
+        if let Some(expected) = self.expected_revision {
+            if tab.revision != expected {
+                return Err(CommitError::RevisionChanged { expected, actual: tab.revision });
+            }
+        }
+        // Export must report stale diagram data before read-only mode.
+        if matches!(self.access, CommitAccess::Export) && tab.read_only {
+            return Err(CommitError::ReadOnly);
+        }
+        Ok(())
+    }
+}
+
 impl Default for WorkspaceState {
     fn default() -> Self {
         Self::new()
@@ -520,6 +610,25 @@ impl Default for WorkspaceState {
 }
 
 impl WorkspaceState {
+    fn commit_index(&self, guard: DocumentCommitGuard<'_>) -> Result<usize, CommitError> {
+        if guard.require_active && self.active_tab_id != Some(guard.tab_id) {
+            return Err(CommitError::Inactive);
+        }
+        let index = self.tabs.iter().position(|tab| tab.id == guard.tab_id)
+            .ok_or(CommitError::Missing(guard.tab_id))?;
+        guard.validate_tab(&self.tabs[index])?;
+        Ok(index)
+    }
+
+    pub fn validate_commit_guard(&self, guard: DocumentCommitGuard<'_>) -> Result<&DocumentTab, CommitError> {
+        Ok(&self.tabs[self.commit_index(guard)?])
+    }
+
+    pub fn validate_commit_guard_mut(&mut self, guard: DocumentCommitGuard<'_>) -> Result<&mut DocumentTab, CommitError> {
+        let index = self.commit_index(guard)?;
+        Ok(&mut self.tabs[index])
+    }
+
     /// Create a workspace initialized with one blank untitled tab (`Untitled-1`).
     pub fn new() -> Self {
         let mut ws = Self::empty();
@@ -837,12 +946,7 @@ impl WorkspaceState {
     }
 
     pub fn update_tab_content(&mut self, tab_id: u64, content: String) -> Result<bool, String> {
-        let tab = self
-            .tab_mut(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let tab = self.validate_commit_guard_mut(DocumentCommitGuard::writable(tab_id))?;
         let changed = tab.set_content(content);
         let dirty = tab.is_dirty();
         if changed {
@@ -856,12 +960,7 @@ impl WorkspaceState {
         tab_id: u64,
         line_ending: LineEnding,
     ) -> Result<WorkspaceSnapshot, String> {
-        let tab = self
-            .tab_mut(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let tab = self.validate_commit_guard_mut(DocumentCommitGuard::writable(tab_id))?;
         if tab.line_ending != line_ending {
             tab.line_ending = line_ending;
             tab.revision += 1;
@@ -877,16 +976,13 @@ impl WorkspaceState {
         loaded: LoadedFile,
     ) -> Result<WorkspaceSnapshot, String> {
         let tab = self
-            .tab_mut(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if !tab.read_only {
-            return Err("This tab is not in read-only chunk viewer mode".to_string());
-        }
-        if tab.path.as_ref() != Some(&loaded.path)
-            || tab.disk_fingerprint() != baseline
-            || baseline != Some(loaded.fingerprint)
-        {
-            return Err("STALE_CHUNK: File changed; reload before navigating".into());
+            .validate_commit_guard_mut(DocumentCommitGuard::chunk(tab_id, Some(&loaded.path)))
+            .map_err(|err| match err {
+                CommitError::NoPath | CommitError::PathChanged => STALE_CHUNK.to_owned(),
+                other => other.into(),
+            })?;
+        if tab.disk_fingerprint() != baseline || baseline != Some(loaded.fingerprint) {
+            return Err(STALE_CHUNK.into());
         }
         let (chunk_index, chunk_count) = loaded.chunk.ok_or("Expected a read-only chunk")?;
         let file_size_bytes = loaded.fingerprint.len;
@@ -987,12 +1083,8 @@ impl WorkspaceState {
         expected_revision: u64,
         loaded: LoadedFile,
     ) -> Result<WorkspaceSnapshot, String> {
-        let tab = self
-            .tab_mut(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.revision != expected_revision || tab.path.as_ref() != Some(&loaded.path) {
-            return Err("STALE_RELOAD: Document revision or path changed".into());
-        }
+        let guard = DocumentCommitGuard::reload(tab_id, expected_revision, &loaded.path);
+        let tab = self.validate_commit_guard_mut(guard)?;
         let (index, count) = loaded.chunk.unwrap_or((0, 1));
         let changed = tab.content != loaded.content.as_str() || loaded.line_ending != tab.line_ending
             || loaded.chunk.is_some() != tab.read_only || index != tab.chunk_index
@@ -1038,6 +1130,34 @@ impl WorkspaceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_guard_rejects_each_stale_precondition_before_mutation() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.new_tab().id;
+        let path = Path::new("document.md");
+        ws.tab_mut(id).unwrap().path = Some(path.into());
+        let guard = DocumentCommitGuard {
+            require_active: true,
+            access: CommitAccess::Writable,
+            ..DocumentCommitGuard::reload(id, 0, path)
+        };
+        assert_eq!(ws.validate_commit_guard(guard).unwrap().id, id);
+        ws.validate_commit_guard_mut(guard).unwrap().set_content("draft".into());
+        assert_eq!(
+            ws.validate_commit_guard(guard).err(),
+            Some(CommitError::RevisionChanged { expected: 0, actual: 1 })
+        );
+        let current = DocumentCommitGuard { expected_revision: Some(1), ..guard };
+        let moved = DocumentCommitGuard { expected_path: Some(Path::new("other.md")), ..current };
+        assert_eq!(ws.validate_commit_guard_mut(moved).err(), Some(CommitError::PathChanged));
+        ws.tab_mut(id).unwrap().read_only = true;
+        assert_eq!(ws.validate_commit_guard_mut(current).err(), Some(CommitError::ReadOnly));
+        ws.tab_mut(id).unwrap().read_only = false;
+        ws.new_tab();
+        assert_eq!(ws.validate_commit_guard(current).err(), Some(CommitError::Inactive));
+        assert_eq!(ws.tab(id).unwrap().content, "draft");
+    }
 
     fn three_tabs() -> (WorkspaceState, [u64; 3]) {
         let mut ws = WorkspaceState::empty();

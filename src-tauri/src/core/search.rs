@@ -1,7 +1,7 @@
 use crate::core::folder;
 use crate::core::model::{
     canonical_path_key, normalized_path_key, strip_windows_verbatim_prefix, DocumentTab,
-    DocumentText, WorkspaceState, READ_ONLY_ERROR_MSG,
+    CommitError, DocumentCommitGuard, DocumentText, WorkspaceState,
 };
 use crate::core::storage::normalize_line_endings;
 use regex::{NoExpand, Regex, RegexBuilder};
@@ -484,23 +484,17 @@ pub fn replace_one(
     options: &SearchOptions,
     replacement: &str,
 ) -> Result<(), String> {
-    if options.scope == SearchScope::CurrentTab && ws.active_tab_id != Some(tab_id) {
-        return Err("STALE_SEARCH_SCOPE: Active tab changed".into());
-    }
-    let tab = ws
-        .tab_mut(tab_id)
-        .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-
-    if tab.read_only {
-        return Err(READ_ONLY_ERROR_MSG.to_string());
-    }
-
-    if tab.revision != expected_revision {
-        return Err(format!(
-            "Stale search match for tab {tab_id}: expected revision {expected_revision}, current revision {}",
-            tab.revision
-        ));
-    }
+    let guard = DocumentCommitGuard {
+        require_active: options.scope == SearchScope::CurrentTab,
+        expected_revision: Some(expected_revision),
+        ..DocumentCommitGuard::writable(tab_id)
+    };
+    let tab = ws.validate_commit_guard_mut(guard).map_err(|err| match err {
+        CommitError::RevisionChanged { expected, actual } => format!(
+            "Stale search match for tab {tab_id}: expected revision {expected}, current revision {actual}"
+        ),
+        other => other.into(),
+    })?;
 
     if byte_start > byte_end || byte_end > tab.content.len() {
         return Err(format!(
@@ -608,9 +602,11 @@ pub fn commit_replacements(ws: &mut WorkspaceState, plan: Vec<Replacement>) -> R
     let mut total_replacements = 0;
     let mut changed = false;
     for change in plan {
-        let Some(tab) = ws.tab_mut(change.id)
-            .filter(|tab| !tab.read_only && tab.revision == change.revision)
-        else {
+        let guard = DocumentCommitGuard {
+            expected_revision: Some(change.revision),
+            ..DocumentCommitGuard::writable(change.id)
+        };
+        let Ok(tab) = ws.validate_commit_guard_mut(guard) else {
             skipped_tabs.push(change.id);
             continue;
         };

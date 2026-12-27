@@ -8,7 +8,7 @@ const events = new Map();
 globalThis.window = { __TAURI__: { core, event: { listen: (name, fn) => events.set(name, fn) } } };
 globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
 const editor = await import("../frontend/modules/editor.js");
-const { dom, state } = await import("../frontend/modules/state.js");
+const { dom, state, editBuffer } = await import("../frontend/modules/state.js");
 delete globalThis.document;
 delete globalThis.window;
 const { applyWorkspace, handleEditorInput, handleReloadTabFromDisk, handleNewTab, handleSaveAll, openFilePaths, setupTauriEvents } =
@@ -549,6 +549,158 @@ async function withWorkspace(run) {
     delete globalThis.document;
   }
 }
+
+function withCheckpoint(app, run) {
+  return withTab(() => withWorkspace(async () => {
+    const timers = { setTimeout, clearTimeout };
+    const { invoke } = core;
+    const a = { id: 0, path: "a.txt", content: "old", revision: 0, dirty: false };
+    const b = { id: 1, path: "b.txt", content: "other", revision: 0, dirty: false };
+    const select = (tab, stateVersion) => app.applyWorkspace({
+      stateVersion, activeTabId: tab.id, activeTab: { ...tab }, tabs: [{ ...a }, { ...b }],
+    });
+    function type(text) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+      app.handleEditorInput();
+    }
+    try {
+      globalThis.setTimeout = fn => () => fn();
+      globalThis.clearTimeout = () => {};
+      dom.statusMessage = { textContent: "", classList: { toggle() {} } };
+      select(a, 1);
+      await run({ a, b, select, type });
+    } finally {
+      state.recoveryScheduler.cancel();
+      editBuffer.resetForTab();
+      Object.assign(globalThis, timers);
+      core.invoke = invoke;
+    }
+  }));
+}
+
+const checkpointApp = await import("../frontend/app.js?checkpoint");
+test("#106 recovery waits for the outgoing tab's queued final edit", () =>
+  withCheckpoint(checkpointApp, async ({ b, select, type }) => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const events = [];
+    core.invoke = async (cmd, args) => {
+      if (cmd === "save_recovery_snapshot") return events.push("snapshot");
+      if (cmd !== "update_tab_content") throw new Error(cmd);
+      started.resolve();
+      await release.promise;
+      events.push(args.content);
+      return { tabId: args.tabId, revision: events.length, dirty: true };
+    };
+    type("first");
+    const first = state.editDebounceTimer();
+    await started.promise;
+    type("local");
+    select(b, 2);
+    const last = state.editFlushPromise;
+    const checkpoint = state.recoveryDebounceTimer();
+    release.resolve();
+    await Promise.all([first, last, checkpoint]);
+    expect(events).toEqual(["first", "local", "snapshot"]);
+    expect(state.recoveryScheduler.phase).toBe("idle");
+    expect(editBuffer.hasAnyPending()).toBe(false);
+  }));
+
+const returnApp = await import("../frontend/app.js?return-pending");
+test("#106 returning to A uses its pending text before and after ACK", () =>
+  withCheckpoint(returnApp, async ({ a, b, select, type }) => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const updates = [];
+    core.invoke = async (cmd, args) => {
+      if (cmd !== "update_tab_content") throw new Error(cmd);
+      updates.push(args);
+      started.resolve();
+      await release.promise;
+      return { tabId: args.tabId, revision: updates.length, dirty: true };
+    };
+    type("local");
+    select(b, 2);
+    await started.promise;
+    select(a, 3);
+    const beforeAck = [editor.getEditorText(), state.workspace.activeTab.content,
+      state.workspace.activeTab.dirty, state.workspace.tabs[0].dirty];
+    release.resolve();
+    await state.editFlushPromise;
+    expect(beforeAck).toEqual(["local", "local", true, true]);
+    expect(editor.getEditorText()).toBe("local");
+    expect(state.workspace.activeTab).toMatchObject({ content: "local", revision: 1 });
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "!" } });
+    returnApp.handleEditorInput();
+    await state.editDebounceTimer();
+    expect(updates).toEqual([{ tabId: 0, content: "local" }, { tabId: 0, content: "local!" }]);
+  }));
+
+const queuedApp = await import("../frontend/app.js?queued-ack");
+test("#106 an earlier clean ACK preserves A's queued text and dirty flags after returning", () =>
+  withCheckpoint(queuedApp, async ({ a, b, select, type }) => {
+    const started = [Promise.withResolvers(), Promise.withResolvers()];
+    const replies = [Promise.withResolvers(), Promise.withResolvers()];
+    const updates = [];
+    core.invoke = async (cmd, args) => {
+      if (cmd !== "update_tab_content") throw new Error(cmd);
+      const index = updates.push(args) - 1;
+      if (index < 2) {
+        started[index].resolve();
+        await replies[index].promise;
+      }
+      return { tabId: args.tabId, revision: index + 1, dirty: args.content !== a.content };
+    };
+    type("old");
+    const first = state.editDebounceTimer();
+    await started[0].promise;
+    type("local");
+    select(b, 2);
+    const second = state.editFlushPromise;
+    select(a, 3);
+    replies[0].resolve();
+    await started[1].promise;
+    try {
+      expect(editor.getEditorText()).toBe("local");
+      expect(state.workspace.activeTab.content).toBe("local");
+      expect(state.workspace.activeTab.dirty).toBe(true);
+      expect(state.workspace.tabs[0].dirty).toBe(true);
+      expect(editBuffer.getPendingContent(0)).toBe("local");
+    } finally {
+      replies[1].resolve();
+      await Promise.all([first, second]);
+    }
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "!" } });
+    queuedApp.handleEditorInput();
+    await state.editDebounceTimer();
+    expect(updates).toEqual(["old", "local", "local!"].map(content => ({ tabId: 0, content })));
+    expect(state.workspace.activeTab.content).toBe("local!");
+  }));
+
+const cancelApp = await import("../frontend/app.js?cancel-checkpoint");
+test("#106 cancelled recovery cannot announce or deduplicate the next skipped count", () =>
+  withCheckpoint(cancelApp, async () => {
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    core.invoke = cmd => {
+      if (cmd !== "save_recovery_snapshot") throw new Error(cmd);
+      started.resolve();
+      return reply.promise;
+    };
+    state.workspace.tabs[0].dirty = true;
+    const scheduler = state.recoveryScheduler;
+    scheduler.schedule();
+    const old = scheduler.timer();
+    await started.promise;
+    scheduler.cancel();
+    scheduler.resumeAfterFailedClose();
+    reply.resolve({ skippedCount: 4 });
+    await old;
+    expect(dom.statusMessage.textContent).toBe("");
+    await scheduler.timer();
+    expect(dom.statusMessage.textContent).toBe(t("status.recoverySkipped", { count: 4 }));
+    expect(scheduler.phase).toBe("idle");
+  }));
 
 test("#101: later Rust commit wins despite earlier Replace All request", () => withTab(() =>
   withWorkspace(async () => {

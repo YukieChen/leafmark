@@ -1,8 +1,7 @@
 pub use crate::core::model::{read_disk_fingerprint, DiskFingerprint};
 use crate::core::model::{
     canonical_path_key, fingerprint_from_metadata, normalize_path, strip_windows_verbatim_prefix, LineEnding,
-    WorkspaceState, READONLY_CHUNK_BYTES,
-    READONLY_FILE_THRESHOLD_BYTES, READ_ONLY_ERROR_MSG,
+    DocumentCommitGuard, WorkspaceState, READONLY_CHUNK_BYTES, READONLY_FILE_THRESHOLD_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -459,12 +458,7 @@ pub fn save_tab_with_mode(
     tab_id: u64,
     mode: SaveMode,
 ) -> Result<PathBuf, String> {
-    let tab = ws
-        .tab_mut(tab_id)
-        .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-    if tab.read_only {
-        return Err(READ_ONLY_ERROR_MSG.to_string());
-    }
+    let tab = ws.validate_commit_guard_mut(DocumentCommitGuard::writable(tab_id))?;
     let path = tab
         .path
         .clone()
@@ -500,10 +494,7 @@ pub fn save_tab_as(
         ));
     }
 
-    let tab = ws.tab_mut(tab_id).ok_or_else(|| format!("Tab {tab_id} not found"))?;
-    if tab.read_only {
-        return Err(READ_ONLY_ERROR_MSG.to_string());
-    }
+    let tab = ws.validate_commit_guard_mut(DocumentCommitGuard::writable(tab_id))?;
     if tab.path.as_deref().is_some_and(|p| canonical_path_key(p) == canonical_path_key(&clean_path)) {
         return save_tab(ws, tab_id);
     }

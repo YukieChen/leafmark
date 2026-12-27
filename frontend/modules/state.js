@@ -1,5 +1,6 @@
 // leafmark — Shared State, DOM References & Pure Helpers (ES Module)
 import { DEFAULT_LANGUAGE } from "../i18n.js";
+import { createEditBuffer } from "./edit-buffer.js";
 
 const tauriApi = window.__TAURI__;
 const invoke = tauriApi?.core?.invoke
@@ -45,6 +46,8 @@ const DEFAULT_PRINT_FONT_FAMILY = '"Microsoft JhengHei", "Noto Sans TC", "PingFa
 const DEFAULT_PRINT_CODE_FONT_FAMILY = '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace';
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
+
+export const editBuffer = createEditBuffer(() => state.workspace.activeTabId);
 
 const state = {
   workspace: {
@@ -93,13 +96,24 @@ const state = {
   replaceInFlight: false,
   modalOpen: false,
   closeRequestInFlight: false,
-  editFlushPromise: null,
-  editFlushByTab: new Map(),
-  editDebounceTimer: null,
+  // Compatibility views for callers that snapshot and restore shared state.
+  get editFlushPromise() { return editBuffer.inFlight; },
+  set editFlushPromise(value) { editBuffer.inFlight = value; },
+  get editFlushByTab() { return editBuffer.flushByTab; },
+  set editFlushByTab(value) { editBuffer.flushByTab = value; },
+  get editDebounceTimer() { return editBuffer.debounceTimer; },
+  set editDebounceTimer(value) { editBuffer.debounceTimer = value; },
   previewDebounceTimer: null,
   searchDebounceTimer: null,
-  recoveryDebounceTimer: null,
-  recoveryMaxTimer: null,
+  recoveryScheduler: null,
+  get recoveryDebounceTimer() { return state.recoveryScheduler?.timer ?? null; },
+  set recoveryDebounceTimer(value) {
+    if (value === null) state.recoveryScheduler?.cancel();
+  },
+  get recoveryMaxTimer() { return state.recoveryScheduler?.deadline ?? null; },
+  set recoveryMaxTimer(value) {
+    if (value === null && state.recoveryScheduler?.deadline != null) state.recoveryScheduler.cancel();
+  },
   statusClearTimer: null,
   renderSeq: 0,
   externalChanges: new Map(),
