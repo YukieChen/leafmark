@@ -19,7 +19,7 @@ use crate::core::markdown::{
 use crate::core::theme::{InstallThemeResult, LeafmarkTheme, ThemeStore};
 use crate::core::model::{
     CloseTabOutcome, DiskFingerprint, ExternalChange, LineEnding, WorkspaceSnapshot,
-    WorkspaceState, READ_ONLY_ERROR_MSG,
+    CommitError, DocumentCommitGuard, WorkspaceState,
 };
 use crate::core::paths::{parse_cli_file_args, resolve_app_data_dir};
 use crate::core::prefs::{
@@ -500,12 +500,7 @@ fn load_tab_chunk(
 ) -> Result<WorkspaceSnapshot, String> {
     let (path, baseline) = {
         let ws = lock_workspace(&state)?;
-        let tab = ws
-            .tab(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if !tab.read_only {
-            return Err("This tab is not in read-only chunk viewer mode".to_string());
-        }
+        let tab = ws.validate_commit_guard(DocumentCommitGuard::chunk(tab_id, None))?;
         let path = tab.path
             .clone()
             .ok_or_else(|| "This tab has no associated file on disk".to_string())?;
@@ -526,16 +521,13 @@ fn reload_tab_from_disk(
 ) -> Result<WorkspaceSnapshot, String> {
     let (path, chunk_index) = {
         let ws = lock_workspace(&state)?;
-        let tab = ws
-            .tab(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        let path = tab
-            .path
-            .clone()
-            .ok_or_else(|| "Untitled tab has no associated file on disk".to_string())?;
-        if path != expected_path || tab.revision != expected_revision {
-            return Err("STALE_RELOAD: Document revision or path changed".into());
-        }
+        let guard = DocumentCommitGuard::reload(tab_id, expected_revision, &expected_path);
+        let tab = ws.validate_commit_guard(guard).map_err(|err| match err {
+            CommitError::NoPath =>
+                "Untitled tab has no associated file on disk".to_owned(),
+            other => other.into(),
+        })?;
+        let path = tab.path.clone().ok_or(CommitError::NoPath)?;
         (path, tab.read_only.then_some(tab.chunk_index))
     };
     let loaded = storage::read_snapshot(path, chunk_index)?;
@@ -551,7 +543,8 @@ fn dismiss_external_change(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut ws = lock_workspace(&state)?;
-    if ws.tab(tab_id).and_then(|t| t.path.as_ref()) == Some(&expected_path) {
+    let guard = DocumentCommitGuard { tab_id, expected_path: Some(&expected_path), ..Default::default() };
+    if ws.validate_commit_guard(guard).is_ok() {
         ws.dismiss_external_change(tab_id, fingerprint);
     }
     Ok(())
@@ -946,12 +939,7 @@ fn save_clipboard_image(
     }
     let doc_path = {
         let ws = lock_workspace(&state)?;
-        let tab = ws
-            .tab(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let tab = ws.validate_commit_guard(DocumentCommitGuard::writable(tab_id))?;
         tab.path.clone().ok_or_else(|| {
             "UNTITLED_TAB: Please save the document before pasting images to resolve the assets/ directory"
                 .to_string()
@@ -969,12 +957,7 @@ fn import_dropped_image(
 ) -> Result<String, String> {
     let doc_path = {
         let ws = lock_workspace(&state)?;
-        let tab = ws
-            .tab(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        if tab.read_only {
-            return Err(READ_ONLY_ERROR_MSG.to_string());
-        }
+        let tab = ws.validate_commit_guard(DocumentCommitGuard::writable(tab_id))?;
         tab.path.clone().ok_or_else(|| {
             "UNTITLED_TAB: Please save the document before dropping images to resolve the assets/ directory"
                 .to_string()

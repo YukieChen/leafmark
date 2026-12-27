@@ -4,7 +4,7 @@
 
 use crate::core::assets::inline_local_images_in_html;
 use crate::core::markdown::render_markdown_for_export;
-use crate::core::model::{DocumentTab, READ_ONLY_ERROR_MSG};
+use crate::core::model::{CommitAccess, CommitError, DocumentCommitGuard, DocumentTab};
 use crate::core::paths::resolve_app_data_dir;
 use crate::core::storage;
 use crate::core::syntax::escape_html;
@@ -48,12 +48,16 @@ pub fn export_markdown(
     if has_diagram_assets && expected_revision.is_none() {
         return Err("STALE_EXPORT_REVISION: Missing diagram revision".into());
     }
-    if expected_revision.is_some_and(|expected| expected != tab.revision) {
-        return Err("STALE_EXPORT_REVISION: Document changed during export".into());
-    }
-    if tab.read_only {
-        return Err(READ_ONLY_ERROR_MSG.into());
-    }
+    let guard = DocumentCommitGuard {
+        tab_id: tab.id,
+        expected_revision,
+        access: CommitAccess::Export,
+        ..Default::default()
+    };
+    guard.validate_tab(tab).map_err(|err| match err {
+        CommitError::RevisionChanged { .. } => "STALE_EXPORT_REVISION: Document changed during export".to_owned(),
+        other => other.into(),
+    })?;
     Ok(tab.content.to_string())
 }
 

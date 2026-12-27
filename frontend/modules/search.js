@@ -1,7 +1,7 @@
 // leafmark — Multi-File Search & Replace Dialog (ES Module)
 import { EditorView } from "../vendor/codemirror-bundle.js";
 import { t } from "../i18n.js";
-import { state, dom, invoke, escapeHtml, setStatusMessage } from "./state.js";
+import { state, editBuffer, dom, invoke, escapeHtml, setStatusMessage } from "./state.js";
 
 let hooks = {
   getEditorView: () => null,
@@ -567,7 +567,7 @@ export async function handleReplaceOne() {
   state.replaceInFlight = true;
 
   try {
-    const hadPendingEdit = Boolean(state.editDebounceTimer || state.editFlushPromise);
+    const hadPendingEdit = editBuffer.hasAnyPending();
     const hadPendingSearch = Boolean(state.searchDebounceTimer);
     if (state.searchDebounceTimer) {
       clearTimeout(state.searchDebounceTimer);

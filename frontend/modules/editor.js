@@ -33,6 +33,7 @@ import {
 import { t } from "../i18n.js";
 import {
   state,
+  editBuffer,
   dom,
   invoke,
   MAX_IMAGE_BYTES,
@@ -534,9 +535,8 @@ export function setEditorContent(text, { resetScroll = false, addToHistory = tru
 
 function flushPreEnterEdit(currentText) {
   const activeId = state.workspace.activeTabId;
-  if (state.editDebounceTimer && activeId != null) {
-    clearTimeout(state.editDebounceTimer);
-    state.editDebounceTimer = null;
+  if (editBuffer.debounceTimer !== null && activeId != null) {
+    editBuffer.cancelDebounce();
     hooks.syncEditorContentNow(activeId, currentText).catch(() => {});
   }
 }
