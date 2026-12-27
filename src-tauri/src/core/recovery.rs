@@ -3,7 +3,7 @@ use crate::core::storage::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,14 +51,26 @@ pub struct RecoveryCollection {
 pub struct RecoverySaveResult {
     pub saved_count: usize,
     pub skipped_count: usize,
+    pub paused: bool,
+}
+
+pub enum RecoveryCheckpoint {
+    Ready(u64, RecoveryCollection),
+    Skipped(RecoverySaveResult),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RecoveryState {
+    Running(u64),
+    Paused(u64),
+    Destroyed,
 }
 
 #[derive(Debug)]
 struct RecoveryInner {
     dir: PathBuf,
     io_lock: Mutex<()>,
-    seq: AtomicU64,
-    closed: AtomicBool,
+    state: Mutex<RecoveryState>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,8 +91,7 @@ impl RecoveryStore {
             inner: Arc::new(RecoveryInner {
                 dir: app_data_dir.join(RECOVERY_SUBDIR),
                 io_lock: Mutex::new(()),
-                seq: AtomicU64::new(0),
-                closed: AtomicBool::new(false),
+                state: Mutex::new(RecoveryState::Running(0)),
             }),
         }
     }
@@ -94,12 +105,30 @@ impl RecoveryStore {
     }
 
     /// Allocate the next monotonic snapshot generation number.
-    /// Returns `None` if the store has already been shut down.
+    /// Never wait for disk I/O while the caller holds the workspace lock.
     pub fn next_generation(&self) -> Option<u64> {
-        if self.inner.closed.load(Ordering::SeqCst) {
-            return None;
+        match self.reserve_generation().ok()? {
+            RecoveryState::Running(seq) => Some(seq),
+            RecoveryState::Paused(_) | RecoveryState::Destroyed => None,
         }
-        Some(self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    fn reserve_generation(&self) -> Result<RecoveryState, String> {
+        let mut state = self.inner.state.lock().map_err(|_| "Recovery state poisoned")?;
+        if let RecoveryState::Running(seq) = &mut *state {
+            *seq += 1;
+        }
+        Ok(*state)
+    }
+
+    pub fn prepare_snapshot(&self, ws: &WorkspaceState) -> Result<RecoveryCheckpoint, String> {
+        Ok(match self.reserve_generation()? {
+            RecoveryState::Running(seq) => RecoveryCheckpoint::Ready(seq, Self::collect_entries(ws)),
+            state => RecoveryCheckpoint::Skipped(RecoverySaveResult {
+                paused: matches!(state, RecoveryState::Paused(_)),
+                ..Default::default()
+            }),
+        })
     }
 
     /// Collect dirty, writable tabs within per-tab and total byte budgets.
@@ -158,21 +187,37 @@ impl RecoveryStore {
         generation: u64,
         collection: RecoveryCollection,
     ) -> Result<usize, String> {
+        Ok(self.write_snapshot(generation, collection)?.saved_count)
+    }
+
+    pub fn write_snapshot(
+        &self,
+        generation: u64,
+        collection: RecoveryCollection,
+    ) -> Result<RecoverySaveResult, String> {
         let _guard = self
             .inner
             .io_lock
             .lock()
             .map_err(|_| "Recovery lock poisoned".to_string())?;
-        if self.inner.closed.load(Ordering::SeqCst)
-            || self.inner.seq.load(Ordering::SeqCst) != generation
-        {
-            return Ok(0);
+        let state = self.inner.state.lock().map_err(|_| "Recovery state poisoned")?;
+        if !matches!(*state, RecoveryState::Running(seq) if seq == generation) {
+            return Ok(RecoverySaveResult {
+                paused: matches!(*state, RecoveryState::Paused(_)),
+                ..Default::default()
+            });
         }
+        drop(state);
 
         let mut entries = collection.entries;
         // Only newly checkpointed drafts count as saved. Merge under the I/O lock
         // so the previous generation cannot change between reading and replacing it.
         let count = entries.len();
+        let result = RecoverySaveResult {
+            saved_count: count,
+            skipped_count: collection.skipped_count,
+            paused: false,
+        };
         if collection.skipped_count > 0 && self.file_path().try_exists().map_err(|e| e.to_string())? {
             let mut prior = self.load().ok_or("Cannot safely merge previous recovery snapshot")?;
             prior.entries.retain_mut(|entry| {
@@ -198,7 +243,7 @@ impl RecoveryStore {
         }
         if entries.is_empty() {
             self.clear_unlocked()?;
-            return Ok(0);
+            return Ok(result);
         }
 
         fs::create_dir_all(&self.inner.dir).map_err(|e| {
@@ -219,7 +264,7 @@ impl RecoveryStore {
         }
 
         atomic_write_bytes(&self.file_path(), &bytes)?;
-        Ok(count)
+        Ok(result)
     }
 
     /// Atomically write recovery entries to `recovery/recovery.json`.
@@ -298,15 +343,34 @@ impl RecoveryStore {
         self.clear_unlocked()
     }
 
-    /// Mark the store as closed, wait for any in-flight write to finish, and remove `recovery.json`.
-    pub fn shutdown_and_clear(&self) -> Result<(), String> {
-        self.inner.closed.store(true, Ordering::SeqCst);
-        let _guard = self
-            .inner
-            .io_lock
-            .lock()
-            .map_err(|_| "Recovery lock poisoned".to_string())?;
-        self.clear_unlocked()
+    pub fn try_close(
+        &self,
+        allow_close: &AtomicBool,
+        close: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        {
+            let mut state = self.inner.state.lock().map_err(|_| "Recovery state poisoned")?;
+            let RecoveryState::Running(seq) = *state else {
+                return Err("Window is already closing".into());
+            };
+            *state = RecoveryState::Paused(seq);
+            allow_close.store(true, Ordering::SeqCst);
+        }
+        // The native close may synchronously deliver Destroyed. Hold no locks here.
+        if let Err(err) = close() {
+            allow_close.store(false, Ordering::SeqCst);
+            let mut state = self.inner.state.lock().map_err(|_| "Recovery state poisoned")?;
+            if let RecoveryState::Paused(seq) = *state {
+                *state = RecoveryState::Running(seq);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn finalize_and_clear(&self) -> Result<(), String> {
+        *self.inner.state.lock().map_err(|_| "Recovery state poisoned")? = RecoveryState::Destroyed;
+        self.clear()
     }
 }
 
@@ -782,7 +846,64 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_and_clear_blocks_new_generations_and_drops_stale_writes() {
+    fn failed_close_retries_paused_checkpoint_without_new_input() {
+        let dir = TestDir::new("paused-checkpoint");
+        let store = RecoveryStore::new(dir.path.clone());
+        let mut ws = WorkspaceState::empty();
+        let id = ws.new_tab().id;
+        ws.update_tab_content(id, "last edit".into()).unwrap();
+        let allow = AtomicBool::new(false);
+        let generation = store.next_generation().unwrap();
+        let result = store.try_close(&allow, || {
+            let RecoveryCheckpoint::Skipped(skipped) = store.prepare_snapshot(&ws).unwrap() else {
+                panic!("paused checkpoint was accepted");
+            };
+            assert_eq!(serde_json::to_value(skipped).unwrap()["paused"], true);
+            let queued = store
+                .write_snapshot(generation, RecoveryStore::collect_entries(&ws))
+                .unwrap();
+            assert_eq!(serde_json::to_value(queued).unwrap()["paused"], true);
+            assert!(!store.file_path().exists());
+            Err("close failed".into())
+        });
+        assert!(result.is_err());
+        let RecoveryCheckpoint::Ready(seq, entries) = store.prepare_snapshot(&ws).unwrap() else {
+            panic!("checkpoint still paused after failed close");
+        };
+        let saved = store.write_snapshot(seq, entries).unwrap();
+        assert!(!saved.paused);
+        assert_eq!(saved.saved_count, 1);
+        assert_eq!(store.load().unwrap().entries[0].content, "last edit");
+    }
+
+    #[test]
+    fn failed_window_close_keeps_recovery_enabled() {
+        let dir = TestDir::new("close-retry");
+        let store = RecoveryStore::new(dir.path.clone());
+        let mut ws = WorkspaceState::empty();
+        let id = ws.new_tab().id;
+        let allow = AtomicBool::new(false);
+        ws.update_tab_content(id, "before".into()).unwrap();
+        store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap();
+        let result = store.try_close(&allow, || {
+            assert!(allow.load(Ordering::SeqCst));
+            assert!(store.next_generation().is_none());
+            assert_eq!(store.load().unwrap().entries[0].content, "before");
+            Err("close failed".into())
+        });
+        assert!(result.is_err());
+        assert!(!allow.load(Ordering::SeqCst));
+        ws.update_tab_content(id, "after".into()).unwrap();
+        assert_eq!(store.write_entries(RecoveryStore::collect_entries(&ws)).unwrap(), 1);
+        store.try_close(&allow, || Ok(())).unwrap();
+        assert_eq!(store.load().unwrap().entries[0].content, "after");
+        store.finalize_and_clear().unwrap();
+        assert!(!store.file_path().exists());
+        assert!(store.next_generation().is_none());
+    }
+
+    #[test]
+    fn finalize_and_clear_blocks_new_generations_and_drops_stale_writes() {
         let dir = TestDir::new("shutdown-stale");
         let store = RecoveryStore::new(dir.path.clone());
         let gen1 = store.next_generation().expect("gen1");
@@ -806,7 +927,7 @@ mod tests {
         );
         assert!(!store.file_path().exists());
 
-        store.shutdown_and_clear().unwrap();
+        store.finalize_and_clear().unwrap();
         assert!(store.next_generation().is_none());
         // Even gen2 is dropped after shutdown
         assert_eq!(

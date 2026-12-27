@@ -58,6 +58,7 @@ import {
 import { didChangeDirectory, hasRelativeLocalImage } from "./modules/save-as-hint.js";
 import {
   initSearch,
+  onActiveTabChanged,
   updateFolderScope,
   setupSearchDialogDrag,
   openSearchPanel,
@@ -643,7 +644,7 @@ export function applyWorkspace(
   const pendingEdit = sameActiveTab && hasPendingEdit();
   const staleRevision = nextActive && nextActive.revision < (tabRevisions.get(nextActive.id) ?? -1);
   if (nextActive) rememberRevision(nextActive.id, nextActive.revision);
-  const keepActive = !resetHistory && (staleRevision || pendingEdit);
+  const keepActive = staleRevision || pendingEdit;
   // Save As can change metadata while typing. Keep acknowledged text for the close check.
   const keepLocalEdit = keepActive && sameActiveTab;
   const active = keepLocalEdit
@@ -683,6 +684,7 @@ export function applyWorkspace(
   }
 
   state.workspace = { ...snapshot, activeTab: active, tabs };
+  if (prevActiveId !== snapshot.activeTabId) onActiveTabChanged();
   highlightFolderFile();
   if (dom.quickOpen.open) renderMatches();
   renderTabs();
@@ -707,6 +709,7 @@ export function applyWorkspace(
     renderOutline([]);
     renderLargeFileBanner(null);
     state.externalChanges.clear();
+    dismissedExternalVersions.clear();
     renderExternalChangeBanner();
     return true;
   }
@@ -1011,6 +1014,10 @@ async function runRecoverySnapshot() {
   if (hasPendingEdit()) scheduleRecoverySnapshot();
   try {
     const res = await invoke("save_recovery_snapshot");
+    if (res?.paused) {
+      scheduleRecoverySnapshot();
+      return;
+    }
     if (res?.skippedCount > 0 && res.skippedCount !== lastSkippedCount) {
       setStatusMessage(t("status.recoverySkipped", { count: res.skippedCount }), false);
     }
@@ -1030,7 +1037,7 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false, a
     if (!forceSaveAs && tabSummary.path) {
       const seq = ++workspaceMutationSeq;
       const res = await invoke("save_tab", { tabId, forceOverwrite, allowRecreateDeleted });
-      state.externalChanges.delete(tabId);
+      clearExternalChange(tabId);
       applyWorkspace(res.workspace, { seq });
       setStatusMessage(t("status.saved", { path: res.path }));
       scheduleRecoverySnapshot(300);
@@ -1050,7 +1057,7 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false, a
     const prevPath = tabSummary.path;
     const seq = ++workspaceMutationSeq;
     const res = await invoke("save_tab_as", { tabId, path: chosenPath });
-    state.externalChanges.delete(tabId);
+    clearExternalChange(tabId);
     applyWorkspace(res.workspace, { seq });
     const savedTab = res.workspace.activeTab;
     if (didChangeDirectory(prevPath, res.path) && savedTab?.id === tabId && hasRelativeLocalImage(savedTab.content)) {
@@ -1094,31 +1101,89 @@ async function saveTabById(tabId, forceSaveAs = false, forceOverwrite = false, a
 
 // ---------- External File Change Detection (Issue #18) ----------
 
-async function handleReloadTabFromDisk(tabId) {
-  if (!(await flushPendingEdit())) return;
+export async function handleReloadTabFromDisk(tabId) {
+  const edits = editSeq;
+  const expectedLocalEditSeq = edits.localEditSeq;
+  const target = () => state.workspace.tabs.find(item => item.id === tabId);
+  const expectedPath = target()?.path;
+  if (!expectedPath) return;
+  const inputChanged = () => edits !== editSeq || edits.localEditSeq !== expectedLocalEditSeq ||
+    hasPendingEdit() || target()?.path !== expectedPath;
+  if (!(await flushPendingEdit({ untilSeq: expectedLocalEditSeq }))) return;
+  if (inputChanged()) {
+    setStatusMessage(t("status.reloadInterrupted"), true);
+    return;
+  }
   try {
     const seq = ++workspaceMutationSeq;
-    const snapshot = await invoke("reload_tab_from_disk", { tabId });
-    state.externalChanges.delete(tabId);
-    if (!applyWorkspace(snapshot, { seq, preserveEditorFocus: true, resetHistory: true })) return;
+    const snapshot = await invoke("reload_tab_from_disk", {
+      tabId, expectedRevision: target().revision, expectedPath,
+    });
+    bumpExternalDismissEpoch(tabId);
+    if (inputChanged()) {
+      setStatusMessage(t("status.reloadInterrupted"), true);
+      return;
+    }
+    const resetHistory = snapshot.activeTabId === tabId;
+    if (!applyWorkspace(snapshot, { seq, preserveEditorFocus: true, resetHistory })) return;
+    if (!resetHistory) deleteEditorTabState(tabId);
+    clearExternalChange(tabId);
+    renderExternalChangeBanner();
     scheduleRecoverySnapshot(300);
     setStatusMessage(t("status.reloadedFromDisk"));
     if (state.searchOpen) {
       runSearch();
     }
   } catch (err) {
-    setStatusMessage(t("status.reloadFailed", { err }), true, 7000);
+    setStatusMessage(inputChanged() ? t("status.reloadInterrupted") : t("status.reloadFailed", { err }), true, 7000);
   }
 }
 
-async function handleDismissExternalChange(tabId) {
-  try {
-    await invoke("dismiss_external_change", { tabId });
-  } catch {
-    // ignore IPC errors during dismiss
-  }
+let externalCheckSeq = 0;
+let latestAppliedCheckSeq = 0;
+const dismissedExternalVersions = new Map();
+const externalDismissEpoch = new Map();
+
+function bumpExternalDismissEpoch(tabId) {
+  externalDismissEpoch.set(tabId, (externalDismissEpoch.get(tabId) || 0) + 1);
+  dismissedExternalVersions.delete(tabId);
+}
+
+function clearExternalChange(tabId) {
   state.externalChanges.delete(tabId);
-  renderExternalChangeBanner();
+  bumpExternalDismissEpoch(tabId);
+}
+
+function sameExternalVersion(a, b) {
+  if (!a || a.tabId !== b.tabId || a.path !== b.path) return false;
+  if (a.fingerprint === null || b.fingerprint === null) {
+    return a.fingerprint === null && b.fingerprint === null;
+  }
+  return a.fingerprint.modifiedMs === b.fingerprint.modifiedMs &&
+    a.fingerprint.len === b.fingerprint.len;
+}
+
+async function handleDismissExternalChange(tabId) {
+  const change = state.externalChanges.get(tabId);
+  if (!change) return;
+  const dismissEpoch = externalDismissEpoch.get(tabId) || 0;
+  try {
+    await invoke("dismiss_external_change", {
+      tabId, expectedPath: change.path, fingerprint: change.fingerprint,
+    });
+  } catch (err) {
+    setStatusMessage(String(err), true);
+    return;
+  }
+  if ((externalDismissEpoch.get(tabId) || 0) === dismissEpoch &&
+      state.workspace.tabs.some(tab => tab.id === tabId)) {
+    dismissedExternalVersions.set(tabId, change);
+    if (sameExternalVersion(state.externalChanges.get(tabId), change)) {
+      state.externalChanges.delete(tabId);
+    }
+    renderExternalChangeBanner();
+  }
+  void checkExternalChanges({ force: true });
 }
 
 function renderExternalChangeBanner() {
@@ -1196,15 +1261,21 @@ async function checkExternalChanges({ force = false } = {}) {
     return;
   }
   state.lastExternalCheckAt = now;
+  const seq = ++externalCheckSeq;
   try {
     const changes = await invoke("check_external_changes");
+    // A pending or failed refresh cannot supersede a valid snapshot.
+    if (seq < latestAppliedCheckSeq || !Array.isArray(changes)) return;
     const nextMap = new Map();
-    if (Array.isArray(changes)) {
-      for (const item of changes) {
-        nextMap.set(item.tabId, item);
+    for (const item of changes) {
+      if (sameExternalVersion(dismissedExternalVersions.get(item.tabId), item)) continue;
+      if (!sameExternalVersion(state.externalChanges.get(item.tabId), item)) {
+        bumpExternalDismissEpoch(item.tabId);
       }
+      nextMap.set(item.tabId, item);
     }
     state.externalChanges = nextMap;
+    latestAppliedCheckSeq = seq;
     renderExternalChangeBanner();
   } catch {
     // ignore transient background check errors
@@ -1238,7 +1309,7 @@ export async function handleSaveAll() {
     const seq = ++workspaceMutationSeq;
     const res = await invoke("save_all_tabs");
     for (const entry of res.saved || []) {
-      state.externalChanges.delete(entry.tabId);
+      clearExternalChange(entry.tabId);
     }
     if (!applyWorkspace(res.workspace, { seq })) return res;
     renderExternalChangeBanner();
@@ -1338,7 +1409,7 @@ async function handleCloseTab(tabId, { skipFocus = false } = {}) {
     if (!res.closed) return false;
     tabRevisions.delete(tabId);
     deleteEditorTabState(tabId);
-    state.externalChanges.delete(tabId);
+    clearExternalChange(tabId);
     applyWorkspace(res.workspace, { seq, preserveEditorFocus: !skipFocus && tabId === state.workspace.activeTabId });
     scheduleRecoverySnapshot(300);
     if (state.searchOpen) runSearch();
@@ -1649,8 +1720,8 @@ export async function setupTauriEvents() {
       if (!dirtyTabs || state.modalOpen) return;
       flushDisplayPrefsSave();
       if (dirtyTabs.length === 0) {
-        cancelRecoverySnapshot();
         await invoke("confirm_close_window");
+        cancelRecoverySnapshot();
         return;
       }
 
@@ -1668,21 +1739,24 @@ export async function setupTauriEvents() {
       });
 
       if (choice === "discard") {
+        await invoke("confirm_close_window");
         draft?.discard();
         cancelRecoverySnapshot();
-        await invoke("confirm_close_window");
       } else if (choice === "save_all") {
         const report = await handleSaveAll();
         if (report && report.failed.length === 0) {
           const remainingDirty = await dirtyTabsForClose();
           if (remainingDirty?.length === 0) {
-            cancelRecoverySnapshot();
             await invoke("confirm_close_window");
+            cancelRecoverySnapshot();
             draft?.discard();
           }
         }
       }
     } catch (err) {
+      if (hasPendingEdit() || state.workspace.tabs.some(tab => tab.dirty)) {
+        scheduleRecoverySnapshot(300);
+      }
       setStatusMessage(t("status.syncFailed", { err }), true);
     } finally {
       draft?.resume();

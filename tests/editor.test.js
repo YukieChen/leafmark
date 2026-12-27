@@ -10,7 +10,8 @@ const editor = await import("../frontend/modules/editor.js");
 const { dom, state } = await import("../frontend/modules/state.js");
 delete globalThis.document;
 delete globalThis.window;
-const { applyWorkspace, handleNewTab, handleSaveAll, openFilePaths } = await import("../frontend/app.js");
+const { applyWorkspace, handleEditorInput, handleReloadTabFromDisk, handleNewTab, handleSaveAll, openFilePaths } =
+  await import("../frontend/app.js");
 
 test("mixed CJK and alphanumeric runs", () => {
   expect(editor.countWordsAndReadingMinutes("a12中文B 𠀀あア한 café! 🚀")).toEqual({
@@ -459,6 +460,98 @@ async function withWorkspace(run) {
     delete globalThis.document;
   }
 }
+
+test("reload_preserves_edits_made_after_request", () => withTab(() =>
+  withWorkspace(async () => {
+    const tab = { id: 0, path: "a.txt", revision: 0, content: "a" };
+    state.workspace = { activeTabId: 0, activeTab: tab, tabs: [tab] };
+    dom.statusMessage = { classList: { toggle() {} } };
+    const { invoke } = core;
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    core.invoke = async (cmd, args) => {
+      if (cmd === "update_tab_content") return { tabId: 0, revision: 1, dirty: true };
+      if (cmd !== "reload_tab_from_disk") throw new Error(cmd);
+      started.resolve(args);
+      return reply.promise;
+    };
+    try {
+      const pending = handleReloadTabFromDisk(0);
+      const args = await started.promise;
+      view.dispatch({ changes: { from: 1, insert: "!" } });
+      handleEditorInput();
+      const disk = { ...tab, revision: 1, content: "disk" };
+      reply.resolve({ activeTabId: 0, activeTab: disk, tabs: [disk] });
+      await pending;
+      expect(editor.getEditorText()).toBe("a!");
+      expect(state.editDebounceTimer).not.toBeNull();
+      expect(applyWorkspace({ activeTabId: 0, activeTab: disk, tabs: [disk] },
+        { resetHistory: true })).toBe(false);
+      expect(editor.getEditorText()).toBe("a!");
+      expect(undo(view)).toBe(true);
+      expect(editor.getEditorText()).toBe("a");
+      expect(args).toMatchObject({ tabId: 0, expectedRevision: 0, expectedPath: "a.txt" });
+      expect(dom.statusMessage.textContent).toBe(t("status.reloadInterrupted"));
+      await handleReloadTabFromDisk(0);
+      expect(editor.getEditorText()).toBe("disk");
+      const stale = { ...tab, revision: 0, content: "stale" };
+      expect(applyWorkspace({ activeTabId: 0, activeTab: stale, tabs: [stale] },
+        { resetHistory: true })).toBe(false);
+      expect(editor.getEditorText()).toBe("disk");
+    } finally {
+      clearTimeout(state.editDebounceTimer);
+      clearTimeout(state.statusClearTimer);
+      clearTimeout(state.recoveryDebounceTimer);
+      clearInterval(state.recoveryMaxTimer);
+      core.invoke = invoke;
+    }
+  })
+));
+
+test("reload_preserves_input_during_initial_flush", () => withTab(() =>
+  withWorkspace(async () => {
+    const tab = { id: 0, path: "a.txt", revision: 0, content: "a", dirty: true };
+    state.workspace = { activeTabId: 0, activeTab: tab, tabs: [tab] };
+    dom.statusMessage = { classList: { toggle() {} } };
+    const { invoke } = core;
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const calls = [];
+    core.invoke = async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === "update_tab_content") {
+        started.resolve(args.content);
+        await reply.promise;
+        return { tabId: 0, revision: 1, dirty: true };
+      }
+      const disk = { ...tab, revision: 1, content: "disk" };
+      return { activeTabId: 0, activeTab: disk, tabs: [disk] };
+    };
+    try {
+      view.dispatch({ changes: { from: 0, insert: "b" } });
+      handleEditorInput();
+      const pending = handleReloadTabFromDisk(0);
+      expect(await started.promise).toBe("ba");
+      view.dispatch({ changes: { from: 2, insert: "!" } });
+      handleEditorInput();
+      reply.resolve();
+      await pending;
+      expect(calls).toEqual(["update_tab_content"]);
+      expect(dom.statusMessage.textContent).toBe(t("status.reloadInterrupted"));
+      expect(editor.getEditorText()).toBe("ba!");
+      expect(undo(view)).toBe(true);
+      expect(editor.getEditorText()).toBe("ba");
+      await handleReloadTabFromDisk(0);
+      expect(editor.getEditorText()).toBe("disk");
+    } finally {
+      clearTimeout(state.editDebounceTimer);
+      clearTimeout(state.statusClearTimer);
+      clearTimeout(state.recoveryDebounceTimer);
+      clearInterval(state.recoveryMaxTimer);
+      core.invoke = invoke;
+    }
+  })
+));
 
 for (const action of [handleSaveAll, handleNewTab, openFilePaths]) {
   test(`${action.name} stops when the pending edit fails to sync`, () => withTab(() =>

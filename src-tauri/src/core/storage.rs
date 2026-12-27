@@ -26,6 +26,9 @@ pub struct LoadedFile {
     pub path: PathBuf,
     pub content: String,
     pub line_ending: LineEnding,
+    pub fingerprint: DiskFingerprint,
+    /// (index, count) only for the read-only viewer.
+    pub chunk: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,25 +94,46 @@ pub fn apply_line_ending(content: &str, line_ending: LineEnding) -> String {
     }
 }
 
-/// Read a UTF-8 text file, stripping optional BOM and normalizing line endings to `\n`.
+/// Read normalized UTF-8, returning only the first chunk above the viewer threshold.
 pub fn read_utf8_file(path: &Path) -> Result<LoadedFile, String> {
-    let clean_path = normalize_path(path);
-    let file = fs::File::open(&clean_path)
-        .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
-    read_opened_utf8(clean_path, file)
+    read_snapshot(normalize_path(path), None)
 }
 
-fn read_opened_utf8(clean_path: PathBuf, mut file: fs::File) -> Result<LoadedFile, String> {
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| format!("File '{}' is not valid UTF-8: {e}", clean_path.display()))?;
-    let (content, line_ending) = normalize_line_endings(&raw);
+pub fn read_snapshot(path: PathBuf, chunk_index: Option<u64>) -> Result<LoadedFile, String> {
+    let file = fs::File::open(&path)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    read_opened_snapshot(path, file, meta, chunk_index)
+}
+
+fn read_opened_snapshot(
+    path: PathBuf,
+    mut file: fs::File,
+    meta: fs::Metadata,
+    chunk_index: Option<u64>,
+) -> Result<LoadedFile, String> {
+    let (content, line_ending, chunk) = if chunk_index.is_some() || meta.len() > READONLY_FILE_THRESHOLD_BYTES {
+        let part = read_opened_chunk(
+            &mut file, &path, meta.len(), chunk_index.unwrap_or(0), READONLY_CHUNK_BYTES,
+        )?;
+        (part.content, part.line_ending, Some((part.chunk_index, part.chunk_count)))
+    } else {
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)
+            .map_err(|e| format!("Failed to read '{}' as UTF-8: {e}", path.display()))?;
+        let (content, ending) = normalize_line_endings(&raw);
+        (content, ending, None)
+    };
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if meta.len() != after.len() || meta.modified().ok() != after.modified().ok() {
+        return Err(format!("File changed while reading '{}'", path.display()));
+    }
     Ok(LoadedFile {
-        path: clean_path,
+        path,
         content,
         line_ending,
+        fingerprint: fingerprint_from_metadata(&meta),
+        chunk,
     })
 }
 
@@ -295,16 +319,16 @@ pub fn read_file_chunk(
     chunk_bytes: u64,
 ) -> Result<FileChunk, String> {
     let clean_path = normalize_path(path);
-    let file = fs::File::open(&clean_path)
+    let mut file = fs::File::open(&clean_path)
         .map_err(|e| format!("Failed to open '{}': {e}", clean_path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Failed to stat '{}': {e}", clean_path.display()))?;
-    read_opened_chunk(file, &clean_path, meta.len(), chunk_index, chunk_bytes)
+    read_opened_chunk(&mut file, &clean_path, meta.len(), chunk_index, chunk_bytes)
 }
 
 fn read_opened_chunk(
-    mut file: fs::File,
+    file: &mut fs::File,
     clean_path: &Path,
     file_size_bytes: u64,
     chunk_index: u64,
@@ -406,11 +430,7 @@ pub fn open_file_into_workspace(ws: &mut WorkspaceState, path: &Path) -> Result<
         return Ok(existing_id);
     }
 
-    let clean_path = normalize_path(path);
-    let file = fs::File::open(&clean_path)
-        .map_err(|e| format!("Failed to read '{}': {e}", clean_path.display()))?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    load_opened_file(ws, clean_path, file, meta)
+    Ok(ws.open_verified_document(read_utf8_file(path)?))
 }
 
 pub(crate) fn open_opened_file_into_workspace(
@@ -424,23 +444,7 @@ pub(crate) fn open_opened_file_into_workspace(
         workspace.active_tab_id = Some(id);
         return Ok(id);
     }
-    load_opened_file(workspace, path, file, meta)
-}
-
-fn load_opened_file(
-    ws: &mut WorkspaceState,
-    path: PathBuf,
-    file: fs::File,
-    meta: fs::Metadata,
-) -> Result<u64, String> {
-    let (path, content, ending, chunks) = if meta.len() > READONLY_FILE_THRESHOLD_BYTES {
-        let chunk = read_opened_chunk(file, &path, meta.len(), 0, READONLY_CHUNK_BYTES)?;
-        (path, chunk.content, chunk.line_ending, Some(chunk.chunk_count))
-    } else {
-        let loaded = read_opened_utf8(path, file)?;
-        (loaded.path, loaded.content, loaded.line_ending, None)
-    };
-    Ok(ws.open_verified_document(path, content, ending, fingerprint_from_metadata(&meta), chunks))
+    Ok(workspace.open_verified_document(read_opened_snapshot(path, file, meta, None)?))
 }
 
 /// Save an existing tab that already has a file path.
@@ -751,6 +755,117 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "draft\r\n");
         assert!(!ws.tab(id).unwrap().is_dirty());
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reload_content_and_metadata_share_one_snapshot() {
+        let dir = TestDir::new("reload-handle");
+        let path = dir.path.join("note.md");
+        fs::write(&path, "old\r\n").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let chunk_file = fs::File::open(&path).unwrap();
+        let original = read_disk_fingerprint(&path).unwrap();
+        fs::rename(&path, dir.path.join("old.md")).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        for (handle, chunk) in [(file, None), (chunk_file, Some(0))] {
+            let meta = handle.metadata().unwrap();
+            let loaded = read_opened_snapshot(path.clone(), handle, meta, chunk).unwrap();
+            assert_eq!(loaded.content, "old\n");
+            assert_eq!(loaded.line_ending, LineEnding::Crlf);
+            assert_eq!(loaded.fingerprint, original);
+            assert_eq!(loaded.chunk.is_some(), chunk.is_some());
+        }
+        let handle = fs::File::open(&path).unwrap();
+        let meta = handle.metadata().unwrap();
+        fs::write(&path, "changed during read").unwrap();
+        assert!(read_opened_snapshot(path, handle, meta, None).is_err());
+    }
+
+    #[test]
+    fn chunk_navigation_rejects_changed_file_during_read() {
+        let dir = TestDir::new("chunk-version");
+        let path = dir.path.join("viewer.txt");
+        let mut writer = fs::File::create(&path).unwrap();
+        writer.seek(SeekFrom::Start(READONLY_FILE_THRESHOLD_BYTES)).unwrap();
+        writer.write_all(b"old").unwrap();
+        drop(writer);
+        let mut ws = WorkspaceState::empty();
+        let file = fs::File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let id = open_opened_file_into_workspace(&mut ws, path.clone(), file, meta).unwrap();
+        let baseline = ws.tab(id).unwrap().disk_fingerprint;
+        let last = READONLY_FILE_THRESHOLD_BYTES / READONLY_CHUNK_BYTES;
+        let page = read_snapshot(path.clone(), Some(last)).unwrap();
+        ws.set_tab_chunk(id, baseline, page).unwrap();
+        assert_eq!(ws.tab(id).unwrap().content, "old");
+
+        let handle = fs::File::open(&path).unwrap();
+        let before = handle.metadata().unwrap();
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"!").unwrap();
+        let err = read_opened_snapshot(path.clone(), handle, before, Some(1)).unwrap_err();
+        assert!(err.contains("changed while reading"));
+
+        atomic_write_utf8(&path, "replacement", LineEnding::Lf).unwrap();
+        let loaded = read_snapshot(path, Some(1)).unwrap();
+        let err = ws.set_tab_chunk(id, baseline, loaded).unwrap_err();
+        assert!(err.contains("reload"));
+        let tab = ws.tab(id).unwrap();
+        assert_eq!(tab.content, "old");
+        assert_eq!(tab.chunk_index, last);
+        assert_eq!(tab.revision, 1);
+        assert_eq!(tab.disk_fingerprint, baseline);
+    }
+
+    #[test]
+    fn reload_rejects_changed_document_revision() {
+        let dir = TestDir::new("reload-revision");
+        let path = dir.path.join("note.md");
+        fs::write(&path, "original").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        let baseline = ws.tab(id).unwrap().disk_fingerprint;
+        fs::write(&path, "external change").unwrap();
+        let loaded = read_utf8_file(&path).unwrap();
+        ws.update_tab_content(id, "draft".into()).unwrap();
+        assert!(ws.reload_tab_from_disk(id, 0, loaded.clone()).is_err());
+        assert_eq!(ws.tab(id).unwrap().disk_fingerprint, baseline);
+        ws.tab_mut(id).unwrap().path = Some(dir.path.join("save-as.md"));
+        assert!(ws.reload_tab_from_disk(id, 1, loaded).is_err());
+        assert_eq!(ws.tab(id).unwrap().content, "draft");
+        assert_eq!(ws.tab(id).unwrap().revision, 1);
+        assert!(ws.tab(id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn dismiss_notification_does_not_advance_disk_baseline() {
+        let dir = TestDir::new("dismiss");
+        let path = dir.path.join("note.md");
+        fs::write(&path, "v1").unwrap();
+        let mut ws = WorkspaceState::empty();
+        let id = open_file_into_workspace(&mut ws, &path).unwrap();
+        let baseline = ws.tab(id).unwrap().disk_fingerprint;
+        ws.update_tab_content(id, "local".into()).unwrap();
+        fs::write(&path, "external").unwrap();
+        let changes = ws.check_external_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].fingerprint, read_disk_fingerprint(&path));
+        ws.dismiss_external_change(id, changes[0].fingerprint);
+        assert!(ws.check_external_changes().is_empty());
+        assert!(save_tab(&mut ws, id).unwrap_err().starts_with("EXTERNAL_CONFLICT:"));
+        assert_eq!(ws.tab(id).unwrap().disk_fingerprint, baseline);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        fs::write(&path, "another version").unwrap();
+        assert_eq!(ws.check_external_changes()[0].tab_id, id);
+        save_tab_with_mode(&mut ws, id, SaveMode::Overwrite).unwrap();
+        let saved = ws.tab(id).unwrap();
+        assert_eq!(saved.disk_fingerprint, read_disk_fingerprint(&path));
+        assert_eq!(saved.dismissed_external_fingerprint, None);
+        fs::write(&path, "updated again").unwrap();
+        ws.dismiss_external_change(id, read_disk_fingerprint(&path));
+        ws.reload_tab_from_disk(id, 1, read_utf8_file(&path).unwrap()).unwrap();
+        let reloaded = ws.tab(id).unwrap();
+        assert_eq!(reloaded.disk_fingerprint, read_disk_fingerprint(&path));
+        assert_eq!(reloaded.dismissed_external_fingerprint, None);
     }
 
     #[test]
