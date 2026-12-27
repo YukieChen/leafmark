@@ -93,6 +93,8 @@ import {
   adjustZoom,
   openDisplayModal,
   closeDisplayModal,
+  openAboutModal,
+  closeAboutModal,
   showModal,
   openGotoLineDialog,
   closeGotoLineDialog,
@@ -104,6 +106,8 @@ import {
   populateExportStyleSelect,
   openExportModal,
   closeExportModal,
+  suspendExportDraft,
+  applyLockedExportFormat,
   handlePrintDocument,
   bindExportEvents,
 } from "./modules/export.js";
@@ -1401,10 +1405,20 @@ function toggleFocusMode() {
   setFocusMode(!state.focusMode);
 }
 
-function setupShortcuts() {
+export function setupShortcuts() {
   document.addEventListener("keydown", (e) => {
+    const anyModalOpen =
+      state.modalOpen ||
+      state.gotoLineOpen ||
+      state.exportModalOpen ||
+      state.themeModalOpen ||
+      state.displayModalOpen ||
+      state.aboutModalOpen ||
+      dom.quickOpen.open ||
+      dom.folderActions.open;
     if (e.key === "F11") {
       e.preventDefault();
+      if (anyModalOpen) return;
       closeMenubar();
       if (!e.repeat) toggleFocusMode();
       return;
@@ -1421,12 +1435,6 @@ function setupShortcuts() {
     }
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
-    const anyModalOpen =
-      state.modalOpen ||
-      state.gotoLineOpen ||
-      state.exportModalOpen ||
-      state.themeModalOpen ||
-      state.displayModalOpen;
 
     if (mod && !e.altKey && !e.shiftKey && key === "e") {
       e.preventDefault();
@@ -1434,6 +1442,17 @@ function setupShortcuts() {
         closeTabMenu();
         closeMenubar();
         openQuickOpen();
+      }
+      return;
+    }
+
+    if (mod && e.shiftKey && !e.altKey && key === "e") {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (!anyModalOpen) {
+        closeTabMenu();
+        closeMenubar();
+        setFolderVisible(!state.displayPrefs.showFolderSidebar);
       }
       return;
     }
@@ -1535,6 +1554,9 @@ function setupShortcuts() {
     } else if (e.key === "Escape" && state.gotoLineOpen && !state.modalOpen) {
       e.preventDefault();
       closeGotoLineDialog();
+    } else if (e.key === "Escape" && state.aboutModalOpen && !state.modalOpen) {
+      e.preventDefault();
+      closeAboutModal();
     } else if (e.key === "Escape" && state.displayModalOpen && !state.modalOpen) {
       e.preventDefault();
       closeDisplayModal();
@@ -1567,7 +1589,7 @@ async function dirtyTabsForClose() {
   }
 }
 
-async function setupTauriEvents() {
+export async function setupTauriEvents() {
   // Drag & drop native files (Tauri v2 events)
   await listen("tauri://drag-enter", () => {
     dom.dropOverlay.classList.remove("hidden");
@@ -1610,7 +1632,8 @@ async function setupTauriEvents() {
       state.gotoLineOpen ||
       state.exportModalOpen ||
       state.themeModalOpen ||
-      state.displayModalOpen;
+      state.displayModalOpen ||
+      state.aboutModalOpen;
     applyWorkspace(snapshot, { seq, preserveEditorFocus: !anyModalOpen });
     checkExternalChanges({ force: true });
   });
@@ -1619,6 +1642,7 @@ async function setupTauriEvents() {
   await listen("leafmark://close-requested", async () => {
     if (state.closeRequestInFlight) return;
     state.closeRequestInFlight = true;
+    let draft;
 
     try {
       const dirtyTabs = await dirtyTabsForClose();
@@ -1630,6 +1654,8 @@ async function setupTauriEvents() {
         return;
       }
 
+      // Own the draft across all prompts until the close actually succeeds.
+      draft = suspendExportDraft({ forQuit: true });
       const choice = await showModal({
         title: t("modal.quitDirtyTitle"),
         body: t("modal.quitDirtyBody"),
@@ -1642,6 +1668,7 @@ async function setupTauriEvents() {
       });
 
       if (choice === "discard") {
+        draft?.discard();
         cancelRecoverySnapshot();
         await invoke("confirm_close_window");
       } else if (choice === "save_all") {
@@ -1651,12 +1678,14 @@ async function setupTauriEvents() {
           if (remainingDirty?.length === 0) {
             cancelRecoverySnapshot();
             await invoke("confirm_close_window");
+            draft?.discard();
           }
         }
       }
     } catch (err) {
       setStatusMessage(t("status.syncFailed", { err }), true);
     } finally {
+      draft?.resume();
       state.closeRequestInFlight = false;
     }
   });
@@ -1751,12 +1780,15 @@ function wireModuleHooks() {
     },
     closeDisplayModal,
     closeExportModal,
+    closeAboutModal,
     focusEditor,
   });
   initExport({
     flushPendingEdit,
+    closeGotoLineDialog,
     closeDisplayModal,
     closeThemeModal,
+    closeAboutModal,
     focusEditor,
   });
   const beginWorkspaceMutation = () => ++workspaceMutationSeq;
@@ -1798,6 +1830,7 @@ function wireModuleHooks() {
     flushPendingEdit,
     closeExportModal,
     closeThemeModal,
+    applyLockedExportFormat,
     populateExportStyleSelect,
     refreshPreview,
     syncPreviewToEditor,
@@ -1834,6 +1867,7 @@ function wireModuleHooks() {
     setZoomPercent,
     openDisplayModal,
     openThemeModal,
+    openAboutModal,
     applyTheme,
     applyLeafmarkTheme,
     setAppLanguage,

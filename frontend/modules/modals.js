@@ -1,6 +1,7 @@
 // leafmark — Modals, Go To Line, Display Settings & i18n Refresh (ES Module)
 import { EditorView } from "../vendor/codemirror-bundle.js";
 import { isMarkdownFilePath } from "./editor.js";
+import { suspendExportDraft } from "./export.js";
 import {
   normalizeLanguage,
   setLanguage,
@@ -41,6 +42,7 @@ let hooks = {
   flushPendingEdit: async () => {},
   closeExportModal: () => {},
   closeThemeModal: () => {},
+  applyLockedExportFormat: () => {},
   populateExportStyleSelect: () => {},
   refreshPreview: () => {},
   syncPreviewToEditor: () => {},
@@ -113,8 +115,11 @@ export function loadDisplayPrefs() {
       zoomPercent: Math.round(clampNumber(parsed.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent) / 10) * 10,
       editorFontFamily: safeCssFontFamily(parsed.editorFontFamily) || DEFAULT_DISPLAY_PREFS.editorFontFamily,
       editorFontSizePx: Math.round(clampNumber(parsed.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
+      editorLineHeight: clampNumber(parsed.editorLineHeight, 1.1, 2.5, DEFAULT_DISPLAY_PREFS.editorLineHeight),
       previewFontFamily: safeCssFontFamily(parsed.previewFontFamily) || DEFAULT_DISPLAY_PREFS.previewFontFamily,
       previewFontSizePx: Math.round(clampNumber(parsed.previewFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.previewFontSizePx)),
+      previewLineHeight: clampNumber(parsed.previewLineHeight, 1.1, 2.5, DEFAULT_DISPLAY_PREFS.previewLineHeight),
+      previewParagraphSpacingEm: clampNumber(parsed.previewParagraphSpacingEm, 0.2, 2.5, DEFAULT_DISPLAY_PREFS.previewParagraphSpacingEm),
     };
   } catch {
     return { ...DEFAULT_DISPLAY_PREFS };
@@ -150,12 +155,18 @@ function toBackendDisplayPrefs(prefs) {
     zoom: Math.round(clampNumber(prefs.zoomPercent, 70, 220, DEFAULT_DISPLAY_PREFS.zoomPercent)),
     editorFont: toBackendFontValue(prefs.editorFontFamily, DEFAULT_DISPLAY_PREFS.editorFontFamily),
     editorFontSizePx: Math.round(clampNumber(prefs.editorFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx)),
+    editorLineHeight: clampNumber(prefs.editorLineHeight, 1.1, 2.5, DEFAULT_DISPLAY_PREFS.editorLineHeight),
     previewFont: toBackendFontValue(prefs.previewFontFamily, DEFAULT_DISPLAY_PREFS.previewFontFamily),
     previewFontSizePx: Math.round(clampNumber(prefs.previewFontSizePx, 11, 28, DEFAULT_DISPLAY_PREFS.previewFontSizePx)),
+    previewLineHeight: clampNumber(prefs.previewLineHeight, 1.1, 2.5, DEFAULT_DISPLAY_PREFS.previewLineHeight),
+    previewParagraphSpacingEm: clampNumber(prefs.previewParagraphSpacingEm, 0.2, 2.5, DEFAULT_DISPLAY_PREFS.previewParagraphSpacingEm),
   };
 }
 
 function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS) {
+  // Only omitted legacy fields inherit the cache. Invalid JSON values use factory defaults.
+  const numeric = (key, min, max, value = backendPrefs[key]) =>
+    clampNumber(value, min, max, value === undefined ? basePrefs[key] : DEFAULT_DISPLAY_PREFS[key]);
   return {
     language: normalizeLanguage(backendPrefs.language ?? basePrefs.language),
     wordWrap: typeof backendPrefs.wordWrap === "boolean" ? backendPrefs.wordWrap : basePrefs.wordWrap,
@@ -166,11 +177,14 @@ function fromBackendDisplayPrefs(backendPrefs, basePrefs = DEFAULT_DISPLAY_PREFS
     showFolderSidebar: backendPrefs.showFolderSidebar === true,
     showToolbar: typeof backendPrefs.showToolbar === "boolean" ? backendPrefs.showToolbar : basePrefs.showToolbar,
     restoreSession: typeof backendPrefs.restoreSession === "boolean" ? backendPrefs.restoreSession : basePrefs.restoreSession,
-    zoomPercent: Math.round(clampNumber(backendPrefs.zoom, 70, 220, basePrefs.zoomPercent) / 10) * 10,
+    zoomPercent: Math.round(numeric("zoomPercent", 70, 220, backendPrefs.zoom) / 10) * 10,
     editorFontFamily: fromBackendFontValue(backendPrefs.editorFont, DEFAULT_DISPLAY_PREFS.editorFontFamily),
-    editorFontSizePx: Math.round(clampNumber(backendPrefs.editorFontSizePx, 11, 28, basePrefs.editorFontSizePx)),
+    editorFontSizePx: Math.round(numeric("editorFontSizePx", 11, 28)),
+    editorLineHeight: numeric("editorLineHeight", 1.1, 2.5),
     previewFontFamily: fromBackendFontValue(backendPrefs.previewFont, DEFAULT_DISPLAY_PREFS.previewFontFamily),
-    previewFontSizePx: Math.round(clampNumber(backendPrefs.previewFontSizePx, 11, 28, basePrefs.previewFontSizePx)),
+    previewFontSizePx: Math.round(numeric("previewFontSizePx", 11, 28)),
+    previewLineHeight: numeric("previewLineHeight", 1.1, 2.5),
+    previewParagraphSpacingEm: numeric("previewParagraphSpacingEm", 0.2, 2.5),
   };
 }
 
@@ -262,6 +276,7 @@ export function refreshHeadingInputTitles() {
 }
 
 export function refreshDynamicI18n() {
+  if (state.aboutModalOpen) renderAboutVersion();
   hooks.renderFolder();
   if (dom.miToggleThemeLabel) {
     dom.miToggleThemeLabel.textContent =
@@ -302,7 +317,8 @@ export function refreshDynamicI18n() {
     hooks.renderInstalledThemes();
   }
   if (state.exportModalOpen) {
-    hooks.populateExportStyleSelect();
+    hooks.applyLockedExportFormat?.(state.exportFormat);
+    hooks.populateExportStyleSelect({ preserveDraft: state.editingExportStyleId !== null });
     if (state.exportWarnings.length > 0 && dom.exportWarnings) {
       dom.exportWarnings.textContent = `${t("export.warningsPrefix")}\n${state.exportWarnings.join("\n")}`;
     }
@@ -347,10 +363,22 @@ export function applyDisplayPrefs({ persist = true, immediate = false, forceI18n
   const editorFontSize = `${(prefs.editorFontSizePx * scale).toFixed(2)}px`;
   const previewFontSize = `${(prefs.previewFontSizePx * scale).toFixed(2)}px`;
 
+  const editorLineHeight = clampNumber(prefs.editorLineHeight, 1.1, 2.5, DEFAULT_DISPLAY_PREFS.editorLineHeight);
+  const previewLineHeight = clampNumber(prefs.previewLineHeight, 1.1, 2.5, DEFAULT_DISPLAY_PREFS.previewLineHeight);
+  const previewParagraphSpacingEm = clampNumber(
+    prefs.previewParagraphSpacingEm,
+    0.2,
+    2.5,
+    DEFAULT_DISPLAY_PREFS.previewParagraphSpacingEm
+  );
+
   document.documentElement.style.setProperty("--editor-font-family", prefs.editorFontFamily);
   document.documentElement.style.setProperty("--editor-font-size", editorFontSize);
+  document.documentElement.style.setProperty("--editor-line-height", String(editorLineHeight));
   document.documentElement.style.setProperty("--preview-font-family", prefs.previewFontFamily);
   document.documentElement.style.setProperty("--preview-font-size", previewFontSize);
+  document.documentElement.style.setProperty("--preview-line-height", String(previewLineHeight));
+  document.documentElement.style.setProperty("--preview-paragraph-spacing", `${previewParagraphSpacingEm}em`);
 
   dom.editorPane.classList.toggle("no-wrap", !prefs.wordWrap);
   dom.toolbar?.classList.toggle("hidden", !prefs.showToolbar);
@@ -463,8 +491,11 @@ export function fillDisplaySettingsForm() {
   if (dom.dsLanguage) dom.dsLanguage.value = normalizeLanguage(p.language);
   dom.dsEditorFont.value = p.editorFontFamily;
   dom.dsEditorSize.value = String(p.editorFontSizePx);
+  if (dom.dsEditorLineHeight) dom.dsEditorLineHeight.value = String(p.editorLineHeight);
   dom.dsPreviewFont.value = p.previewFontFamily;
   dom.dsPreviewSize.value = String(p.previewFontSizePx);
+  if (dom.dsPreviewLineHeight) dom.dsPreviewLineHeight.value = String(p.previewLineHeight);
+  if (dom.dsPreviewParagraphSpacing) dom.dsPreviewParagraphSpacing.value = String(p.previewParagraphSpacingEm);
   dom.dsZoomPercent.value = String(p.zoomPercent);
   dom.dsWordWrap.checked = p.wordWrap;
   dom.dsSpellcheck.checked = p.spellcheck;
@@ -474,8 +505,10 @@ export function fillDisplaySettingsForm() {
 }
 
 export function openDisplayModal() {
+  if (state.modalOpen || state.gotoLineOpen) return;
   if (state.themeModalOpen) hooks.closeThemeModal();
-  if (state.exportModalOpen) hooks.closeExportModal();
+  hooks.closeExportModal();
+  if (state.aboutModalOpen) closeAboutModal();
   state.displayModalOpen = true;
   setDisplayStatus("");
   fillDisplaySettingsForm();
@@ -484,10 +517,71 @@ export function openDisplayModal() {
 }
 
 export function closeDisplayModal() {
+  fillDisplaySettingsForm();
   flushDisplayPrefsSave();
   state.displayModalOpen = false;
   dom.displayModalBackdrop.classList.add("hidden");
   hooks.focusEditor();
+}
+
+let aboutVersionLoadSeq = 0;
+let aboutVersion = { status: "loading" };
+let previousActiveElement = null;
+
+function cycleAboutFocus(event) {
+  if (!state.aboutModalOpen || event.key !== "Tab") return;
+  event.preventDefault();
+  const buttons = [dom.btnCloseAboutModal, dom.btnAboutClose].filter(
+    button => button && !button.disabled && !button.hidden
+  );
+  const index = buttons.indexOf(document.activeElement);
+  const next = event.shiftKey
+    ? (index <= 0 ? buttons.length - 1 : index - 1)
+    : (index + 1) % buttons.length;
+  buttons[next]?.focus();
+}
+
+function renderAboutVersion() {
+  if (!dom.aboutVersion) return;
+  dom.aboutVersion.textContent = aboutVersion.status === "available"
+    ? `v${aboutVersion.value}`
+    : t(aboutVersion.status === "loading" ? "about.versionLoading" : "about.versionUnavailable");
+}
+
+export async function openAboutModal() {
+  if (state.modalOpen) return;
+  if (!state.aboutModalOpen) previousActiveElement = document.activeElement;
+  closeGotoLineDialog({ restoreFocus: false });
+  if (state.themeModalOpen) hooks.closeThemeModal();
+  hooks.closeExportModal();
+  if (state.displayModalOpen) closeDisplayModal();
+  const seq = ++aboutVersionLoadSeq;
+  state.aboutModalOpen = true;
+  aboutVersion = { status: "loading" };
+  renderAboutVersion();
+  dom.aboutModalBackdrop?.classList.remove("hidden");
+  dom.btnAboutClose?.focus();
+  const version = await invoke("get_app_version").catch(() => null);
+  if (seq !== aboutVersionLoadSeq || !state.aboutModalOpen) return;
+  const value = typeof version === "string" ? version.trim() : "";
+  aboutVersion = value ? { status: "available", value } : { status: "unavailable" };
+  renderAboutVersion();
+}
+
+export function closeAboutModal() {
+  if (!state.aboutModalOpen) return;
+  aboutVersionLoadSeq += 1;
+  state.aboutModalOpen = false;
+  dom.aboutModalBackdrop?.classList.add("hidden");
+  const target = previousActiveElement === dom.miAbout
+    ? dom.menuTriggers.find(button => button.dataset.menu === "help")
+    : previousActiveElement;
+  previousActiveElement = null;
+  if (target?.isConnected && target !== document.body && !target.disabled && !target.hidden) {
+    target.focus();
+    if (document.activeElement === target) return;
+  }
+  if (state.workspace.activeTabId != null && state.viewMode !== "preview") hooks.focusEditor();
 }
 
 
@@ -497,6 +591,13 @@ export function showModal({ title, body, listItems = [], buttons = [] }) {
   if (state.modalOpen) {
     return Promise.resolve("cancel");
   }
+  const draft = suspendExportDraft();
+  // A hidden, mounted draft belongs to an outer flow (e.g. quit → Save As).
+  if (!draft && state.editingExportStyleId === null) hooks.closeExportModal();
+  if (state.aboutModalOpen) closeAboutModal();
+  closeGotoLineDialog({ restoreFocus: false });
+  if (state.themeModalOpen) hooks.closeThemeModal();
+  if (state.displayModalOpen) closeDisplayModal();
   state.modalOpen = true;
 
   return new Promise((resolve) => {
@@ -523,6 +624,8 @@ export function showModal({ title, body, listItems = [], buttons = [] }) {
       state.modalOpen = false;
       dom.modalBackdrop.classList.add("hidden");
       document.removeEventListener("keydown", onKey, true);
+      if (val === "cancel") draft?.resume();
+      else draft?.discard();
       resolve(val);
     };
     const onKey = (e) => {
@@ -554,9 +657,10 @@ export function showModal({ title, body, listItems = [], buttons = [] }) {
 
 export function openGotoLineDialog() {
   if (!hooks.getEditorView() || state.workspace.activeTabId == null) return;
-  if (state.modalOpen || state.exportModalOpen || state.themeModalOpen || state.displayModalOpen) {
+  if (state.modalOpen || state.exportModalOpen || state.themeModalOpen || state.displayModalOpen || state.aboutModalOpen) {
     return;
   }
+  hooks.closeExportModal();
   const doc = hooks.getEditorView().state.doc;
   const currentLine = doc.lineAt(hooks.getEditorView().state.selection.main.head).number;
   state.gotoLineOpen = true;
@@ -628,6 +732,21 @@ export async function handleToggleLineEnding() {
 }
 
 
+function bindDisplayNumber(input, key, min, max, step = null) {
+  if (!input) return;
+  input.addEventListener("input", () => {
+    if (!input.value.trim()) return;
+    const value = Number(input.value);
+    if (!Number.isFinite(value)) return;
+    const bounded = clampNumber(value, min, max, state.displayPrefs[key]);
+    state.displayPrefs[key] = step ? Math.round(bounded / step) * step : bounded;
+    applyDisplayPrefs();
+  });
+  const normalize = () => { input.value = String(state.displayPrefs[key]); };
+  input.addEventListener("change", normalize);
+  input.addEventListener("blur", normalize);
+}
+
 export function bindDisplayAndGotoEvents() {
   dom.btnCloseDisplayModal.addEventListener("click", closeDisplayModal);
   dom.btnDisplayClose.addEventListener("click", closeDisplayModal);
@@ -650,10 +769,8 @@ export function bindDisplayAndGotoEvents() {
     state.displayPrefs.editorFontFamily = safe;
     applyDisplayPrefs();
   });
-  dom.dsEditorSize.addEventListener("input", () => {
-    state.displayPrefs.editorFontSizePx = Math.round(clampNumber(dom.dsEditorSize.value, 11, 28, DEFAULT_DISPLAY_PREFS.editorFontSizePx));
-    applyDisplayPrefs();
-  });
+  bindDisplayNumber(dom.dsEditorSize, "editorFontSizePx", 11, 28, 1);
+  bindDisplayNumber(dom.dsEditorLineHeight, "editorLineHeight", 1.1, 2.5);
   dom.dsPreviewFont.addEventListener("input", () => {
     const safe = safeCssFontFamily(dom.dsPreviewFont.value);
     if (!safe) {
@@ -664,14 +781,10 @@ export function bindDisplayAndGotoEvents() {
     state.displayPrefs.previewFontFamily = safe;
     applyDisplayPrefs();
   });
-  dom.dsPreviewSize.addEventListener("input", () => {
-    state.displayPrefs.previewFontSizePx = Math.round(clampNumber(dom.dsPreviewSize.value, 11, 28, DEFAULT_DISPLAY_PREFS.previewFontSizePx));
-    applyDisplayPrefs();
-  });
-  dom.dsZoomPercent.addEventListener("input", () => {
-    state.displayPrefs.zoomPercent = Math.round(clampNumber(dom.dsZoomPercent.value, 70, 220, 100) / 10) * 10;
-    applyDisplayPrefs();
-  });
+  bindDisplayNumber(dom.dsPreviewSize, "previewFontSizePx", 11, 28, 1);
+  bindDisplayNumber(dom.dsPreviewLineHeight, "previewLineHeight", 1.1, 2.5);
+  bindDisplayNumber(dom.dsPreviewParagraphSpacing, "previewParagraphSpacingEm", 0.2, 2.5);
+  bindDisplayNumber(dom.dsZoomPercent, "zoomPercent", 70, 220, 10);
   dom.dsWordWrap.addEventListener("change", () => setWordWrap(dom.dsWordWrap.checked));
   dom.dsSpellcheck.addEventListener("change", () => setSpellcheck(dom.dsSpellcheck.checked));
   dom.dsScrollSync.addEventListener("change", () => setScrollSync(dom.dsScrollSync.checked));
@@ -685,6 +798,14 @@ export function bindDisplayAndGotoEvents() {
   dom.statusEol?.addEventListener("click", handleToggleLineEnding);
   dom.gotoLineForm?.addEventListener("submit", handleGotoLineSubmit);
   dom.btnGotoCancel?.addEventListener("click", () => closeGotoLineDialog());
+  document.addEventListener("keydown", cycleAboutFocus, true);
+  dom.btnCloseAboutModal?.addEventListener("click", closeAboutModal);
+  dom.btnAboutClose?.addEventListener("click", closeAboutModal);
+  dom.aboutModalBackdrop?.addEventListener("click", (e) => {
+    if (e.target === dom.aboutModalBackdrop) {
+      closeAboutModal();
+    }
+  });
   dom.gotoLineBackdrop?.addEventListener("click", (e) => {
     if (e.target === dom.gotoLineBackdrop) {
       closeGotoLineDialog();

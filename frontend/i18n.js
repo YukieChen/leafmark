@@ -77,6 +77,8 @@ const en = {
   "menu.settings.switchToDark": "Switch to Built-in Dark Theme",
   "menu.settings.language": "Language",
   "menu.settings.languageAria": "Interface language",
+  "menu.help": "Help",
+  "menu.help.about": "About leafmark…",
 
   // Toolbar
   "toolbar.aria": "Main toolbar",
@@ -298,6 +300,9 @@ const en = {
 
   // Export PDF / DOCX & style modal
   "export.title": "Export Document / Style Settings",
+  "export.titlePdf": "Export PDF",
+  "export.titleDocx": "Export DOCX",
+  "export.titleHtml": "Export HTML",
   "export.closeTitle": "Close (Esc)",
   "export.closeAria": "Close Export Dialog",
   "export.dirLabel": "Styles folder:",
@@ -403,11 +408,26 @@ const en = {
   "display.spellcheck": "Check spelling while typing",
   "display.showToolbar": "Show toolbar",
   "display.restoreSession": "Restore previously open tabs on startup",
+  "display.editorLineHeight": "Editor Line Height",
+  "display.previewLineHeight": "Preview Line Height",
+  "display.previewParagraphSpacing": "Preview Paragraph Spacing (em)",
   "display.resetBtn": "Reset Defaults",
   "display.doneBtn": "Done",
   "display.resetDone": "Display settings reset to defaults",
   "display.invalidEditorFont": "Editor font is empty or contains unsafe characters",
   "display.invalidPreviewFont": "Preview font is empty or contains unsafe characters",
+
+  // About modal
+  "about.title": "About leafmark",
+  "about.closeTitle": "Close (Esc)",
+  "about.closeAria": "Close About Dialog",
+  "about.description": "Lightweight cross-platform multi-tab Markdown editor.",
+  "about.versionLabel": "Version",
+  "about.versionLoading": "Loading…",
+  "about.versionUnavailable": "Unavailable",
+  "about.licenseLabel": "License",
+  "about.licenseValue": "MIT License",
+  "about.okBtn": "Close",
 
   // Modals (confirmations / conflicts)
   "modal.cancel": "Cancel",
@@ -497,6 +517,8 @@ const zhTW = {
   "menu.settings.switchToDark": "切換至內建深色主題",
   "menu.settings.language": "語言",
   "menu.settings.languageAria": "介面語言",
+  "menu.help": "幫助",
+  "menu.help.about": "關於 leafmark…",
 
   // Toolbar
   "toolbar.aria": "主工具列",
@@ -718,6 +740,9 @@ const zhTW = {
 
   // Export PDF / DOCX & style modal
   "export.title": "匯出文件 / 匯出樣式設定",
+  "export.titlePdf": "匯出 PDF",
+  "export.titleDocx": "匯出 DOCX",
+  "export.titleHtml": "匯出 HTML",
   "export.closeTitle": "關閉 (Esc)",
   "export.closeAria": "關閉匯出視窗",
   "export.dirLabel": "設定檔資料夾：",
@@ -823,11 +848,26 @@ const zhTW = {
   "display.spellcheck": "輸入時檢查拼字",
   "display.showToolbar": "顯示工具列",
   "display.restoreSession": "啟動時還原上次開啟的頁籤",
+  "display.editorLineHeight": "編輯區行距",
+  "display.previewLineHeight": "預覽區行距",
+  "display.previewParagraphSpacing": "預覽區段落間距 (em)",
   "display.resetBtn": "恢復預設",
   "display.doneBtn": "完成",
   "display.resetDone": "已恢復預設顯示設定",
   "display.invalidEditorFont": "編輯區字體含有不安全字元或為空白",
   "display.invalidPreviewFont": "預覽區字體含有不安全字元或為空白",
+
+  // About modal
+  "about.title": "關於 leafmark",
+  "about.closeTitle": "關閉 (Esc)",
+  "about.closeAria": "關閉關於視窗",
+  "about.description": "輕巧、跨平台的多頁籤 Markdown 編輯器。",
+  "about.versionLabel": "版本",
+  "about.versionLoading": "讀取中…",
+  "about.versionUnavailable": "無法取得",
+  "about.licenseLabel": "授權條款",
+  "about.licenseValue": "MIT License",
+  "about.okBtn": "關閉",
 
   // Modals (confirmations / conflicts)
   "modal.cancel": "取消",
@@ -917,6 +957,8 @@ const zhCN = {
   "menu.settings.switchToDark": "切换至内置深色主题",
   "menu.settings.language": "语言",
   "menu.settings.languageAria": "界面语言",
+  "menu.help": "帮助",
+  "menu.help.about": "关于 leafmark…",
 
   // Toolbar
   "toolbar.aria": "主工具栏",
@@ -1138,6 +1180,9 @@ const zhCN = {
 
   // Export PDF / DOCX & style modal
   "export.title": "导出文档 / 导出样式设置",
+  "export.titlePdf": "导出 PDF",
+  "export.titleDocx": "导出 DOCX",
+  "export.titleHtml": "导出 HTML",
   "export.closeTitle": "关闭 (Esc)",
   "export.closeAria": "关闭导出窗口",
   "export.dirLabel": "配置文件文件夹：",
@@ -1243,11 +1288,26 @@ const zhCN = {
   "display.spellcheck": "输入时检查拼写",
   "display.showToolbar": "显示工具栏",
   "display.restoreSession": "启动时恢复上次打开的标签页",
+  "display.editorLineHeight": "编辑区行距",
+  "display.previewLineHeight": "预览区行距",
+  "display.previewParagraphSpacing": "预览区段落间距 (em)",
   "display.resetBtn": "恢复默认",
   "display.doneBtn": "完成",
   "display.resetDone": "已恢复默认显示设置",
   "display.invalidEditorFont": "编辑区字体包含不安全字符或为空",
   "display.invalidPreviewFont": "预览区字体包含不安全字符或为空",
+
+  // About modal
+  "about.title": "关于 leafmark",
+  "about.closeTitle": "关闭 (Esc)",
+  "about.closeAria": "关闭关于窗口",
+  "about.description": "轻巧、跨平台的多标签页 Markdown 编辑器。",
+  "about.versionLabel": "版本",
+  "about.versionLoading": "读取中…",
+  "about.versionUnavailable": "无法获取",
+  "about.licenseLabel": "许可协议",
+  "about.licenseValue": "MIT License",
+  "about.okBtn": "关闭",
 
   // Modals (confirmations / conflicts)
   "modal.cancel": "取消",
@@ -1337,6 +1397,8 @@ const ja = {
   "menu.settings.switchToDark": "組み込みダークテーマに切替",
   "menu.settings.language": "言語",
   "menu.settings.languageAria": "表示言語",
+  "menu.help": "ヘルプ",
+  "menu.help.about": "leafmark について…",
 
   // Toolbar
   "toolbar.aria": "メインツールバー",
@@ -1558,6 +1620,9 @@ const ja = {
 
   // Export PDF / DOCX & style modal
   "export.title": "ドキュメント出力 / スタイル設定",
+  "export.titlePdf": "PDF にエクスポート",
+  "export.titleDocx": "DOCX にエクスポート",
+  "export.titleHtml": "HTML にエクスポート",
   "export.closeTitle": "閉じる (Esc)",
   "export.closeAria": "エクスポート画面を閉じる",
   "export.dirLabel": "設定フォルダ:",
@@ -1663,11 +1728,26 @@ const ja = {
   "display.spellcheck": "入力中にスペルをチェック",
   "display.showToolbar": "ツールバーを表示",
   "display.restoreSession": "起動時に前回のタブを復元",
+  "display.editorLineHeight": "エディタ行間",
+  "display.previewLineHeight": "プレビュー行間",
+  "display.previewParagraphSpacing": "プレビュー段落間隔 (em)",
   "display.resetBtn": "デフォルトに戻す",
   "display.doneBtn": "完了",
   "display.resetDone": "表示設定をデフォルトに戻しました",
   "display.invalidEditorFont": "エディタフォントが空か、安全でない文字を含んでいます",
   "display.invalidPreviewFont": "プレビューフォントが空か、安全でない文字を含んでいます",
+
+  // About modal
+  "about.title": "leafmark について",
+  "about.closeTitle": "閉じる (Esc)",
+  "about.closeAria": "バージョン情報を閉じる",
+  "about.description": "軽量・クロスプラットフォームのマルチタブ Markdown エディタ。",
+  "about.versionLabel": "バージョン",
+  "about.versionLoading": "読み込み中…",
+  "about.versionUnavailable": "取得できません",
+  "about.licenseLabel": "ライセンス",
+  "about.licenseValue": "MIT License",
+  "about.okBtn": "閉じる",
 
   // Modals (confirmations / conflicts)
   "modal.cancel": "キャンセル",

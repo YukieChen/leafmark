@@ -32,6 +32,7 @@ let hooks = {
   setZoomPercent: () => {},
   openDisplayModal: () => {},
   openThemeModal: async () => {},
+  openAboutModal: async () => {},
   applyTheme: () => {},
   applyLeafmarkTheme: () => {},
   setAppLanguage: () => {},
@@ -375,5 +376,23 @@ export function bindMenubar() {
       runMenuAction(() => hooks.setAppLanguage(btn.dataset.lang, { persist: true, immediate: true }))
     );
   }
+
+  // Help menu
+  dom.miAbout?.addEventListener("click", () => runMenuAction(hooks.openAboutModal));
+
+  // Keyboard left/right navigation across top-level menus
+  dom.menubar?.addEventListener("keydown", (e) => {
+    if (!state.activeMenu) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const triggers = dom.menuTriggers;
+    if (!triggers || triggers.length === 0) return;
+    const idx = triggers.findIndex((tr) => tr.dataset.menu === state.activeMenu);
+    if (idx === -1) return;
+    e.preventDefault();
+    const step = e.key === "ArrowRight" ? 1 : -1;
+    const next = triggers[(idx + step + triggers.length) % triggers.length];
+    openMenubarMenu(next.dataset.menu);
+    next.focus();
+  });
 }
 

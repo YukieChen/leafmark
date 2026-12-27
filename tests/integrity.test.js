@@ -5,7 +5,7 @@ globalThis.window = { __TAURI__: { core: { async invoke(cmd) { throw new Error(c
 globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
 const { dom, state, tauriApi } = await import("../frontend/modules/state.js");
 const { initExport, handleExportTabToHtml, handleExportTabToDocx, handleExportTabToPdf,
-  handlePrintDocument, openExportModal } = await import("../frontend/modules/export.js");
+  handlePrintDocument, openExportModal, applyLockedExportFormat } = await import("../frontend/modules/export.js");
 const { initSearch, runSearch, handleReplaceOne, handleReplaceAll } =
   await import("../frontend/modules/search.js");
 delete globalThis.document;
@@ -21,6 +21,10 @@ function element() {
       toggle: (name, hide) => hide ? classes.add(name) : classes.delete(name),
       contains: name => classes.has(name),
     },
+    attrs: {},
+    setAttribute(name, val) { this.attrs[name] = String(val); },
+    getAttribute(name) { return this.attrs[name]; },
+    focus() {},
     dataset: {}, appendChild() {}, addEventListener() {}, querySelector: () => null,
   };
 }
@@ -183,5 +187,30 @@ test("workspace_search_reports_truncation", async () => {
     expect(state.searchTruncated).toBe(true);
     expect(dom.searchTruncated.classList.contains("hidden")).toBe(false);
     expect(dom.searchSummary.textContent).toContain("6000");
+  });
+});
+
+test("export_modal_locks_single_format", async () => {
+  await withDocument(async () => true, async () => null, async () => {
+    dom.exportModalTitle = element();
+    dom.btnExportRunHtml = element();
+    dom.btnExportRunDocx = element();
+    dom.btnExportRunPdf = element();
+    for (const [format, activeKey, expectedTitle] of [
+      ["pdf", "btnExportRunPdf", "Export PDF"],
+      ["docx", "btnExportRunDocx", "Export DOCX"],
+      ["html", "btnExportRunHtml", "Export HTML"],
+    ]) {
+      const btn = applyLockedExportFormat(format);
+      expect(state.exportFormat).toBe(format);
+      expect(btn).toBe(dom[activeKey]);
+      expect(dom.exportModalTitle.textContent).toBe(expectedTitle);
+      for (const key of ["btnExportRunHtml", "btnExportRunDocx", "btnExportRunPdf"]) {
+        const isActive = key === activeKey;
+        expect(dom[key].classList.contains("primary")).toBe(isActive);
+        expect(dom[key].classList.contains("hidden")).toBe(!isActive);
+        expect(dom[key].getAttribute("aria-hidden")).toBe(String(!isActive));
+      }
+    }
   });
 });

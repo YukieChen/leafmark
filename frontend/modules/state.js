@@ -35,8 +35,11 @@ const DEFAULT_DISPLAY_PREFS = {
   zoomPercent: 100,
   editorFontFamily: '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace',
   editorFontSizePx: 14,
+  editorLineHeight: 1.65,
   previewFontFamily: '"Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif',
   previewFontSizePx: 15,
+  previewLineHeight: 1.7,
+  previewParagraphSpacingEm: 0.7,
 };
 const DEFAULT_PRINT_FONT_FAMILY = '"Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif';
 const DEFAULT_PRINT_CODE_FONT_FAMILY = '"Cascadia Mono", "Consolas", "Noto Sans Mono", monospace';
@@ -58,7 +61,9 @@ const state = {
   activeTheme: null,
   themeModalOpen: false,
   exportModalOpen: false,
+  exportFormat: "pdf",
   displayModalOpen: false,
+  aboutModalOpen: false,
   displayPrefs: { ...DEFAULT_DISPLAY_PREFS },
   displayPrefsUserMutationSeq: 0,
   exportStyles: [],
@@ -176,6 +181,7 @@ const dom = {
   miLanguage: document.getElementById("mi-language"),
   languageMenu: document.getElementById("language-menu"),
   miLanguageButtons: Array.from(document.querySelectorAll("#language-menu .menu-item[data-lang]")),
+  miAbout: document.getElementById("mi-about"),
 
   toolbar: document.getElementById("toolbar"),
   btnNew: document.getElementById("btn-new"),
@@ -257,6 +263,7 @@ const dom = {
   btnImportThemeFile: document.getElementById("btn-import-theme-file"),
 
   exportModalBackdrop: document.getElementById("export-modal-backdrop"),
+  exportModalTitle: document.getElementById("export-modal-title"),
   btnCloseExportModal: document.getElementById("btn-close-export-modal"),
   exportStylesDir: document.getElementById("export-styles-dir"),
   btnExportOpenDir: document.getElementById("btn-export-open-dir"),
@@ -325,8 +332,11 @@ const dom = {
   dsLanguage: document.getElementById("ds-language"),
   dsEditorFont: document.getElementById("ds-editor-font"),
   dsEditorSize: document.getElementById("ds-editor-size"),
+  dsEditorLineHeight: document.getElementById("ds-editor-line-height"),
   dsPreviewFont: document.getElementById("ds-preview-font"),
   dsPreviewSize: document.getElementById("ds-preview-size"),
+  dsPreviewLineHeight: document.getElementById("ds-preview-line-height"),
+  dsPreviewParagraphSpacing: document.getElementById("ds-preview-paragraph-spacing"),
   dsZoomPercent: document.getElementById("ds-zoom-percent"),
   dsWordWrap: document.getElementById("ds-word-wrap"),
   dsSpellcheck: document.getElementById("ds-spellcheck"),
@@ -334,6 +344,11 @@ const dom = {
   dsShowToolbar: document.getElementById("ds-show-toolbar"),
   dsRestoreSession: document.getElementById("ds-restore-session"),
   displayStatus: document.getElementById("display-status"),
+
+  aboutModalBackdrop: document.getElementById("about-modal-backdrop"),
+  btnCloseAboutModal: document.getElementById("btn-close-about-modal"),
+  btnAboutClose: document.getElementById("btn-about-close"),
+  aboutVersion: document.getElementById("about-version"),
 
   modalBackdrop: document.getElementById("modal-backdrop"),
   modalTitle: document.getElementById("modal-title"),
@@ -404,9 +419,8 @@ function setMenuItemChecked(el, checked) {
 
 
 function clampNumber(val, min, max, fallback) {
-  const num = Number(val);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, num));
+  if (!Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
 }
 
 
