@@ -18,21 +18,21 @@ use crate::core::markdown::{
 };
 use crate::core::theme::{InstallThemeResult, LeafmarkTheme, ThemeStore};
 use crate::core::model::{
-    read_disk_fingerprint, CloseTabOutcome, ExternalChange, LineEnding, WorkspaceSnapshot,
-    WorkspaceState, READONLY_CHUNK_BYTES, READONLY_FILE_THRESHOLD_BYTES, READ_ONLY_ERROR_MSG,
+    CloseTabOutcome, DiskFingerprint, ExternalChange, LineEnding, WorkspaceSnapshot,
+    WorkspaceState, READ_ONLY_ERROR_MSG,
 };
 use crate::core::paths::{parse_cli_file_args, resolve_app_data_dir};
 use crate::core::prefs::{
     resolve_window_placement, DisplayPrefs, DisplayPrefsResponse, DisplayPrefsStore, MonitorRect,
     SessionState, WindowState,
 };
-use crate::core::recovery::{RecoverySaveResult, RecoveryStore};
+use crate::core::recovery::{RecoveryCheckpoint, RecoverySaveResult, RecoveryStore};
 use crate::core::search::{
     replace_all, replace_one, search_workspace, DocumentSearchResult, FolderSearchResult, SearchOptions,
     SearchQuery,
 };
 use crate::core::storage::{
-    self, open_file_into_workspace, read_file_chunk, read_utf8_file, save_all_tabs as storage_save_all_tabs,
+    self, open_file_into_workspace, save_all_tabs as storage_save_all_tabs,
     save_tab_as as storage_save_tab_as, save_tab_with_mode, FailedSaveEntry, SaveMode, SavedTabEntry,
     UntitledTabEntry,
 };
@@ -203,12 +203,6 @@ fn persist_session_state(state: &AppState) {
             eprintln!("[leafmark] 無法儲存上次頁籤狀態：{err}");
         }
     }
-}
-
-fn persist_exit_state(state: &AppState) {
-    persist_window_state(state);
-    persist_session_state(state);
-    let _ = state.recovery.shutdown_and_clear();
 }
 
 fn record_recent_paths(state: &AppState, paths: &[String]) {
@@ -502,7 +496,7 @@ fn load_tab_chunk(
     chunk_index: u64,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceSnapshot, String> {
-    let path = {
+    let (path, baseline) = {
         let ws = lock_workspace(&state)?;
         let tab = ws
             .tab(tab_id)
@@ -510,29 +504,25 @@ fn load_tab_chunk(
         if !tab.read_only {
             return Err("This tab is not in read-only chunk viewer mode".to_string());
         }
-        tab.path
+        let path = tab.path
             .clone()
-            .ok_or_else(|| "This tab has no associated file on disk".to_string())?
+            .ok_or_else(|| "This tab has no associated file on disk".to_string())?;
+        (path, tab.disk_fingerprint)
     };
 
-    let chunk = read_file_chunk(&path, chunk_index, READONLY_CHUNK_BYTES)?;
+    let loaded = storage::read_snapshot(path, Some(chunk_index))?;
     let mut ws = lock_workspace(&state)?;
-    ws.set_tab_chunk(
-        tab_id,
-        chunk.content,
-        chunk.line_ending,
-        chunk.file_size_bytes,
-        chunk.chunk_index,
-        chunk.chunk_count,
-    )
+    ws.set_tab_chunk(tab_id, baseline, loaded)
 }
 
 #[tauri::command]
 fn reload_tab_from_disk(
     tab_id: u64,
+    expected_revision: u64,
+    expected_path: PathBuf,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceSnapshot, String> {
-    let (path, is_read_only, chunk_index) = {
+    let (path, chunk_index) = {
         let ws = lock_workspace(&state)?;
         let tab = ws
             .tab(tab_id)
@@ -541,41 +531,27 @@ fn reload_tab_from_disk(
             .path
             .clone()
             .ok_or_else(|| "Untitled tab has no associated file on disk".to_string())?;
-        (path, tab.read_only, tab.chunk_index)
+        if path != expected_path || tab.revision != expected_revision {
+            return Err("STALE_RELOAD: Document revision or path changed".into());
+        }
+        (path, tab.read_only.then_some(tab.chunk_index))
     };
-    let disk_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if is_read_only || disk_size > READONLY_FILE_THRESHOLD_BYTES {
-        let chunk = read_file_chunk(&path, chunk_index, READONLY_CHUNK_BYTES)?;
-        let fp = read_disk_fingerprint(&path);
-        let mut ws = lock_workspace(&state)?;
-        return ws.reload_tab_chunk(
-            tab_id,
-            chunk.content,
-            chunk.line_ending,
-            chunk.file_size_bytes,
-            chunk.chunk_index,
-            chunk.chunk_count,
-            fp,
-        );
-    }
-    let loaded = read_utf8_file(&path)?;
-    let fp = read_disk_fingerprint(&loaded.path);
+    let loaded = storage::read_snapshot(path, chunk_index)?;
     let mut ws = lock_workspace(&state)?;
-    ws.reload_tab_from_disk(tab_id, loaded.content, loaded.line_ending, fp)
+    ws.reload_tab_from_disk(tab_id, expected_revision, loaded)
 }
 
 #[tauri::command]
 fn dismiss_external_change(
     tab_id: u64,
+    expected_path: PathBuf,
+    fingerprint: Option<DiskFingerprint>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let path = {
-        let ws = lock_workspace(&state)?;
-        ws.tab(tab_id).and_then(|t| t.path.clone())
-    };
-    let fp = path.as_deref().and_then(read_disk_fingerprint);
     let mut ws = lock_workspace(&state)?;
-    ws.dismiss_external_change(tab_id, fp);
+    if ws.tab(tab_id).and_then(|t| t.path.as_ref()) == Some(&expected_path) {
+        ws.dismiss_external_change(tab_id, fingerprint);
+    }
     Ok(())
 }
 
@@ -1152,9 +1128,9 @@ fn confirm_close_window(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    persist_exit_state(&state);
-    state.allow_close.store(true, Ordering::SeqCst);
-    window.close().map_err(|e| e.to_string())
+    state.recovery.try_close(&state.allow_close, || {
+        window.close().map_err(|e| e.to_string())
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1620,19 +1596,15 @@ async fn export_tab_to_pdf(
 async fn save_recovery_snapshot(state: State<'_, AppState>) -> Result<RecoverySaveResult, String> {
     let (generation, entries) = {
         let ws = lock_workspace(&state)?;
-        let Some(generation) = state.recovery.next_generation() else {
-            return Ok(RecoverySaveResult::default());
-        };
-        (generation, RecoveryStore::collect_entries(&ws))
+        match state.recovery.prepare_snapshot(&ws)? {
+            RecoveryCheckpoint::Ready(generation, entries) => (generation, entries),
+            RecoveryCheckpoint::Skipped(result) => return Ok(result),
+        }
     };
     let recovery = state.recovery.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let skipped_count = entries.skipped_count;
-        let saved_count = recovery.write_entries_for_generation(generation, entries)?;
-        Ok(RecoverySaveResult { saved_count, skipped_count })
-    })
-    .await
-    .map_err(|e| format!("Recovery snapshot task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || recovery.write_snapshot(generation, entries))
+        .await
+        .map_err(|e| format!("Recovery snapshot task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1722,7 +1694,6 @@ pub fn run() {
             WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<AppState>();
                 if state.allow_close.load(Ordering::SeqCst) {
-                    persist_exit_state(&state);
                     return;
                 }
                 // The editor may still have a pending edit not visible to Rust.
@@ -1733,7 +1704,11 @@ pub fn run() {
             }
             WindowEvent::Destroyed => {
                 let state = window.state::<AppState>();
-                persist_exit_state(&state);
+                persist_window_state(&state);
+                persist_session_state(&state);
+                if let Err(err) = state.recovery.finalize_and_clear() {
+                    eprintln!("Failed to clear recovery snapshot: {err}");
+                }
             }
             _ => {}
         })

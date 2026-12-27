@@ -461,6 +461,9 @@ pub fn replace_one(
     options: &SearchOptions,
     replacement: &str,
 ) -> Result<(), String> {
+    if options.scope == SearchScope::CurrentTab && ws.active_tab_id != Some(tab_id) {
+        return Err("STALE_SEARCH_SCOPE: Active tab changed".into());
+    }
     let tab = ws
         .tab_mut(tab_id)
         .ok_or_else(|| format!("Tab {tab_id} not found"))?;
@@ -489,24 +492,15 @@ pub fn replace_one(
         ));
     }
 
+    // Match against the full document so word boundaries see both neighbors.
+    let re = build_regex(options)?
+        .ok_or_else(|| "Search query cannot be empty for replacement".to_string())?;
+    let caps = re
+        .captures_at(&tab.content, byte_start)
+        .filter(|caps| caps.get(0).is_some_and(|m| m.range() == (byte_start..byte_end)))
+        .ok_or_else(|| format!("Stale search match at byte range {byte_start}..{byte_end}"))?;
     let normalized_replacement = replacement.replace("\r\n", "\n").replace('\r', "\n");
-
     let final_replacement = if options.use_regex {
-        let re = build_regex(options)?
-            .ok_or_else(|| "Search query cannot be empty for regex replacement".to_string())?;
-        let caps = re.captures_at(&tab.content, byte_start).ok_or_else(|| {
-            format!("Regex match not found at byte range {byte_start}..{byte_end}")
-        })?;
-        let matched = caps.get(0).ok_or_else(|| {
-            format!("Regex match not found at byte range {byte_start}..{byte_end}")
-        })?;
-        if matched.start() != byte_start || matched.end() != byte_end {
-            return Err(format!(
-                "Regex match at byte offset {byte_start} resolved to {}..{}, expected {byte_start}..{byte_end}",
-                matched.start(),
-                matched.end()
-            ));
-        }
         let mut expanded = String::new();
         caps.expand(&normalized_replacement, &mut expanded);
         expanded
@@ -993,6 +987,42 @@ mod tests {
         assert_eq!(ws.tab(id).unwrap().content, "bar[1] lit[$1]");
         assert_eq!(ws.tab(id).unwrap().revision, 2);
         assert!(ws.tab(id).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn literal_replace_revalidates_selected_match() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document("note.md".into(), "Catapult Cat".into(), LineEnding::Lf);
+        for (query, case, word) in [("dog", false, false), ("cat", true, false), ("Cat", true, true)] {
+            let options = opts(query, case, word, false, SearchScope::CurrentTab);
+            assert!(replace_one(&mut ws, id, 0, 0, 3, &options, "x").is_err());
+            assert_eq!(ws.tab(id).unwrap().content, "Catapult Cat");
+            assert_eq!(ws.tab(id).unwrap().revision, 0);
+        }
+        let options = opts("cat", false, true, false, SearchScope::CurrentTab);
+        replace_one(&mut ws, id, 0, 9, 12, &options, "$1").unwrap();
+        assert_eq!(ws.tab(id).unwrap().content, "Catapult $1");
+    }
+
+    #[test]
+    fn replace_one_rejects_changed_active_tab() {
+        let mut ws = WorkspaceState::empty();
+        let id = ws.open_loaded_document("a.md".into(), "alpha".into(), LineEnding::Lf);
+        let mut options = opts("alpha", true, false, false, SearchScope::CurrentTab);
+        let hit = &search_workspace(&ws, &options).unwrap().matches[0];
+        ws.new_tab();
+        let replace = |ws: &mut WorkspaceState, options: &SearchOptions| {
+            replace_one(ws, id, hit.tab_revision, hit.byte_start, hit.byte_end, options, "beta")
+        };
+        assert_eq!(
+            replace(&mut ws, &options).unwrap_err(),
+            "STALE_SEARCH_SCOPE: Active tab changed"
+        );
+        assert_eq!(ws.tab(id).unwrap().content, "alpha");
+        assert_eq!(ws.tab(id).unwrap().revision, 0);
+        options.scope = SearchScope::AllOpenTabs;
+        replace(&mut ws, &options).unwrap();
+        assert_eq!(ws.tab(id).unwrap().content, "beta");
     }
 
     #[test]

@@ -185,7 +185,8 @@ const en = {
   "status.recoveredDrafts": "Recovered {count} unsaved draft(s) from the previous session",
   "status.recoverySkipped": "{count} draft(s) exceeded the recovery size limit. Previous checkpoints were kept. Please save manually.",
   "status.listSep": ", ",
-  "status.reloadedFromDisk": "Reloaded from disk (Ctrl+Z to undo)",
+  "status.reloadedFromDisk": "Reloaded from disk",
+  "status.reloadInterrupted": "Reload canceled. Your latest edits were kept.",
   "status.reloadFailed": "Reload failed: {err}",
 
   // Large file & read-only
@@ -625,7 +626,8 @@ const zhTW = {
   "status.recoveredDrafts": "已從上次異常關閉復原 {count} 份未存草稿",
   "status.recoverySkipped": "有 {count} 份草稿超過復原容量上限，已保留先前的復原點。請手動儲存。",
   "status.listSep": "、",
-  "status.reloadedFromDisk": "已從磁碟重新載入（可按 Ctrl+Z 復原）",
+  "status.reloadedFromDisk": "已從磁碟重新載入",
+  "status.reloadInterrupted": "偵測到新輸入，已中止重新載入並保留編輯內容。",
   "status.reloadFailed": "重新載入失敗：{err}",
 
   // Large file & read-only
@@ -1065,7 +1067,8 @@ const zhCN = {
   "status.recoveredDrafts": "已从上次异常关闭恢复 {count} 份未保存草稿",
   "status.recoverySkipped": "有 {count} 份草稿超过恢复容量上限，已保留之前的恢复点。请手动保存。",
   "status.listSep": "、",
-  "status.reloadedFromDisk": "已从磁盘重新加载（可按 Ctrl+Z 撤销）",
+  "status.reloadedFromDisk": "已从磁盘重新加载",
+  "status.reloadInterrupted": "检测到新输入，已中止重新加载并保留编辑内容。",
   "status.reloadFailed": "重新加载失败：{err}",
 
   // Large file & read-only
@@ -1505,7 +1508,8 @@ const ja = {
   "status.recoveredDrafts": "前回の異常終了から未保存の下書き {count} 件を復元しました",
   "status.recoverySkipped": "下書き {count} 件が復元用の容量上限を超えました。以前の復元ポイントは保持されています。手動で保存してください。",
   "status.listSep": "、",
-  "status.reloadedFromDisk": "ディスクから再読み込みしました (Ctrl+Z で元に戻す)",
+  "status.reloadedFromDisk": "ディスクから再読み込みしました",
+  "status.reloadInterrupted": "新しい入力があったため、再読み込みを中止して編集内容を保持しました。",
   "status.reloadFailed": "再読み込みに失敗しました: {err}",
 
   // Large file & read-only

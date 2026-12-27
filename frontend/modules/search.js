@@ -24,6 +24,8 @@ let pendingNav = null;
 let navSeq = 0;
 let navCancelledByClose = false;
 let completedSearchSeq = 0;
+let completedOptions = null;
+let lastSearchActiveTabId;
 let folderRoot;
 
 export function updateFolderScope(root) {
@@ -199,8 +201,17 @@ export function closeSearchPanel() {
   hooks.focusEditor();
 }
 
+function optionsAreCurrent(options) {
+  const current = state.searchOptions;
+  return options !== null && options.query === dom.searchInput.value &&
+    options.query === current.query && options.scope === current.scope &&
+    options.caseSensitive === current.caseSensitive && options.wholeWord === current.wholeWord &&
+    options.useRegex === current.useRegex;
+}
+
 function resultsAreCurrent() {
-  return completedSearchSeq === searchSeq && state.searchOptions.query === dom.searchInput.value;
+  return completedSearchSeq === searchSeq && optionsAreCurrent(completedOptions) &&
+    (completedOptions.scope !== "currentTab" || state.workspace.activeTabId === lastSearchActiveTabId);
 }
 
 export async function stepSearchMatch(delta) {
@@ -221,17 +232,25 @@ export async function stepSearchMatch(delta) {
   await jumpToMatch(next, true);
 }
 
+function invalidateResults() {
+  cancelNavigation();
+  searchSeq++;
+  state.searchMatches = [];
+  state.activeMatchIndex = -1;
+  state.searchTruncated = false;
+  state.searchTotalMatches = 0;
+  if (dom.searchResults) renderSearchResults();
+}
+
+export function onActiveTabChanged() {
+  if (state.searchOptions.scope === "currentTab") invalidateResults();
+}
+
 export function setSearchScope(scope) {
   if (scope === "folder" && dom.scopeFolder.disabled) return;
   if (scope !== state.searchOptions.scope) {
-    cancelNavigation();
     if (state.searchOptions.scope === "folder") cancelFolderSearch();
-    searchSeq++;
-    state.searchMatches = [];
-    state.activeMatchIndex = -1;
-    state.searchTruncated = false;
-    state.searchTotalMatches = 0;
-    renderSearchResults();
+    invalidateResults();
   }
   state.searchOptions.scope = scope;
   dom.scopeCurrent.classList.toggle("active", scope === "currentTab");
@@ -349,7 +368,11 @@ export async function runSearch({ jumpFirst = false } = {}) {
     if (!(await hooks.flushPendingEdit()) || seq !== searchSeq) return;
   }
   state.searchOptions.query = dom.searchInput.value;
-  const { scope, query, caseSensitive, wholeWord, useRegex } = state.searchOptions;
+  const options = { ...state.searchOptions };
+  const { scope, query, caseSensitive, wholeWord, useRegex } = options;
+  const activeTabId = state.workspace.activeTabId;
+  const stillCurrent = () => seq === searchSeq && optionsAreCurrent(options) &&
+    (scope !== "currentTab" || activeTabId === state.workspace.activeTabId);
   state.searchTruncated = false;
   state.searchTotalMatches = 0;
 
@@ -358,6 +381,8 @@ export async function runSearch({ jumpFirst = false } = {}) {
     state.searchMatches = [];
     state.activeMatchIndex = -1;
     completedSearchSeq = seq;
+    completedOptions = options;
+    lastSearchActiveTabId = activeTabId;
     dom.searchError.classList.add("hidden");
     dom.searchError.textContent = "";
     renderSearchResults();
@@ -367,9 +392,10 @@ export async function runSearch({ jumpFirst = false } = {}) {
   try {
     const result = scope === "folder"
       ? await invoke("search_in_folder", { query, caseSensitive, wholeWord, useRegex })
-      : await invoke("search_documents", { options: { ...state.searchOptions } });
-    if (seq !== searchSeq || query !== dom.searchInput.value) return;
+      : await invoke("search_documents", { options });
+    if (!stillCurrent()) return;
     const { matches, totalMatches, truncated } = result;
+    if (scope === "currentTab" && matches.some(match => match.tabId !== activeTabId)) return;
     state.searchTruncated = Boolean(truncated);
     state.searchTotalMatches = totalMatches ?? matches.length;
     dom.searchError.classList.add("hidden");
@@ -377,12 +403,14 @@ export async function runSearch({ jumpFirst = false } = {}) {
     state.searchMatches = matches;
     state.activeMatchIndex = jumpFirst ? -1 : (matches.length > 0 ? 0 : -1);
     completedSearchSeq = seq;
+    completedOptions = options;
+    lastSearchActiveTabId = activeTabId;
     renderSearchResults();
     if (jumpFirst && matches.length > 0) {
       await jumpToMatch(0, false);
     }
   } catch (err) {
-    if (seq !== searchSeq || query !== dom.searchInput.value) return;
+    if (!stillCurrent()) return;
     state.searchMatches = [];
     state.activeMatchIndex = -1;
     dom.searchError.textContent = String(err);
@@ -548,8 +576,7 @@ export async function handleReplaceOne() {
 
     if (!(await hooks.flushPendingEdit())) return;
 
-    const queryChanged = dom.searchInput.value !== state.searchOptions.query;
-    if (hadPendingEdit || hadPendingSearch || queryChanged || state.searchMatches.length === 0) {
+    if (hadPendingEdit || hadPendingSearch || !resultsAreCurrent() || state.searchMatches.length === 0) {
       await runSearch();
       if (!resultsAreCurrent() || state.searchMatches.length === 0) return;
     }
@@ -567,14 +594,14 @@ export async function handleReplaceOne() {
       if (!match) return;
     }
 
-    if (state.searchOptions.scope === "folder" || match.filePath) return;
+    if (!resultsAreCurrent() || state.searchOptions.scope === "folder" || match.filePath) return;
     const seq = hooks.beginWorkspaceMutation();
     const res = await invoke("replace_single", {
       tabId: match.tabId,
       expectedRevision: match.tabRevision,
       byteStart: match.byteStart,
       byteEnd: match.byteEnd,
-      options: { ...state.searchOptions },
+      options: completedOptions,
       replacement: dom.replaceInput.value,
     });
     if (!hooks.applyWorkspace(res.workspace, { seq })) return;

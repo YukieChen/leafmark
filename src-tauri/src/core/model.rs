@@ -1,3 +1,4 @@
+use crate::core::storage::LoadedFile;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -174,6 +175,7 @@ pub(super) fn fingerprint_from_metadata(meta: &std::fs::Metadata) -> DiskFingerp
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalChange {
+    pub fingerprint: Option<DiskFingerprint>,
     pub tab_id: u64,
     pub title: String,
     pub path: String,
@@ -192,6 +194,7 @@ pub struct DocumentTab {
     pub line_ending: LineEnding,
     pub saved_line_ending: LineEnding,
     pub disk_fingerprint: Option<DiskFingerprint>,
+    pub dismissed_external_fingerprint: Option<DiskFingerprint>,
     pub disk_deleted_dismissed: bool,
     pub read_only: bool,
     pub file_size_bytes: u64,
@@ -223,6 +226,7 @@ impl DocumentTab {
             line_ending: LineEnding::Lf,
             saved_line_ending: LineEnding::Lf,
             disk_fingerprint: None,
+            dismissed_external_fingerprint: None,
             disk_deleted_dismissed: false,
             read_only: false,
             file_size_bytes: 0,
@@ -266,6 +270,7 @@ impl DocumentTab {
             line_ending,
             saved_line_ending: line_ending,
             disk_fingerprint,
+            dismissed_external_fingerprint: None,
             disk_deleted_dismissed: false,
             read_only: false,
             file_size_bytes,
@@ -344,6 +349,7 @@ impl DocumentTab {
             .map(|fp| fp.len)
             .unwrap_or(self.content.len() as u64);
         self.disk_deleted_dismissed = false;
+        self.dismissed_external_fingerprint = None;
     }
 
     /// Returns true if the file on disk diverged from the recorded fingerprint,
@@ -575,19 +581,13 @@ impl WorkspaceState {
     }
 
     /// The path and fingerprint belong to the opened handle, not a fresh path lookup.
-    pub(super) fn open_verified_document(
-        &mut self,
-        path: PathBuf,
-        content: String,
-        line_ending: LineEnding,
-        fingerprint: DiskFingerprint,
-        read_only_chunks: Option<u64>,
-    ) -> u64 {
+    pub(super) fn open_verified_document(&mut self, loaded: LoadedFile) -> u64 {
         let mut tab = DocumentTab::from_normalized(
-            self.alloc_id(), path, content, line_ending, Some(fingerprint),
+            self.alloc_id(), loaded.path, loaded.content, loaded.line_ending, Some(loaded.fingerprint),
         );
-        if let Some(count) = read_only_chunks {
+        if let Some((index, count)) = loaded.chunk {
             tab.read_only = true;
+            tab.chunk_index = index;
             tab.chunk_count = count;
         }
         self.activate_loaded(tab)
@@ -681,17 +681,20 @@ impl WorkspaceState {
 
             let clean_path = normalize_path(&target_path);
             let id = self.alloc_id();
+            // Skip special files and oversized drafts before opening them during startup.
             let loaded_from_disk = std::fs::metadata(&clean_path)
                 .ok()
                 .filter(|m| m.is_file() && m.len() <= READONLY_FILE_THRESHOLD_BYTES)
-                .and_then(|_| crate::core::storage::read_utf8_file(&clean_path).ok());
+                .and_then(|_| crate::core::storage::read_utf8_file(&clean_path).ok())
+                .filter(|loaded| loaded.chunk.is_none());
 
             let mut restored_tab = match loaded_from_disk {
-                Some(loaded) => DocumentTab::from_loaded(
+                Some(loaded) => DocumentTab::from_normalized(
                     id,
                     loaded.path,
                     loaded.content,
                     loaded.line_ending,
+                    Some(loaded.fingerprint),
                 ),
                 None => {
                     // If a file still exists on disk (e.g. > 20 MiB or non-UTF-8),
@@ -710,6 +713,7 @@ impl WorkspaceState {
                         line_ending: LineEnding::Lf,
                         saved_line_ending: LineEnding::Lf,
                         disk_fingerprint: sentinel_fp,
+                        dismissed_external_fingerprint: None,
                         disk_deleted_dismissed: false,
                         read_only: false,
                         file_size_bytes: normalized_content.len() as u64,
@@ -812,11 +816,8 @@ impl WorkspaceState {
     pub fn set_tab_chunk(
         &mut self,
         tab_id: u64,
-        content: String,
-        line_ending: LineEnding,
-        file_size_bytes: u64,
-        chunk_index: u64,
-        chunk_count: u64,
+        baseline: Option<DiskFingerprint>,
+        loaded: LoadedFile,
     ) -> Result<WorkspaceSnapshot, String> {
         let tab = self
             .tab_mut(tab_id)
@@ -824,55 +825,27 @@ impl WorkspaceState {
         if !tab.read_only {
             return Err("This tab is not in read-only chunk viewer mode".to_string());
         }
-        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-        let changed = normalized != tab.content
-            || line_ending != tab.line_ending
-            || chunk_index != tab.chunk_index
-            || chunk_count != tab.chunk_count
-            || file_size_bytes != tab.file_size_bytes;
-        tab.content = normalized;
-        tab.saved_content_hash = hash_content(&tab.content);
-        tab.line_ending = line_ending;
-        tab.saved_line_ending = line_ending;
-        tab.file_size_bytes = file_size_bytes;
-        tab.chunk_index = chunk_index;
-        tab.chunk_count = chunk_count.max(1);
-        if changed {
-            tab.revision += 1;
+        if tab.path.as_ref() != Some(&loaded.path)
+            || tab.disk_fingerprint != baseline
+            || baseline != Some(loaded.fingerprint)
+        {
+            return Err("STALE_CHUNK: File changed; reload before navigating".into());
         }
-        Ok(self.snapshot())
-    }
-
-    pub fn reload_tab_chunk(
-        &mut self,
-        tab_id: u64,
-        content: String,
-        line_ending: LineEnding,
-        file_size_bytes: u64,
-        chunk_index: u64,
-        chunk_count: u64,
-        fp: Option<DiskFingerprint>,
-    ) -> Result<WorkspaceSnapshot, String> {
-        let tab = self
-            .tab_mut(tab_id)
-            .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-        let changed = normalized != tab.content
+        let (chunk_index, chunk_count) = loaded.chunk.ok_or("Expected a read-only chunk")?;
+        let file_size_bytes = loaded.fingerprint.len;
+        let line_ending = loaded.line_ending;
+        let changed = loaded.content != tab.content
             || line_ending != tab.line_ending
-            || !tab.read_only
             || chunk_index != tab.chunk_index
             || chunk_count != tab.chunk_count
             || file_size_bytes != tab.file_size_bytes;
-        tab.content = normalized;
+        tab.content = loaded.content;
         tab.saved_content_hash = hash_content(&tab.content);
         tab.line_ending = line_ending;
         tab.saved_line_ending = line_ending;
-        tab.read_only = true;
         tab.file_size_bytes = file_size_bytes;
         tab.chunk_index = chunk_index;
         tab.chunk_count = chunk_count.max(1);
-        tab.disk_fingerprint = fp;
-        tab.disk_deleted_dismissed = false;
         if changed {
             tab.revision += 1;
         }
@@ -929,23 +902,16 @@ impl WorkspaceState {
             let Some(ref path) = tab.path else {
                 continue;
             };
-            let status = if tab.disk_deleted_dismissed {
-                if read_disk_fingerprint(path).is_some() {
-                    "modified"
-                } else {
-                    continue;
-                }
-            } else {
-                let Some(recorded_fp) = tab.disk_fingerprint else {
-                    continue;
-                };
-                match read_disk_fingerprint(path) {
-                    None => "deleted",
-                    Some(current_fp) if current_fp != recorded_fp => "modified",
-                    Some(_) => continue,
-                }
+            let fingerprint = read_disk_fingerprint(path);
+            let status = match fingerprint {
+                None if !tab.disk_deleted_dismissed && tab.disk_fingerprint.is_some() => "deleted",
+                Some(current) if tab.disk_deleted_dismissed
+                    || (tab.disk_fingerprint.is_some_and(|fp| fp != current)
+                        && fingerprint != tab.dismissed_external_fingerprint) => "modified",
+                _ => continue,
             };
             changes.push(ExternalChange {
+                fingerprint,
                 tab_id: tab.id,
                 title: tab.title.clone(),
                 path: path.to_string_lossy().into_owned(),
@@ -959,23 +925,29 @@ impl WorkspaceState {
     pub fn reload_tab_from_disk(
         &mut self,
         tab_id: u64,
-        content: String,
-        line_ending: LineEnding,
-        fp: Option<DiskFingerprint>,
+        expected_revision: u64,
+        loaded: LoadedFile,
     ) -> Result<WorkspaceSnapshot, String> {
         let tab = self
             .tab_mut(tab_id)
             .ok_or_else(|| format!("Tab {tab_id} not found"))?;
-        let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-        let changed = normalized != tab.content || line_ending != tab.line_ending;
-        if normalized != tab.content {
-            tab.content = normalized;
+        if tab.revision != expected_revision || tab.path.as_ref() != Some(&loaded.path) {
+            return Err("STALE_RELOAD: Document revision or path changed".into());
         }
+        let (index, count) = loaded.chunk.unwrap_or((0, 1));
+        let changed = loaded.content != tab.content || loaded.line_ending != tab.line_ending
+            || loaded.chunk.is_some() != tab.read_only || index != tab.chunk_index
+            || count != tab.chunk_count || loaded.fingerprint.len != tab.file_size_bytes;
+        tab.content = loaded.content;
         tab.saved_content_hash = hash_content(&tab.content);
-        tab.line_ending = line_ending;
-        tab.saved_line_ending = line_ending;
-        tab.disk_fingerprint = fp;
-        tab.file_size_bytes = fp.map(|f| f.len).unwrap_or(tab.content.len() as u64);
+        tab.line_ending = loaded.line_ending;
+        tab.saved_line_ending = loaded.line_ending;
+        tab.read_only = loaded.chunk.is_some();
+        tab.chunk_index = index;
+        tab.chunk_count = count;
+        tab.disk_fingerprint = Some(loaded.fingerprint);
+        tab.dismissed_external_fingerprint = None;
+        tab.file_size_bytes = loaded.fingerprint.len;
         tab.disk_deleted_dismissed = false;
         if changed {
             tab.revision += 1;
@@ -985,12 +957,8 @@ impl WorkspaceState {
 
     pub fn dismiss_external_change(&mut self, tab_id: u64, fp: Option<DiskFingerprint>) {
         if let Some(tab) = self.tab_mut(tab_id) {
-            if fp.is_some() {
-                tab.disk_fingerprint = fp;
-                tab.disk_deleted_dismissed = false;
-            } else {
-                tab.disk_deleted_dismissed = true;
-            }
+            tab.dismissed_external_fingerprint = fp;
+            tab.disk_deleted_dismissed = fp.is_none();
         }
     }
 
@@ -1361,9 +1329,9 @@ mod tests {
         assert!(ws.tab(mod_id).unwrap().is_dirty());
         let new_fp = read_disk_fingerprint(&mod_path);
         let expected_size = new_fp.map(|f| f.len).unwrap();
-        let snap = ws
-            .reload_tab_from_disk(mod_id, "v2 external longer".to_string(), LineEnding::Crlf, new_fp)
-            .unwrap();
+        let mut loaded = crate::core::storage::read_utf8_file(&mod_path).unwrap();
+        loaded.line_ending = LineEnding::Crlf;
+        let snap = ws.reload_tab_from_disk(mod_id, 1, loaded).unwrap();
         let reloaded = snap.tabs.iter().find(|t| t.id == mod_id).unwrap();
         assert!(!reloaded.dirty);
         assert_eq!(reloaded.line_ending, LineEnding::Crlf);

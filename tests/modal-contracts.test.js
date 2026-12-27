@@ -104,6 +104,299 @@ function deferCommand(command) {
   return { started: started.promise, ...response };
 }
 
+const v2 = { tabId: 42, path: "draft.txt", status: "modified",
+  fingerprint: { modifiedMs: 2, len: 10 } };
+const v3 = { ...v2, fingerprint: { modifiedMs: 3, len: 10 } };
+const checkWorkspace = () => events.get("leafmark://workspace-updated")({ payload: state.workspace });
+const ignoreChange = () => dom.externalChangeActions.children.at(-1).emit("click");
+
+async function showExternalChange(change = v2, ...additional) {
+  // Each scenario reopens the same tab IDs in a fresh workspace.
+  const workspace = state.workspace;
+  app.applyWorkspace({ tabs: [], activeTab: null, activeTabId: null });
+  const tab = workspace.activeTab;
+  Object.assign(tab, { path: change.path, content: "", revision: 1 });
+  const initialCheck = deferCommand("check_external_changes");
+  await events.get("leafmark://workspace-updated")({ payload: workspace });
+  initialCheck.resolve(structuredClone([change, ...additional]));
+  await new Promise(setImmediate);
+  expect(dom.externalChangeBanner.classList.contains("hidden")).toBe(false);
+}
+
+for (const timing of ["before", "during"]) {
+  test(`#93: late V2 check started ${timing} dismiss cannot revive V2`, async () => {
+    await showExternalChange();
+    const late = deferCommand("check_external_changes");
+    if (timing === "before") await checkWorkspace();
+    const dismiss = deferCommand("dismiss_external_change");
+    const pending = ignoreChange();
+    await dismiss.started;
+    if (timing === "during") await checkWorkspace();
+    tauriApi.core.invoke = async cmd => cmd === "check_external_changes" ? [] : undefined;
+    dismiss.resolve();
+    await pending;
+    late.resolve([structuredClone(v2)]);
+    await new Promise(setImmediate);
+    expect(state.externalChanges.has(v2.tabId)).toBe(false);
+    expect(dom.externalChangeBanner.classList.contains("hidden")).toBe(true);
+  });
+}
+
+const deleted = { ...v2, status: "deleted", fingerprint: null };
+for (const [name, original, result, expected] of [
+  ["same V2", v2, v2, undefined],
+  ["same deletion", deleted, deleted, undefined],
+  ["new V3", v2, v3, v3],
+]) {
+  test(`#93: dismiss compares ${name} received before completion by value`, async () => {
+    await showExternalChange(original);
+    const dismiss = deferCommand("dismiss_external_change");
+    const pending = ignoreChange();
+    await dismiss.started;
+    const early = deferCommand("check_external_changes");
+    await checkWorkspace();
+    early.resolve([structuredClone(result)]);
+    await new Promise(setImmediate);
+    expect(state.externalChanges.get(original.tabId)).toEqual(result);
+    const refresh = deferCommand("check_external_changes");
+    dismiss.resolve();
+    await pending;
+    // Check the local decision before a fresh snapshot can mask it.
+    expect(state.externalChanges.get(original.tabId)).toEqual(expected);
+    refresh.resolve(expected ? [structuredClone(expected)] : []);
+    await new Promise(setImmediate);
+    expect(state.externalChanges.get(original.tabId)).toEqual(expected);
+  });
+}
+
+const other = { ...v2, tabId: 43, path: "other.txt" };
+
+async function startDelayedDismiss(change) {
+  const tabB = { id: other.tabId, title: other.path, path: other.path, content: "", revision: 1 };
+  state.workspace.tabs.push(tabB);
+  await showExternalChange(change, other);
+  const dismiss = deferCommand("dismiss_external_change");
+  const pending = ignoreChange();
+  await dismiss.started;
+  return async () => {
+    const refresh = deferCommand("check_external_changes");
+    dismiss.resolve();
+    await pending;
+    await refresh.started;
+    refresh.reject(new Error("refresh failed"));
+    await new Promise(setImmediate);
+    expect(state.externalChanges.get(other.tabId)).toEqual(other);
+  };
+}
+
+async function expectVisibleWithTabB(change) {
+  const check = deferCommand("check_external_changes");
+  await checkWorkspace();
+  check.resolve(structuredClone([change, other]));
+  await new Promise(setImmediate);
+  expect(state.externalChanges.get(other.tabId)).toEqual(other);
+  expect(state.externalChanges.get(change.tabId)).toEqual(change);
+  expect(dom.externalChangeBanner.classList.contains("hidden")).toBe(false);
+}
+
+test("#93: delayed dismiss after resave cannot hide a second deletion", async () => {
+  const finish = await startDelayedDismiss(deleted);
+  const save = deferCommand("save_tab");
+  const saving = dom.externalChangeActions.children.at(-2).emit("click");
+  await save.started;
+  save.resolve({ workspace: state.workspace, path: deleted.path });
+  expect(await saving).toBe(true);
+  expect(state.externalChanges.has(deleted.tabId)).toBe(false);
+  await finish();
+  await expectVisibleWithTabB(deleted);
+});
+
+test("#93: delayed dismiss after reloading V3 cannot hide a second deletion", async () => {
+  const finish = await startDelayedDismiss(deleted);
+  await expectVisibleWithTabB(v3);
+  const reload = deferCommand("reload_tab_from_disk");
+  const loading = app.handleReloadTabFromDisk(v3.tabId);
+  await reload.started;
+  reload.resolve(state.workspace);
+  await loading;
+  expect(state.externalChanges.has(v3.tabId)).toBe(false);
+  await finish();
+  await expectVisibleWithTabB(deleted);
+});
+
+test("#93: delayed dismiss cannot hide V2 when a newer workspace supersedes the reload snapshot", async () => {
+  const finish = await startDelayedDismiss(v2);
+  const reload = deferCommand("reload_tab_from_disk");
+  const loading = app.handleReloadTabFromDisk(v2.tabId);
+  await reload.started;
+  const snapshot = state.workspace;
+  // Advance the workspace sequence without changing the editor input.
+  expect(app.applyWorkspace(structuredClone(snapshot))).toBe(true);
+  reload.resolve(snapshot);
+  await loading;
+  expect(state.externalChanges.get(v2.tabId)).toEqual(v2);
+  await finish();
+  await expectVisibleWithTabB(v2);
+});
+
+test("#93: delayed dismiss after close leaves no ignored version for the tab ID", async () => {
+  const finish = await startDelayedDismiss(deleted);
+  const workspace = state.workspace;
+  const tabB = workspace.tabs.find(tab => tab.id === other.tabId);
+  const close = deferCommand("close_tab");
+  dom.tabList.children.at(-2).emit("auxclick", { button: 1, preventDefault() {} });
+  await close.started;
+  close.resolve({ closed: true, workspace: { tabs: [tabB], activeTab: tabB, activeTabId: tabB.id } });
+  await new Promise(setImmediate);
+  expect(state.workspace.tabs).toEqual([tabB]);
+  await finish();
+  expect(state.externalChanges.has(deleted.tabId)).toBe(false);
+  // Reuse the ID without an empty workspace reset, which would clear stale dismissals.
+  app.applyWorkspace(workspace);
+  await expectVisibleWithTabB(deleted);
+});
+
+test("#93: delayed dismiss of V2 after V3 and failed refresh leaves V3 and B intact", async () => {
+  const finish = await startDelayedDismiss(v2);
+  await expectVisibleWithTabB(v3);
+  await finish();
+  expect(state.externalChanges.get(v3.tabId)).toEqual(v3);
+  expect(dom.externalChangeBanner.classList.contains("hidden")).toBe(false);
+  // A later return to V2 must not be filtered by the obsolete dismissal.
+  await expectVisibleWithTabB(v2);
+});
+
+for (const [name, lateChanges, fresh] of [
+  ["V3", [v3], v3],
+  ["tab B", [v2, other], other],
+]) {
+  test(`#93: dismiss V2 recovers ${name} when the background reply arrives late`, async () => {
+    const tabB = { id: other.tabId, title: other.path, path: other.path, content: "", revision: 1 };
+    state.workspace.tabs.push(tabB);
+    await showExternalChange();
+    const dismiss = deferCommand("dismiss_external_change");
+    const pending = ignoreChange();
+    await dismiss.started;
+    const late = deferCommand("check_external_changes");
+    await checkWorkspace();
+    const refresh = deferCommand("check_external_changes");
+    dismiss.resolve();
+    await pending;
+    expect(state.externalChanges.has(v2.tabId)).toBe(false);
+    late.resolve(structuredClone(lateChanges));
+    await new Promise(setImmediate);
+    expect([...state.externalChanges.values()]).toEqual([fresh]);
+    refresh.resolve([structuredClone(fresh)]);
+    await new Promise(setImmediate);
+    expect([...state.externalChanges.values()]).toEqual([fresh]);
+    if (fresh === other) {
+      app.applyWorkspace({ ...state.workspace, activeTab: tabB, activeTabId: tabB.id });
+    }
+    expect(dom.externalChangeBanner.classList.contains("hidden")).toBe(false);
+  });
+}
+
+for (const [failure, incoming, expected] of [
+  ["dismiss", v3, v3],
+  ["refresh", v3, v3],
+  ["refresh", v2, undefined],
+]) {
+  test(`#93: failed ${failure} keeps tab B and handles late V${incoming.fingerprint.modifiedMs}`, async () => {
+    const tabB = { id: other.tabId, title: other.path, path: other.path, content: "", revision: 1 };
+    state.workspace.tabs.push(tabB);
+    await showExternalChange();
+    const late = deferCommand("check_external_changes");
+    await checkWorkspace();
+    await late.started;
+    const dismiss = deferCommand("dismiss_external_change");
+    const pending = ignoreChange();
+    await dismiss.started;
+    if (failure === "dismiss") {
+      dismiss.reject(new Error("dismiss failed"));
+    } else {
+      const refresh = deferCommand("check_external_changes");
+      dismiss.resolve();
+      await refresh.started;
+      refresh.reject(new Error("refresh failed"));
+    }
+    await pending;
+    await new Promise(setImmediate);
+    expect(state.externalChanges.get(v2.tabId)).toEqual(failure === "dismiss" ? v2 : undefined);
+
+    late.resolve(structuredClone([incoming, other]));
+    await new Promise(setImmediate);
+    expect(state.externalChanges.get(v2.tabId)).toEqual(expected);
+    expect(dom.externalChangeBanner.classList.contains("hidden")).toBe(expected === undefined);
+    expect(state.externalChanges.get(other.tabId)).toEqual(other);
+    app.applyWorkspace({ ...state.workspace, activeTab: tabB, activeTabId: tabB.id });
+    expect(dom.externalChangeBanner.classList.contains("hidden")).toBe(false);
+  });
+}
+
+test("#93: consecutive dismissals accept only the latest refresh and stop checking", async () => {
+  await showExternalChange();
+  const checks = [];
+  tauriApi.core.invoke = cmd => {
+    if (cmd !== "check_external_changes") return;
+    const reply = Promise.withResolvers();
+    checks.push(reply);
+    return reply.promise;
+  };
+  await ignoreChange();
+  await checkWorkspace();
+  checks.at(-1).resolve([v3]);
+  await new Promise(setImmediate);
+  expect(state.externalChanges.get(v3.tabId)).toEqual(v3);
+  await ignoreChange();
+  expect(checks).toHaveLength(3);
+  const v4 = { ...v3, fingerprint: { modifiedMs: 4, len: 10 } };
+  checks[2].resolve([v4]);
+  await new Promise(setImmediate);
+  checks[0].resolve([structuredClone(v3)]);
+  await new Promise(setImmediate);
+  expect(state.externalChanges.get(v4.tabId)).toEqual(v4);
+  expect(checks).toHaveLength(3);
+});
+
+test("failed_close_retries_paused_checkpoint_without_new_input", async () => {
+  const tab = state.workspace.activeTab;
+  Object.assign(tab, { id: 95, path: "draft.txt", dirty: true, content: "", revision: 1 });
+  state.workspace.activeTabId = tab.id;
+  const timers = { setTimeout, clearTimeout };
+  const attempts = [];
+  let paused = true;
+  tauriApi.core.invoke = async cmd => {
+    if (cmd === "get_workspace") return state.workspace;
+    if (cmd === "update_tab_content") return { tabId: tab.id, dirty: true, revision: 2 };
+    if (cmd === "save_recovery_snapshot") {
+      attempts.push(paused);
+      return { paused };
+    }
+  };
+  dom.modalActions.appendChild = button => {
+    if (button.className.includes("danger")) queueMicrotask(() => button.emit("click"));
+  };
+  const confirm = deferCommand("confirm_close_window");
+  try {
+    globalThis.setTimeout = fn => () => fn();
+    globalThis.clearTimeout = () => {};
+    app.handleEditorInput();
+    const closing = events.get("leafmark://close-requested")();
+    await confirm.started;
+    await state.recoveryDebounceTimer();
+    const retry = state.recoveryDebounceTimer;
+    paused = false;
+    confirm.reject(new Error("close failed"));
+    await closing;
+    expect(typeof retry).toBe("function");
+    expect(state.recoveryDebounceTimer).not.toBe(retry);
+    await state.recoveryDebounceTimer();
+    expect(attempts).toEqual([true, false]);
+  } finally {
+    Object.assign(globalThis, timers);
+  }
+});
+
 function newDraft() {
   dom.btnExportNewStyle.emit("click");
   dom.esName.value = "  New draft  ";

@@ -177,6 +177,81 @@ test("recovery checkpoints continuous 80ms edits despite 100ms IPC", () =>
 test("recovery flushes by the deadline even when 60ms edits prevent debounce", () =>
   checkContinuousRecovery(60));
 
+test("replace_one_rejects_stale_search_generation", async () => {
+  const started = Promise.withResolvers();
+  const delayed = Promise.withResolvers();
+  const replacements = [];
+  let first = true;
+  const hit = byteStart => ({ matches: [{ tabId: 1, tabTitle: "a.md", tabRevision: 1,
+    byteStart, byteEnd: byteStart + 1, line: 1, column: byteStart + 1, lineText: "ax" }] });
+  await withDocument(async () => true, async (cmd, args) => {
+    if (cmd === "replace_single") {
+      replacements.push([args.options.query, args.byteStart]);
+      return { workspace: state.workspace };
+    }
+    if (cmd !== "search_documents") throw new Error(cmd);
+    if (args.options.query === "a") return hit(0);
+    if (first) {
+      first = false;
+      started.resolve();
+      return delayed.promise;
+    }
+    return hit(1);
+  }, async () => {
+    await runSearch();
+    dom.searchInput.value = "x";
+    const pending = runSearch();
+    await started.promise;
+    await handleReplaceOne();
+    delayed.resolve(hit(1));
+    await pending;
+    expect(replacements).toEqual([["x", 1]]);
+  });
+});
+
+test("replace_one_rejects_changed_active_tab", async () => {
+  const replaced = [];
+  await withDocument(async () => true, async (cmd, args) => {
+    if (cmd === "replace_single") {
+      replaced.push(args.tabId);
+      return { workspace: state.workspace };
+    }
+    if (cmd !== "search_documents") throw new Error(cmd);
+    return { matches: [{ tabId: state.workspace.activeTabId, tabRevision: 1,
+      byteStart: 0, byteEnd: 1, line: 1, lineText: "a" }] };
+  }, async () => {
+    state.searchOptions.scope = "currentTab";
+    const other = { id: 2, revision: 1, title: "b.md" };
+    state.workspace.tabs.push(other);
+    await runSearch();
+    expect(state.searchMatches[0].tabId).toBe(1);
+    Object.assign(state.workspace, { activeTab: other, activeTabId: 2 });
+    await handleReplaceOne();
+    expect(replaced).toEqual([2]);
+  });
+});
+
+test("current tab search discards a reply received after switching tabs", async () => {
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  await withDocument(async () => true, async cmd => {
+    if (cmd !== "search_documents") throw new Error(cmd);
+    started.resolve();
+    return reply.promise;
+  }, async () => {
+    state.searchOptions.scope = "currentTab";
+    state.searchMatches = [];
+    const pending = runSearch();
+    await started.promise;
+    const other = { id: 2, revision: 1 };
+    state.workspace.tabs.push(other);
+    Object.assign(state.workspace, { activeTab: other, activeTabId: other.id });
+    reply.resolve({ matches: [{ tabId: 1, tabRevision: 1 }] });
+    await pending;
+    expect(state.searchMatches).toEqual([]);
+  });
+});
+
 test("workspace_search_reports_truncation", async () => {
   const matches = [{ tabId: 1, tabTitle: "a.md", line: 1, column: 1, lineText: "a" }];
   await withDocument(async () => true, async cmd => {
