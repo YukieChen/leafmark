@@ -1,6 +1,6 @@
 // leafmark — VS Code Theme Manager (ES Module)
 import { t } from "../i18n.js";
-import { state, dom, invoke, safeCssColor } from "./state.js";
+import { state, dom, invoke, safeCssColor, invalidateMarkdownPreview } from "./state.js";
 
 let hooks = {
   onThemeChange: () => {},
@@ -161,6 +161,7 @@ export function applyLeafmarkTheme(theme) {
   setCssVar("--tok-code-tag", s.tag?.foreground);
   setCssVar("--tok-code-attr", s.attribute?.foreground);
   setCssVar("--tok-code-prop", s.property?.foreground);
+  invalidateMarkdownPreview();
   hooks.onThemeChange();
 }
 
@@ -179,6 +180,7 @@ export function applyTheme(theme) {
   } catch {
     // ignore storage errors
   }
+  invalidateMarkdownPreview();
   hooks.onThemeChange();
 }
 

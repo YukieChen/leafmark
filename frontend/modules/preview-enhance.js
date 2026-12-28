@@ -154,7 +154,8 @@ export async function renderMermaidDiagram(source, { isDark = false, themeColors
   return sanitizeSvg(svg);
 }
 
-async function renderDiagrams(elements, isDark, isCurrentRender) {
+async function renderDiagrams(elements, { isDark }, isCurrentRender) {
+  let failed = false;
   for (const el of elements) {
     if (!isCurrentRender()) return;
     // A theme change must read the original fence, not the SVG's labels.
@@ -165,15 +166,18 @@ async function renderDiagrams(elements, isDark, isCurrentRender) {
       el.innerHTML = svg;
     } catch (err) {
       if (!isCurrentRender()) return;
+      failed = true;
       const error = document.createElement("pre");
       error.className = "md-mermaid-error";
       error.textContent = String(err?.message ?? err);
       el.replaceChildren(error);
     }
   }
+  return failed;
 }
 
-export async function enhancePreview(previewEl, { isDark, renderToken }) {
+export async function enhancePreview(previewEl, options) {
+  const { renderToken } = options;
   const mathEls = previewEl.querySelectorAll(".md-math-inline, .md-math-display");
   const mermaidEls = previewEl.querySelectorAll(".md-mermaid");
   if (!mathEls.length && !mermaidEls.length) {
@@ -184,8 +188,12 @@ export async function enhancePreview(previewEl, { isDark, renderToken }) {
   const isCurrentRender = () => renders.get(previewEl) === isCurrentRender &&
     (typeof renderToken !== "function" || renderToken());
   renders.set(previewEl, isCurrentRender);
-  await Promise.all([
+  // A failed math asset must not allow a retry to interrupt pending diagrams.
+  const [math, diagrams] = await Promise.allSettled([
     mathEls.length && renderMath(mathEls, isCurrentRender),
-    mermaidEls.length && renderDiagrams(mermaidEls, isDark, isCurrentRender),
+    mermaidEls.length && renderDiagrams(mermaidEls, options, isCurrentRender),
   ]);
+  if (math.status === "rejected") throw math.reason;
+  if (diagrams.status === "rejected") throw diagrams.reason;
+  return { failed: diagrams.value === true };
 }

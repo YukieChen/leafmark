@@ -10,6 +10,7 @@ import { handleQuickKey, openQuickOpen, renderMatches } from "./modules/quick-pa
 import {
   tauriApi,
   state,
+  invalidateMarkdownPreview,
   editBuffer,
   dom,
   invoke,
@@ -52,6 +53,8 @@ import {
   handleDroppedImages,
   updateCursorAndCounts,
   setupScrollSync,
+  resetPreviewScroll,
+  replaceMarkdownPreview,
   loadHtmlPreview,
   clearHtmlPreview,
   syncPreviewToEditor,
@@ -120,13 +123,59 @@ import {
 } from "./modules/export.js";
 import { enhancePreview } from "./modules/preview-enhance.js";
 
-function enhanceCurrentPreview(seq) {
-  enhancePreview(dom.preview, {
-    isDark: state.theme === "dark",
-    renderToken: () => seq === state.renderSeq,
-  }).catch((err) => {
-    if (seq === state.renderSeq) setStatusMessage(t("status.renderFailed", { err }), true);
-  });
+async function enhanceCurrentPreview() {
+  // A newer request can reuse this DOM while math or diagrams are still loading.
+  const mounted = state.markdownPreview;
+  const attempt = { status: "pending" };
+  if (mounted) mounted.enhancement = attempt;
+  const first = dom.preview.firstChild;
+  const isMounted = () => dom.preview.firstChild === first &&
+    state.markdownPreview === mounted && (!mounted || mounted.enhancement === attempt);
+  try {
+    const result = await enhancePreview(dom.preview, {
+      isDark: state.theme === "dark",
+      renderToken: isMounted,
+    });
+    if (isMounted()) attempt.status = result?.failed ? "failed" : "success";
+  } catch (err) {
+    if (!isMounted()) return;
+    attempt.status = "failed";
+    setStatusMessage(t("status.renderFailed", { err }), true);
+  }
+}
+
+function clearMarkdownPreview() {
+  state.markdownPreview = null;
+  replaceMarkdownPreview("");
+}
+
+function syncRenderedPreview(seq) {
+  if (seq === state.renderSeq && state.displayPrefs.scrollSync && state.viewMode === "split") {
+    syncPreviewToEditor({ respectPreviewScroll: true });
+  }
+}
+
+function mountMarkdownPreview(tabId, html, seq) {
+  // Compare Rust's sanitized output, not the DOM modified by KaTeX/Mermaid.
+  const mounted = state.markdownPreview;
+  if (mounted && !mounted.stale && mounted.tabId === tabId && mounted.html === html && dom.preview.firstChild) {
+    mounted.seq = seq;
+    if (mounted.enhancement.status === "failed") enhanceCurrentPreview();
+    return;
+  }
+  replaceMarkdownPreview(html);
+  const preview = { tabId, html, seq, stale: false };
+  state.markdownPreview = preview;
+  enhanceCurrentPreview();
+  // Reused images keep a single listener tied to the latest matching render.
+  for (const img of dom.preview.querySelectorAll("img")) {
+    if (!img.complete) {
+      img.addEventListener("load", () => {
+        if (state.markdownPreview !== preview) return;
+        syncRenderedPreview(preview.seq);
+      }, { once: true });
+    }
+  }
 }
 
 function isActiveTabPreviewable() {
@@ -140,13 +189,13 @@ async function refreshPreview(source) {
   const isHtml = isHtmlFilePath(active?.path);
   if (!isHtml) clearHtmlPreview();
   if (!active || active.readOnly || !isActiveTabPreviewable()) {
-    dom.preview.innerHTML = "";
+    clearMarkdownPreview();
     renderOutline([]);
     return;
   }
   try {
     if (isHtml) {
-      dom.preview.innerHTML = "";
+      clearMarkdownPreview();
       dom.preview.classList.add("hidden");
       dom.previewPane.classList.add("showing-html");
       dom.htmlPreviewFrame.classList.remove("hidden");
@@ -160,29 +209,10 @@ async function refreshPreview(source) {
     if (seq === state.renderSeq) {
       const html = typeof result === "string" ? result : (result?.html ?? "");
       const outline = Array.isArray(result?.outline) ? result.outline : [];
-      // Output is strictly sanitized by Rust ammonia::Builder
-      dom.preview.innerHTML = html;
-      enhanceCurrentPreview(seq);
+      mountMarkdownPreview(tabId, html, seq);
       renderOutline(outline);
       if (state.displayPrefs.scrollSync && state.viewMode === "split") {
-        requestAnimationFrame(() => {
-          if (seq === state.renderSeq && state.displayPrefs.scrollSync && state.viewMode === "split") {
-            syncPreviewToEditor({ respectPreviewScroll: true });
-          }
-        });
-        for (const img of dom.preview.querySelectorAll("img")) {
-          if (!img.complete) {
-            img.addEventListener(
-              "load",
-              () => {
-                if (seq === state.renderSeq && state.displayPrefs.scrollSync && state.viewMode === "split") {
-                  syncPreviewToEditor({ respectPreviewScroll: true });
-                }
-              },
-              { once: true }
-            );
-          }
-        }
+        requestAnimationFrame(() => syncRenderedPreview(seq));
       }
     }
   } catch (err) {
@@ -729,7 +759,7 @@ export function applyWorkspace(
     dom.emptyState.classList.remove("hidden");
     switchEditorTab(null, "", { resetState: true, resetScroll: true });
     updateToolbarForActiveTab(null);
-    dom.preview.textContent = "";
+    clearMarkdownPreview();
     dom.statusPath.textContent = t("status.noOpenDoc");
     dom.statusPath.title = "";
     dom.statusEol.textContent = "-";
@@ -747,6 +777,7 @@ export function applyWorkspace(
   dom.emptyState.classList.add("hidden");
 
   if (tabChanged || pathChanged) {
+    invalidateMarkdownPreview();
     clearHtmlPreview();
     if (!isActiveTabPreviewable() || active.readOnly || active.isLargeFile) {
       if (state.viewMode !== "edit") {
@@ -772,7 +803,7 @@ export function applyWorkspace(
       resetScroll,
     });
     if (tabChanged || resetScroll || resetHistory) {
-      dom.previewPane.scrollTop = 0;
+      resetPreviewScroll();
     }
   } else {
     applyEditorPerformanceMode(active);
@@ -808,7 +839,7 @@ function renderActivePreview(active, useEditorText) {
   if (isActiveTabPreviewable() && (active.readOnly || active.isLargeFile)) {
     state.renderSeq++;
     clearHtmlPreview();
-    dom.preview.textContent = "";
+    clearMarkdownPreview();
     state.outlineHeadings = [];
     state.activeOutlineLine = -1;
     if (dom.outlineList) {
@@ -1847,7 +1878,7 @@ function wireModuleHooks() {
   });
   initThemes({
     onThemeChange() {
-      if (dom.preview.querySelector(".md-mermaid")) enhanceCurrentPreview(state.renderSeq);
+      if (dom.preview.querySelector(".md-mermaid")) enhanceCurrentPreview();
     },
     closeDisplayModal,
     closeExportModal,

@@ -11,6 +11,7 @@ import {
 } from "../i18n.js";
 import {
   state,
+  invalidateMarkdownPreview,
   dom,
   invoke,
   DISPLAY_PREFS_KEY,
@@ -55,6 +56,7 @@ export function initModals(deps = {}) {
 }
 
 export function setViewMode(mode, { isUserAction = false } = {}) {
+  if (state.viewMode !== mode) invalidateMarkdownPreview();
   state.viewMode = mode;
   if (isUserAction) {
     state.preferredViewMode = mode;
