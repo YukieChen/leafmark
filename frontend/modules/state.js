@@ -49,6 +49,11 @@ const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
 
 export const editBuffer = createEditBuffer(() => state.workspace.activeTabId);
 
+// Invalidate reuse without detaching pending work from the mounted DOM.
+export function invalidateMarkdownPreview() {
+  if (state.markdownPreview) state.markdownPreview.stale = true;
+}
+
 const state = {
   workspace: {
     tabs: [],
@@ -116,6 +121,7 @@ const state = {
   },
   statusClearTimer: null,
   renderSeq: 0,
+  markdownPreview: null,
   externalChanges: new Map(),
   lastExternalCheckAt: 0,
   activeMenu: null,

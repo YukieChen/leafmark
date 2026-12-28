@@ -138,16 +138,23 @@ try {
   mock.module("../frontend/vendor/codemirror-bundle.js", () => cm);
 }
 
+let rafId = 0;
 async function withTab(run) {
-  globalThis.requestAnimationFrame = () => null;
+  const callbacks = new Map();
+  globalThis.requestAnimationFrame = fn => {
+    callbacks.set(++rafId, fn);
+    return rafId;
+  };
+  globalThis.cancelAnimationFrame = id => callbacks.delete(id);
   try {
     editor.switchEditorTab(0, "a", { resetState: true });
-    await run();
+    await run(callbacks);
   } finally {
     editor.deleteEditorTabState(0);
     editor.deleteEditorTabState(1);
     editor.deleteEditorTabState(2);
     delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
     state.displayPrefs.wordWrap = true;
     state.displayPrefs.spellcheck = false;
     state.workspace.activeTab = null;
@@ -541,7 +548,7 @@ async function withWorkspace(run) {
     setAttribute() {}, addEventListener(name, fn) { this[name] = fn; },
     children: [], appendChild(child) { this.children.push(child); }, querySelectorAll: () => [],
   });
-  globalThis.document = { createElement: element };
+  globalThis.document = Object.assign(new EventTarget(), { createElement: element });
   try {
     for (const key of ["tabList", "folderTree", "quickOpen", "emptyState", "workspace",
       "statusPath", "statusEol", "preview", "previewPane", "outlineList", "outlinePane",
@@ -1257,7 +1264,7 @@ test("HTML modes and outline work without enabling Markdown actions; read-only s
   })));
 
 function withHtmlFrame(run) {
-  return withTab(() => withWorkspace(async () => {
+  return withTab(callbacks => withWorkspace(async () => {
     const original = core.invoke;
     const oldScroller = view.scrollDOM;
     const frame = dom.htmlPreviewFrame = document.createElement();
@@ -1279,9 +1286,11 @@ function withHtmlFrame(run) {
     const block = n => ({ from: view.state.doc.line(n + 1).from, top: n * 10, height: 10 });
     view.lineBlockAtHeight = height => block(Math.floor(height / 10));
     view.lineBlockAt = from => block(view.state.doc.lineAt(from).number - 1);
-    const callbacks = [];
-    globalThis.requestAnimationFrame = fn => { callbacks.push(fn); return null; };
-    const paint = () => { for (const callback of callbacks.splice(0)) callback(); };
+    const paint = () => {
+      for (const [id, callback] of [...callbacks]) {
+        if (callbacks.delete(id)) callback();
+      }
+    };
     const tab = { id: 1, path: "test.html", content: "a\n".repeat(99) };
     const select = activeTab => htmlApp.applyWorkspace({ activeTab, activeTabId: activeTab.id, tabs: [activeTab] });
     try {
@@ -1291,7 +1300,7 @@ function withHtmlFrame(run) {
       editor.setupScrollSync();
       select(tab);
       await Promise.resolve();
-      await run({ frame, pane, win, image, scroller, paint, select, tab,
+      await run({ frame, pane, win, image, scroller, paint, select, tab, callbacks,
         resize: height => { imageHeight = height; } });
     } finally {
       editor.clearHtmlPreview();
@@ -1301,6 +1310,856 @@ function withHtmlFrame(run) {
       delete view.lineBlockAt;
     }
   }));
+}
+
+function withMarkdownPreview(run) {
+  return withHtmlFrame(async ({ select, tab, scroller, paint, callbacks }) => {
+    dom.editorPane = { style: {} };
+    const pane = Object.assign(dom.previewPane, {
+      scrollHeight: 2000, clientHeight: 100, getBoundingClientRect: () => ({ top: 0 }),
+    });
+    const scroll = () => pane.scroll({ currentTarget: pane });
+    const md = { ...tab, path: "test.md" };
+    const result = { html: "<p>a</p>", outline: [] };
+    core.invoke = async cmd => cmd === "render_markdown" ? result : { html: "<html></html>" };
+    const render = async (changes = {}) => {
+      select({ ...md, ...changes });
+      await Promise.resolve();
+    };
+    const preview = dom.preview;
+    Object.defineProperty(preview, "innerHTML", {
+      set(html) {
+        this.firstChild = html ? { html } : null;
+        this.onWrite?.();
+      },
+      get() { return this.firstChild?.html ?? ""; },
+    });
+    await render();
+    paint();
+    expect(preview.innerHTML).toBe("<p>a</p>");
+    await run({ render, result, preview, md, pane, scroll, scroller, paint, callbacks });
+  });
+}
+
+for (const kind of ["KaTeX", "Mermaid"]) {
+  test(`#125 ${kind} shares pending enhancement and retries failed assets in place`, () =>
+    withMarkdownPreview(async ({ render, result, preview }) => {
+      const math = kind === "KaTeX";
+      const node = {
+        textContent: math ? "x" : "pie",
+        classList: { contains: () => false },
+        replaceChildren(child) { this.textContent = child.textContent; },
+      };
+      let scans = 0;
+      preview.querySelectorAll = selector => {
+        if (!selector.startsWith(math ? ".md-math" : ".md-mermaid")) return [];
+        scans++;
+        return [node];
+      };
+      const scripts = [];
+      document.head = { appendChild(asset) {
+        asset.remove = () => {};
+        if (asset.src) scripts.push(asset);
+        else asset.onload();
+      } };
+      dom.statusMessage = document.createElement();
+      globalThis.window = {
+        katex: { render(source, el) { el.innerHTML = source; } },
+        mermaid: { initialize() {}, async render(id, source) { return { svg: `<svg>${source}</svg>` }; } },
+      };
+      const settle = () => new Promise(resolve => setImmediate(resolve));
+      try {
+        if (math) {
+          result.html = "<div>old math</div>";
+          await render();
+          result.html = "<p>new preview</p>";
+          const query = preview.querySelectorAll;
+          preview.querySelectorAll = () => [];
+          await render();
+          scripts.shift().onerror();
+          await settle();
+          expect(dom.statusMessage.classList.error).not.toBe(true);
+          preview.querySelectorAll = query;
+          scans = 0;
+        }
+        result.html = `<div>${kind}</div>`;
+        await render();
+        const first = preview.firstChild;
+        await render();
+        expect(scans).toBe(1);
+        expect(scripts).toHaveLength(1);
+        scripts[0].onerror();
+        await settle();
+        await render();
+        expect(scripts).toHaveLength(2);
+        await render();
+        expect(scans).toBe(2);
+        scripts[1].onload();
+        await settle();
+        expect(node.innerHTML).toBe(math ? "x" : "<svg>pie</svg>");
+        await render();
+        expect(scans).toBe(2);
+        expect(preview.firstChild).toBe(first);
+      } finally {
+        clearTimeout(state.statusClearTimer);
+        delete globalThis.window;
+      }
+    }));
+}
+
+for (const change of ["mode", "theme", "replacement"]) {
+  test(`#125 pending enhancements survive only their mounted DOM: ${change}`, () =>
+    withMarkdownPreview(async ({ render, result, preview }) => {
+      const { setViewMode } = await import("../frontend/modules/modals.js");
+      const { applyTheme } = await import("../frontend/modules/themes.js");
+      document.documentElement = { dataset: {}, style: { removeProperty() {} } };
+      const assets = [];
+      document.head = { appendChild(asset) { assets.push(asset); } };
+      const math = { textContent: "x", classList: { contains: () => false } };
+      const diagram = { textContent: "pie", replaceChildren(child) { this.error = child.textContent; } };
+      const old = Promise.withResolvers();
+      let calls = 0;
+      globalThis.window = {
+        katex: { render(source, el) { el.innerHTML = source; } },
+        mermaid: { initialize() {}, render() {
+          calls++;
+          if (change === "replacement" && calls === 1) return old.promise;
+          return { svg: "<svg>pie</svg>" };
+        } },
+      };
+      preview.querySelectorAll = selector => {
+        if (selector.startsWith(".md-math") && change !== "replacement") return [math];
+        if (selector === ".md-mermaid" && change !== "theme") return [diagram];
+        return [];
+      };
+      const settle = () => new Promise(resolve => setImmediate(resolve));
+      try {
+        result.html = "<div>pending</div>";
+        const mounting = render();
+        await Promise.resolve();
+        const first = preview.firstChild;
+        expect(first.html).toBe(result.html);
+        expect(math.innerHTML).toBeUndefined();
+        expect(diagram.innerHTML).toBeUndefined();
+        if (change === "mode") setViewMode("preview");
+        if (change === "theme") applyTheme(state.theme === "dark" ? "light" : "dark");
+        for (const asset of assets) asset.onload();
+        await mounting;
+        await settle();
+        if (change === "replacement") {
+          expect(calls).toBe(1);
+          result.html = "<div>new</div>";
+          await render();
+          await settle();
+          old.reject(new Error("obsolete diagram"));
+          await settle();
+          expect(diagram.error).toBeUndefined();
+          expect(diagram.innerHTML).toBe("<svg>pie</svg>");
+          await render();
+          await settle();
+          expect(calls).toBe(2);
+        } else {
+          expect(preview.firstChild).toBe(first);
+          expect(math.innerHTML).toBe("x");
+          if (change === "mode") expect(diagram.innerHTML).toBe("<svg>pie</svg>");
+        }
+      } finally {
+        delete globalThis.window;
+      }
+    }));
+}
+
+test("#125 a late Mermaid write starts its own layout after the mount has settled", () =>
+  withMarkdownPreview(async ({ render, result, preview, pane, scroller, scroll, paint }) => {
+    const pending = Promise.withResolvers();
+    const diagram = {
+      textContent: "pie",
+      set innerHTML(svg) {
+        this.svg = svg;
+        pane.scrollHeight = 600;
+        pane.scrollTop = 500;
+        pane.scrollHeight = 2000;
+      },
+    };
+    document.head = { appendChild(asset) { asset.onload(); } };
+    globalThis.window = { mermaid: { initialize() {}, render: () => pending.promise } };
+    try {
+      preview.querySelectorAll = selector => selector === ".md-mermaid" ? [diagram] : [];
+      result.html = "<div>pie</div>";
+      scroller.scrollTop = 400;
+      await render();
+      paint();
+      paint();
+      paint();
+      expect(pane.scrollTop).toBe(800);
+      pending.resolve({ svg: "<svg>pie</svg>" });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(diagram.svg).toBe("<svg>pie</svg>");
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+    } finally {
+      delete globalThis.window;
+    }
+  }));
+
+test("#125 trailing blank lines retain enhanced DOM but refresh the outline", () =>
+  withMarkdownPreview(async ({ render, result, preview, md }) => {
+    const node = preview.firstChild;
+    node.html = "<svg></svg>";
+    state.outlineHeadings = [{ line: 1 }];
+    await render({ content: md.content + "\n\n\n" });
+    expect(state.outlineHeadings).toEqual([]);
+    expect(preview.firstChild).toBe(node);
+    result.html = "<p>changed</p>";
+    await render();
+    expect(preview.innerHTML).toBe(result.html);
+  }));
+
+test("#125 a late image still follows the editor after Markdown DOM reuse", () =>
+  withMarkdownPreview(async ({ render, preview, result, pane, scroller, paint }) => {
+    const image = new EventTarget();
+    preview.querySelectorAll = selector => selector === "img" ? [image] : [];
+    result.html = '<img src="slow.png">';
+    scroller.scrollTop = 400;
+    await render();
+    await render();
+    paint();
+    expect(pane.scrollTop).toBe(800);
+    pane.scrollHeight = 2500;
+    image.dispatchEvent(new Event("load"));
+    expect(pane.scrollTop).toBe(1000);
+  }));
+
+for (const change of ["tab", "clear", "HTML", "theme", "custom theme", "mode", "empty DOM"]) {
+  test(`#125 identical Markdown remounts after ${change}`, () =>
+    withMarkdownPreview(async ({ render, preview }) => {
+      const node = preview.firstChild;
+      if (change === "clear") await render({ path: "test.txt" });
+      if (change === "HTML") await render({ path: "test.html" });
+      if (change === "empty DOM") preview.innerHTML = "";
+      if (change === "theme" || change === "custom theme") {
+        document.documentElement = { dataset: {}, style: { removeProperty() {}, setProperty() {} } };
+        const { applyTheme, applyLeafmarkTheme } = await import("../frontend/modules/themes.js");
+        if (change === "theme") applyTheme(state.theme === "dark" ? "light" : "dark");
+        else applyLeafmarkTheme({ isDark: state.theme === "dark", ui: {}, syntax: {} });
+      }
+      if (change === "mode") {
+        const { setViewMode } = await import("../frontend/modules/modals.js");
+        setViewMode("edit");
+        setViewMode("split");
+      }
+      await render(change === "tab" ? { id: 2 } : {});
+      expect(preview.firstChild).not.toBe(node);
+      expect(preview.innerHTML).toBe("<p>a</p>");
+    }));
+}
+
+function clampAndRegrow({ pane, scroll, paint }) {
+  pane.scrollHeight = 600;
+  pane.scrollTop = 500;
+  pane.scrollHeight = 2000;
+  scroll();
+  paint();
+}
+
+for (const timing of ["after DOM reuse", "during IPC"]) {
+  test(`#125 R5 editor retains control ${timing}`, () =>
+    withMarkdownPreview(async fixture => {
+      const { preview, render, pane, scroller, paint } = fixture;
+      const node = preview.firstChild;
+      scroller.scrollTop = 400;
+      pane.scrollTop = 800;
+      const pending = render();
+      if (timing === "after DOM reuse") {
+        await pending;
+        for (let i = 0; i < 5; i++) paint();
+      }
+      expect(preview.firstChild).toBe(node);
+      clampAndRegrow(fixture);
+      await pending;
+      expect(scroller.scrollTop).toBe(400);
+    }));
+}
+
+test("#125 R5 A → B → A reset scroll before IPC preserves restored A", () =>
+  withMarkdownPreview(async ({ render, scroller, pane, scroll, paint }) => {
+    scroller.scrollTop = 300;
+    await render({ id: 2 });
+    paint();
+    pane.wheel(new Event("wheel"));
+    pane.scrollTop = 500;
+    const pending = render();
+    expect(pane.scrollTop).toBe(0);
+    expect(scroller.scrollTop).toBe(300);
+    scroll();
+    paint();
+    await pending;
+    expect(scroller.scrollTop).toBe(300);
+  }));
+
+for (const html of ["", "<p>replacement</p>"]) {
+  test(`#125 R5 ${html ? "remount" : "clear"} invalidates reverse RAF queued during the same request`, () =>
+    withMarkdownPreview(async ({ render, result, scroller, pane, scroll, paint }) => {
+      scroller.scrollTop = 400;
+      result.html = html;
+      const pending = render();
+      pane.wheel(new Event("wheel"));
+      pane.scrollTop = 500;
+      scroll();
+      await pending;
+      pane.scrollTop = 0;
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+      if (html) {
+        pane.scrollTop = 600;
+        scroll();
+        paint();
+        expect(scroller.scrollTop).toBe(300);
+      }
+    }));
+}
+
+function pressPreviewScrollbar(pane, type = "pointerdown") {
+  pane.clientWidth = 300;
+  pane[type]({ type, clientX: pane.clientWidth });
+}
+
+test("#125 R6 delayed A restore scroll cannot interrupt a preview drag during IPC", () =>
+  withMarkdownPreview(async ({ render, result, preview, scroller, pane, scroll, paint }) => {
+    scroller.scrollTop = 400;
+    await render({ id: 2 });
+    paint();
+    expect(scroller.scrollTop).toBe(0);
+    result.html = "<p>restored A</p>";
+    const pending = render();
+    expect(scroller.scrollTop).toBe(400);
+    pressPreviewScrollbar(pane);
+    pane.scrollTop = 500;
+    scroller.dispatchEvent(new Event("scroll"));
+    await pending;
+    paint();
+    expect(preview.innerHTML).toBe(result.html);
+    expect(pane.scrollTop).toBe(500);
+    pane.scrollTop = 600;
+    scroll();
+    paint();
+    expect(scroller.scrollTop).toBe(300);
+    document.dispatchEvent(new Event("pointerup"));
+  }));
+
+for (const end of ["pointerup", "mouseup", "pointercancel"]) {
+  test(`#125 R6 stationary ${end} leaves layout clamps under editor control`, () =>
+    withMarkdownPreview(fixture => {
+      const { pane, scroller } = fixture;
+      scroller.scrollTop = 400;
+      pane.scrollTop = 800;
+      if (end !== "mouseup") pressPreviewScrollbar(pane);
+      if (end !== "pointercancel") pressPreviewScrollbar(pane, "mousedown");
+      document.dispatchEvent(new Event(end));
+      clampAndRegrow(fixture);
+      expect(scroller.scrollTop).toBe(400);
+    }));
+
+  test(`#125 R7 delayed forward scroll during a stationary press preserves editor control after ${end}`, () =>
+    withMarkdownPreview(fixture => {
+      const { pane, scroller, scroll, paint } = fixture;
+      scroller.scrollTop = 400;
+      scroller.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(pane.scrollTop).toBe(800);
+      pressPreviewScrollbar(pane);
+      pressPreviewScrollbar(pane, "mousedown");
+      scroll();
+      document.dispatchEvent(new Event(end));
+      clampAndRegrow(fixture);
+      expect(scroller.scrollTop).toBe(400);
+    }));
+
+  test(`#125 R8 delayed scroll at the preview bottom cannot move the editor before ${end}`, () =>
+    withMarkdownPreview(({ pane, scroller, scroll, paint }) => {
+      pane.scrollHeight = 160;
+      scroller.scrollTop = 400;
+      scroller.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(pane.scrollTop).toBe(60);
+      pressPreviewScrollbar(pane);
+      pressPreviewScrollbar(pane, "mousedown");
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+      document.dispatchEvent(new Event(end));
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+    }));
+}
+
+test("#125 R7 a -0.8px drag keeps preview control when scroll arrives after pointerup", () =>
+  withMarkdownPreview(({ pane, scroller, scroll, paint }) => {
+    scroller.scrollTop = 400;
+    pane.scrollTop = 1900;
+    pressPreviewScrollbar(pane);
+    pane.scrollTop -= 0.8;
+    document.dispatchEvent(new Event("pointerup"));
+    scroll();
+    paint();
+    expect(scroller.scrollTop).toBe(900);
+  }));
+
+for (const reset of ["tab switch", "explicit reset"]) {
+  test(`#125 R6 ${reset} cancels the old drag before a late pointerup`, () =>
+    withMarkdownPreview(async ({ render, pane, scroller, paint, scroll }) => {
+      pane.wheel(new Event("wheel"));
+      pressPreviewScrollbar(pane);
+      if (reset === "tab switch") await render({ id: 2 });
+      else editor.resetPreviewScroll();
+      document.dispatchEvent(new Event("pointerup"));
+      pane.scrollTop = 500;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(0);
+    }));
+}
+
+for (const returned of [false, true]) {
+  test(`#125 R6 scroll after pointerup syncs a drag ${returned ? "back to its start" : "to a new top"}`, () =>
+    withMarkdownPreview(({ pane, scroller, scroll, paint }) => {
+      scroller.scrollTop = 400;
+      pane.scrollTop = 800;
+      pressPreviewScrollbar(pane);
+      pane.scrollTop = 600;
+      if (returned) {
+        scroll();
+        paint();
+        expect(scroller.scrollTop).toBe(300);
+        pane.scrollTop = 800;
+      }
+      document.dispatchEvent(new Event("pointerup"));
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(returned ? 400 : 300);
+    }));
+}
+
+for (const [down, timing] of [["pointerdown", "before request"], ["mousedown", "during IPC"]]) {
+  test(`#125 R5 scrollbar drag started ${timing} survives remount`, () =>
+    withMarkdownPreview(async ({ render, result, preview, scroller, pane, scroll, paint }) => {
+      scroller.scrollTop = 400;
+      pane.clientWidth = 300;
+      result.html = "<p>new layout</p>";
+      const pending = timing === "during IPC" ? render() : null;
+      pane[down]({ type: down, clientX: 300 });
+      pane.scrollTop = 500;
+      await (pending ?? render());
+      expect(preview.innerHTML).toBe(result.html);
+      paint();
+      expect(pane.scrollTop).toBe(500);
+      pane.scrollTop = 600;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(300);
+      document.dispatchEvent(new Event(down === "mousedown" ? "mouseup" : "pointerup"));
+      scroller.scrollTop = 400;
+      scroller.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(pane.scrollTop).toBe(800);
+      clampAndRegrow({ pane, scroll, paint });
+      expect(scroller.scrollTop).toBe(400);
+    }));
+}
+
+for (const input of ["ctrlKey", "metaKey", "touchstart"]) {
+  test(`#125 R5 ${input} does not release editor control`, () =>
+    withMarkdownPreview(fixture => {
+      const { pane, scroller } = fixture;
+      scroller.scrollTop = 400;
+      pane.scrollTop = 800;
+      if (input === "touchstart") pane.touchstart?.(new Event("touchstart"));
+      else pane.wheel({ type: "wheel", [input]: true });
+      clampAndRegrow(fixture);
+      expect(scroller.scrollTop).toBe(400);
+    }));
+}
+
+test("#125 R5 touchmove transfers control to the preview", () =>
+  withMarkdownPreview(({ pane, scroller, scroll, paint }) => {
+    scroller.scrollTop = 400;
+    pane.touchmove?.(new Event("touchmove"));
+    pane.scrollTop = 500;
+    scroll();
+    paint();
+    expect(scroller.scrollTop).toBe(250);
+  }));
+
+for (const timing of ["during write", "queued event", "late layout"]) {
+  test(`#125 clamp ${timing} never drives the editor, manual scroll still does`, () =>
+    withMarkdownPreview(async ({ render, result, preview, pane, scroll, scroller, paint }) => {
+      scroller.scrollTop = 400;
+      pane.scrollTop = 800;
+      result.html = "<p>shorter</p>";
+      const clamp = () => {
+        pane.scrollHeight = 600;
+        pane.scrollTop = 500;
+      };
+      preview.onWrite = () => {
+        if (timing !== "late layout") clamp();
+        if (timing === "during write") scroll();
+      };
+      await render();
+      if (timing === "late layout") clamp();
+      if (timing !== "during write") scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+      // A false user-scroll mark would prevent the render's forward sync.
+      expect(pane.scrollTop).toBe(240);
+      pane.wheel(new Event("wheel"));
+      pane.scrollTop = 120;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(200);
+    }));
+}
+
+for (const timing of ["regrown", "regrown during write", "after paint", "twice", "across renders"]) {
+  test(`#125 bottom clamp ${timing} does not pull the editor up`, () =>
+    withMarkdownPreview(async ({ render, result, preview, pane, scroll, scroller, paint }) => {
+      // At the new bottom reverse sync would also yield 900, masking a bad event.
+      const regrown = timing.startsWith("regrown");
+      const initial = regrown ? 900 : 400;
+      pane.scrollTop = initial === 900 ? 1900 : 800;
+      scroller.scrollTop = initial;
+      const clamp = top => {
+        pane.scrollHeight = top + pane.clientHeight;
+        pane.scrollTop = top;
+      };
+      result.html = "<p>replacement</p>";
+      if (regrown) preview.onWrite = () => {
+        clamp(500);
+        if (timing === "regrown during write") pane.scrollHeight = 2000;
+      };
+      await render();
+      if (timing === "after paint") paint();
+      if (regrown) pane.scrollHeight = 2000;
+      else clamp(500);
+      if (timing === "twice") {
+        scroll();
+        clamp(300);
+      }
+      if (timing === "across renders") {
+        result.html = "<p>another replacement</p>";
+        await render();
+      }
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(initial);
+      if (regrown) expect(pane.scrollTop).toBe(1900);
+    }));
+}
+
+for (const timing of ["after write", "after first paint", "second clamp", "after correction", "across redraws"]) {
+  test(`#125 asynchronous clamp regrows before scroll: ${timing}`, () =>
+    withMarkdownPreview(async ({ render, result, pane, scroll, scroller, paint }) => {
+      scroller.scrollTop = 400;
+      pane.scrollTop = 800;
+      result.html = "<p>replacement</p>";
+      await render();
+      if (timing === "after first paint") paint();
+      pane.scrollHeight = 600;
+      pane.scrollTop = 500;
+      if (timing === "second clamp" || timing === "after correction") {
+        if (timing === "after correction") pane.scrollHeight = 2000;
+        scroll();
+        if (timing === "after correction") {
+          paint();
+          expect(pane.scrollTop).toBe(800);
+        }
+        pane.scrollHeight = 400;
+        pane.scrollTop = 300;
+      }
+      pane.scrollHeight = 2000;
+      if (timing === "across redraws") {
+        result.html = "<p>next</p>";
+        await render();
+      }
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+    }));
+}
+
+for (const [start, frames] of [[0, 1], [800, 5]]) {
+  test(`#125 clamp and rebound from ${start} after ${frames} paints without resize notification`, () =>
+    withMarkdownPreview(async ({ render, result, pane, scroll, scroller, paint }) => {
+      scroller.scrollTop = 400;
+      pane.scrollTop = start;
+      result.html = "<p>replacement</p>";
+      await render();
+      for (let i = 0; i < frames; i++) paint();
+      expect(pane.scrollTop).toBe(800);
+      pane.scrollHeight = 600;
+      pane.scrollTop = 500;
+      pane.scrollHeight = 2000;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+      pane.scrollTop = 700;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+      pane.wheel(new Event("wheel"));
+      pane.scrollHeight = 2500;
+      pane.scrollTop = 500;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(200);
+    }));
+}
+
+for (const input of ["Shift", "Escape", "a", "pointerdown", "mousedown"]) {
+  test(`#125 ${input} in preview content does not release a layout clamp`, () =>
+    withMarkdownPreview(({ pane, scroll, scroller, paint }) => {
+      scroller.scrollTop = 400;
+      pane.scrollTop = 800;
+      pane.clientWidth = 300;
+      pane.getBoundingClientRect = () => ({ left: 400, top: 0 });
+      if (input.endsWith("down")) pane[input]({ type: input, clientX: 699 });
+      else pane.keydown({ type: "keydown", key: input });
+      pane.scrollHeight = 600;
+      pane.scrollTop = 500;
+      pane.scrollHeight = 2000;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+    }));
+}
+
+for (const input of ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " ", "Space", "pointerdown", "mousedown"]) {
+  test(`#125 ${JSON.stringify(input)} releases preview control even before a delayed scroll`, () =>
+    withMarkdownPreview(({ pane, scroll, scroller, paint }) => {
+      scroller.scrollTop = 400;
+      pane.clientWidth = 300;
+      pane.getBoundingClientRect = () => ({ left: 400, top: 0 });
+      if (input.endsWith("down")) pane[input]({ type: input, clientX: 700 });
+      else pane.keydown({ type: "keydown", key: input });
+      paint();
+      pane.scrollTop = 500;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(250);
+    }));
+}
+
+for (const [html, zoom] of [[false], [true], [false, "ctrlKey"], [false, "metaKey"]]) {
+  test(`#125 ${html ? "iframe" : "Markdown"} keeps a queued write across drift before a no-op${zoom ? ` and ${zoom} zoom` : ""}`, () =>
+    (html ? withHtmlFrame : withMarkdownPreview)(({ frame, win, preview, pane, scroll, scroller, paint }) => {
+      const root = html ? frame.contentDocument : preview;
+      if (html) {
+        root.documentElement.dataset.renderSeq = String(state.renderSeq);
+        paint();
+      } else {
+        // Release mount protection before the write so only the queued marker can protect it.
+        pane.wheel(new Event("wheel"));
+        paint();
+      }
+      const bottom = pane.scrollHeight - pane.clientHeight;
+      root.querySelector = () => ({ getBoundingClientRect: () => ({ top: bottom - pane.scrollTop }) });
+      const jump = () => editor.syncPreviewToEditor({ heading: { outline_id: "lm-h-1" }, editorTop: 400 });
+      jump();
+      expect(pane.scrollTop).toBe(bottom);
+      pane.scrollTop -= 0.8;
+      jump();
+      expect(pane.scrollTop).toBeCloseTo(bottom - 0.8);
+      if (zoom) pane.wheel({ type: "wheel", [zoom]: true });
+      if (html) win.dispatchEvent(new Event("scroll"));
+      else scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(400);
+    }));
+}
+
+test("#125 consumed clamp cannot shadow a coalesced return to the same top", () =>
+  withMarkdownPreview(async ({ render, result, pane, scroll, scroller, paint }) => {
+    scroller.scrollTop = 400;
+    pane.scrollTop = 800;
+    result.html = "<p>replacement</p>";
+    await render();
+    paint();
+    pane.scrollHeight = 600;
+    pane.scrollTop = 500;
+    scroll();
+    pane.scrollHeight = 2000;
+    for (let i = 0; i < 5; i++) paint();
+    expect(scroller.scrollTop).toBe(400);
+    pane.scrollTop = 800;
+    pane.scrollHeight = 600;
+    pane.scrollTop = 500;
+    pane.scrollHeight = 2000;
+    scroll();
+    paint();
+    expect(scroller.scrollTop).toBe(400);
+    pane.wheel(new Event("wheel"));
+    pane.scrollTop = 800;
+    pane.scrollTop = 500;
+    scroll();
+    paint();
+    expect(scroller.scrollTop).toBe(250);
+  }));
+
+test("#125 repeated setup leaves only one active listener per event on both nodes", () =>
+  withMarkdownPreview(({ pane, scroller }) => {
+    const active = new Map();
+    for (const node of [pane, scroller]) {
+      const add = node.addEventListener.bind(node);
+      node.addEventListener = (type, fn, options) => {
+        const key = `${node === pane ? "preview" : "editor"}:${type}`;
+        active.set(key, (active.get(key) ?? 0) + 1);
+        options?.signal?.addEventListener("abort", () => active.set(key, active.get(key) - 1));
+        add(type, fn, options);
+      };
+    }
+    editor.setupScrollSync();
+    editor.setupScrollSync();
+    expect(active.get("editor:scroll")).toBe(1);
+    expect(active.get("preview:scroll")).toBe(1);
+    for (const count of active.values()) expect(count).toBe(1);
+  }));
+
+function gestureEvent(type) {
+  return Object.assign(new Event(type), type === "keydown" ? { key: "PageDown" } : {});
+}
+
+for (const gesture of [null, "wheel", "pointerdown", "mousedown", "touchstart", "touchmove", "keydown"]) {
+  test(`#125 Markdown -0.8px after ${gesture ?? "pure no-op"}`, () =>
+    withMarkdownPreview(({ preview, pane, scroll, scroller, paint }) => {
+      preview.querySelector = () => ({ getBoundingClientRect: () => ({ top: 1900 - pane.scrollTop }) });
+      const jump = () => editor.syncPreviewToEditor({ heading: { outline_id: "lm-h-1" }, editorTop: 400 });
+      if (gesture) jump();
+      else {
+        pane.wheel(new Event("wheel"));
+        paint();
+        pane.scrollTop = 1900;
+      }
+      jump();
+      expect(pane.scrollTop).toBe(1900);
+      if (gesture === "touchstart") pane.touchstart?.(gestureEvent(gesture));
+      else if (gesture) pane[gesture](gestureEvent(gesture));
+      pane.scrollTop -= 0.8;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(gesture === "touchstart" ? 400 : 900);
+    }));
+  if (!gesture) continue;
+  test(`#125 HTML -0.8px after queued write, no-op and ${gesture}`, () =>
+    withHtmlFrame(({ frame, pane, win, scroller, paint }) => {
+      const root = frame.contentDocument;
+      root.documentElement.dataset.renderSeq = String(state.renderSeq);
+      paint();
+      root.querySelector = () => ({ getBoundingClientRect: () => ({ top: 1700 - pane.scrollTop }) });
+      const jump = () => editor.syncPreviewToEditor({ heading: { outline_id: "lm-h-1" }, editorTop: 400 });
+      jump();
+      jump();
+      expect(pane.scrollTop).toBe(1700);
+      win.dispatchEvent(gestureEvent(gesture));
+      pane.scrollTop -= 0.8;
+      win.dispatchEvent(new Event("scroll"));
+      paint();
+      expect(scroller.scrollTop).toBe(gesture === "touchstart" ? 400 : 900);
+    }));
+}
+
+test("#125 HTML outline clamped without movement leaves a -0.8px gesture intact", () =>
+  withHtmlFrame(({ frame, pane, win, scroller, paint }) => {
+    const root = frame.contentDocument;
+    root.documentElement.dataset.renderSeq = String(state.renderSeq);
+    paint();
+    let top = 1700;
+    Object.defineProperty(pane, "scrollTop", {
+      get: () => top,
+      set: value => { top = Math.min(1700, value); },
+    });
+    root.querySelector = () => ({ getBoundingClientRect: () => ({ top: 1750 - top }) });
+    editor.syncPreviewToEditor({ heading: { outline_id: "lm-h-1" }, editorTop: 400 });
+    expect(pane.scrollTop).toBe(1700);
+    pane.scrollTop -= 0.8;
+    win.dispatchEvent(new Event("scroll"));
+    paint();
+    expect(scroller.scrollTop).toBe(900);
+    // A clamped repeat must not erase an earlier write's still queued event.
+    pane.scrollTop = 1000;
+    win.dispatchEvent(new Event("scroll"));
+    paint();
+    const jump = () => editor.syncPreviewToEditor({
+      heading: { outline_id: "lm-h-1" }, editorTop: 400,
+    });
+    jump();
+    jump();
+    win.dispatchEvent(new Event("scroll"));
+    paint();
+    expect(scroller.scrollTop).toBe(400);
+    pane.scrollTop -= 0.8;
+    win.dispatchEvent(new Event("scroll"));
+    paint();
+    expect(scroller.scrollTop).toBe(900);
+  }));
+
+test("#125 manual scroll to bottom and back up wins during redraw", () =>
+  withMarkdownPreview(async ({ render, result, pane, scroll, scroller, paint }) => {
+    pane.scrollTop = 800;
+    scroller.scrollTop = 400;
+    for (const [top, expected] of [[1900, 900], [500, 250]]) {
+      result.html = `<p>${top}</p>`;
+      await render();
+      pane.wheel(new Event("wheel"));
+      pane.scrollTop = top;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBe(expected);
+    }
+  }));
+
+test("#125 one RAF coalesces both directions and applies the latest scroll", () =>
+  withMarkdownPreview(({ pane, scroll, scroller, callbacks, paint }) => {
+    scroller.scrollTop = 300;
+    scroller.dispatchEvent(new Event("scroll"));
+    pane.wheel(new Event("wheel"));
+    pane.scrollTop = 200;
+    scroll();
+    pane.scrollTop = 400;
+    scroll();
+    const scheduled = callbacks.size;
+    paint();
+    expect(scheduled).toBe(1);
+    expect(scroller.scrollTop).toBe(200);
+    expect(pane.scrollTop).toBe(400);
+  }));
+
+test("#125 a manual scroll before paint overrides the pending redraw", () =>
+  withMarkdownPreview(async ({ render, result, pane, scroll, scroller, paint }) => {
+    pane.scrollTop = 800;
+    scroller.scrollTop = 400;
+    result.html = "<p>new</p>";
+    await render();
+    pane.pointerdown(new Event("pointerdown"));
+    pane.scrollTop = 200;
+    scroll();
+    paint();
+    expect(scroller.scrollTop).toBe(100);
+  }));
+
+for (const [delta, expected] of [[0.8, 420], [-0.6, 420], [1, 400.5], [100, 450]]) {
+  test(`#125 synced preview scroll with ${delta}px drift`, () =>
+    withMarkdownPreview(({ pane, scroll, scroller, paint }) => {
+      pane.wheel(new Event("wheel"));
+      paint();
+      scroller.scrollTop = 400;
+      editor.syncPreviewToEditor();
+      expect(pane.scrollTop).toBe(800);
+      scroller.scrollTop = 420;
+      pane.scrollTop += delta;
+      scroll();
+      paint();
+      expect(scroller.scrollTop).toBeCloseTo(expected);
+    }));
 }
 
 test("HTML load restores lines, interpolates in both directions and ignores stale documents", () =>

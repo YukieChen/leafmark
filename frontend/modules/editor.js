@@ -429,7 +429,7 @@ export function applyEditorContentDiff(text, { addToHistory = true, resetScroll 
     }
   }
   if (resetScroll) {
-    editorView.scrollDOM.scrollTop = 0;
+    setSyncedTop(editorView.scrollDOM, 0);
     editorView.scrollDOM.scrollLeft = 0;
   }
   hooks.handleHistoryStateChange();
@@ -459,7 +459,7 @@ export function switchEditorTab(
       state.editorReadOnly = false;
       state.editorSyntaxDisabled = false;
       editorView.setState(createTabState(""));
-      editorView.scrollDOM.scrollTop = 0;
+      setSyncedTop(editorView.scrollDOM, 0);
       editorView.scrollDOM.scrollLeft = 0;
       return;
     }
@@ -524,7 +524,7 @@ export function switchEditorTab(
 
     if (!useLiveState || resetScroll) {
       const savedScroll = !resetState && !resetScroll ? tabScrollPositions.get(tabId) : null;
-      editorView.scrollDOM.scrollTop = savedScroll ? savedScroll.top : 0;
+      setSyncedTop(editorView.scrollDOM, savedScroll?.top ?? 0);
       editorView.scrollDOM.scrollLeft = savedScroll ? savedScroll.left : 0;
     }
     tabStates.set(tabId, editorView.state);
@@ -1199,23 +1199,89 @@ export function applyEditorPerformanceMode(active) {
 
 let syncRafId = null;
 let pendingSync = null;
-let previewUserScrolledForSeq = -1;
+// Ownership follows input, not the lifetime of a render request.
+let markdownScrollOwner = "editor";
+let previewDrag = null;
+// Only iframe restoration and exact outline jumps are render-specific.
+let preservePreviewForSeq = -1;
 let userScrollGen = 0;
 let frameEvents = null;
+let scrollEvents = null;
 const programmedTops = new WeakMap();
+const scrollKeys = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " ", "Space"]);
+
+function bindPreviewGestures(events, scroller, signal) {
+  const begin = event => {
+    if (event.type === "wheel" && (event.ctrlKey || event.metaKey)) return;
+    if (event.type === "keydown" && !scrollKeys.has(event.key)) return;
+    if (event.type === "pointerdown" || event.type === "mousedown") {
+      // clientX is viewport-relative (the iframe has its own viewport).
+      // Only exclude known content hits. The scrollbar edge and missing
+      // coordinates must allow a drag to take control before its first scroll.
+      const left = scroller === dom.previewPane ? scroller.getBoundingClientRect().left ?? 0 : 0;
+      const x = event.clientX - left - (scroller.clientLeft ?? 0);
+      if (Number.isFinite(event.clientX) && x >= 0 && x < scroller.clientWidth) return;
+      // A compatibility mousedown can follow pointerdown for the same drag.
+      if (scroller === dom.previewPane && !previewDrag) {
+        previewDrag = { prevOwner: markdownScrollOwner, startTop: scroller.scrollTop, scrolled: false };
+      }
+    }
+    if (scroller === dom.previewPane) markdownScrollOwner = "preview";
+    else preservePreviewForSeq = state.renderSeq;
+    programmedTops.delete(scroller);
+  };
+  for (const type of ["wheel", "pointerdown", "mousedown", "touchmove", "keydown"]) {
+    events.addEventListener(type, begin, { capture: true, passive: true, signal });
+  }
+}
+
+function takeEditorControl() {
+  markdownScrollOwner = "editor";
+  previewDrag = null;
+}
+
+function cancelReverseSync() {
+  if (pendingSync?.direction !== "preview") return;
+  cancelAnimationFrame(syncRafId);
+  syncRafId = null;
+  pendingSync = null;
+}
+
+export function resetPreviewScroll() {
+  takeEditorControl();
+  cancelReverseSync();
+  setSyncedTop(dom.previewPane, 0);
+}
+
+export function replaceMarkdownPreview(html) {
+  // Discard the old layout's scroll, not the gesture on the outer pane.
+  cancelReverseSync();
+  if (!html) takeEditorControl();
+  dom.preview.innerHTML = html;
+}
 
 // Ignore only the scroll event caused by our own write, not the user's
 // next gesture. Read back the clamped and pixel-rounded browser position.
 function setSyncedTop(scroller, top) {
-  if (Math.abs(scroller.scrollTop - top) < 1) return;
+  const before = scroller.scrollTop;
+  // A no-op can preserve a pending write within rounding tolerance, never create one.
+  if (!isSyncedTop(scroller, before)) programmedTops.delete(scroller);
+  if (Math.abs(before - top) < 1) return;
   scroller.scrollTop = top;
-  programmedTops.set(scroller, scroller.scrollTop);
+  const after = scroller.scrollTop;
+  if (after === before) return;
+  programmedTops.set(scroller, after);
+}
+
+function isSyncedTop(scroller, position = scroller.scrollTop) {
+  const top = programmedTops.get(scroller);
+  return top !== undefined && Math.abs(top - position) < 1;
 }
 
 function consumeSyncedScroll(scroller) {
-  const top = programmedTops.get(scroller);
+  const synced = isSyncedTop(scroller);
   programmedTops.delete(scroller);
-  return top === scroller.scrollTop;
+  return synced;
 }
 
 export function clearHtmlPreview() {
@@ -1223,7 +1289,7 @@ export function clearHtmlPreview() {
   if (!frame) return;
   frameEvents?.abort();
   frameEvents = null;
-  previewUserScrolledForSeq = -1;
+  preservePreviewForSeq = -1;
   frame.onload = null;
   if (frame.srcdoc) frame.srcdoc = "";
   frame.classList.add("hidden");
@@ -1234,7 +1300,7 @@ export function clearHtmlPreview() {
 export function loadHtmlPreview(html, seq, onZoomWheel) {
   const frame = dom.htmlPreviewFrame;
   const previousTop = frame.contentDocument?.scrollingElement?.scrollTop ?? 0;
-  const preserve = previewUserScrolledForSeq === seq - 1;
+  const preserve = preservePreviewForSeq === seq - 1;
   const restoreGen = userScrollGen;
   frameEvents?.abort();
   frameEvents = new AbortController();
@@ -1248,18 +1314,19 @@ export function loadHtmlPreview(html, seq, onZoomWheel) {
     if (bound !== root) {
       bound = root;
       root.documentElement.style.zoom = String(state.displayPrefs.zoomPercent / 100);
+      bindPreviewGestures(events, scroller, signal);
       events.addEventListener("scroll", onPreviewScroll, { passive: true, signal });
       events.addEventListener("wheel", onZoomWheel, { passive: false, signal });
       // A gesture can precede the first frame that sees the new document.
-      if (scroller.scrollTop > 0 && programmedTops.get(scroller) !== scroller.scrollTop) {
+      if (scroller.scrollTop > 0 && !isSyncedTop(scroller)) {
         userScrollGen++;
-        previewUserScrolledForSeq = seq;
+        preservePreviewForSeq = seq;
       }
       for (const img of root.querySelectorAll("img")) {
         if (!img.complete) img.addEventListener("load", restore, { once: true, signal });
       }
     }
-    if (previewUserScrolledForSeq === seq) return;
+    if (preservePreviewForSeq === seq) return;
     const sync = state.displayPrefs.scrollSync && state.viewMode === "split";
     if (restoreGen === userScrollGen && (preserve || !sync)) {
       setSyncedTop(scroller, previousTop);
@@ -1392,11 +1459,13 @@ export function syncPreviewToEditor({ respectPreviewScroll = false, heading = nu
   if ((!heading && !state.displayPrefs.scrollSync) || state.viewMode !== "split" || !editorView || !target) {
     return;
   }
-  if (respectPreviewScroll && previewUserScrolledForSeq === state.renderSeq) return;
-  if (!respectPreviewScroll) {
+  if (respectPreviewScroll) {
+    if (preservePreviewForSeq === state.renderSeq) return;
+    if (target.scroller === dom.previewPane && markdownScrollOwner === "preview") return;
+  } else {
     userScrollGen++;
     // A heading can be more precise than the editor's source line.
-    previewUserScrolledForSeq = heading ? state.renderSeq : -1;
+    preservePreviewForSeq = heading ? state.renderSeq : -1;
   }
 
   const scroller = editorView.scrollDOM;
@@ -1434,9 +1503,14 @@ export function syncPreviewToEditor({ respectPreviewScroll = false, heading = nu
   setSyncedTop(pane, targetTop);
 }
 
-function syncEditorToPreview() {
+function reverseSyncTarget() {
   const target = previewTarget();
-  if (!state.displayPrefs.scrollSync || state.viewMode !== "split" || !editorView || !target) {
+  if (target?.scroller === dom.previewPane && markdownScrollOwner === "editor") return null;
+  return target;
+}
+
+function syncEditorToPreview(target) {
+  if (!state.displayPrefs.scrollSync || state.viewMode !== "split" || !editorView) {
     return;
   }
 
@@ -1477,34 +1551,59 @@ function scheduleScrollSync(direction) {
     if (dir === "editor") {
       syncPreviewToEditor({ respectPreviewScroll: true });
     } else if (dir === "preview") {
-      syncEditorToPreview();
+      const target = reverseSyncTarget();
+      if (target) syncEditorToPreview(target);
     }
   });
 }
 
 function onPreviewScroll(event) {
-  const target = previewTarget();
+  const target = reverseSyncTarget();
   if (!target || event.currentTarget !== target.events) return;
   if (consumeSyncedScroll(target.scroller)) return;
+  if (target.scroller === dom.previewPane && previewDrag) {
+    if (target.scroller.scrollTop !== previewDrag.startTop) {
+      previewDrag.scrolled = true;
+    } else if (!previewDrag.scrolled) {
+      return;
+    }
+  }
   userScrollGen++;
-  previewUserScrolledForSeq = state.renderSeq;
+  if (target.scroller !== dom.previewPane) preservePreviewForSeq = state.renderSeq;
   if (!state.displayPrefs.scrollSync || state.viewMode !== "split") return;
   scheduleScrollSync("preview");
 }
 
 export function setupScrollSync() {
+  scrollEvents?.abort();
   const scroller = editorView ? editorView.scrollDOM : null;
-  if (!scroller || !dom.previewPane) return;
+  const pane = dom.previewPane;
+  if (!scroller || !pane) return;
+  scrollEvents = new AbortController();
+  const { signal } = scrollEvents;
 
   scroller.addEventListener("scroll", () => {
     if (consumeSyncedScroll(scroller)) return;
+    takeEditorControl();
     userScrollGen++;
     if (!state.displayPrefs.scrollSync || state.viewMode !== "split") return;
-    previewUserScrolledForSeq = -1;
+    preservePreviewForSeq = -1;
     scheduleScrollSync("editor");
-  });
+  }, { signal });
 
-  dom.previewPane.addEventListener("scroll", onPreviewScroll);
+  bindPreviewGestures(pane, pane, signal);
+  const endDrag = () => {
+    if (!previewDrag) return;
+    // The final scroll event can arrive after release.
+    if (!previewDrag.scrolled && pane.scrollTop === previewDrag.startTop) {
+      markdownScrollOwner = previewDrag.prevOwner;
+    }
+    previewDrag = null;
+  };
+  for (const type of ["pointerup", "mouseup", "pointercancel"]) {
+    document.addEventListener(type, endDrag, { capture: true, signal });
+  }
+  pane.addEventListener("scroll", onPreviewScroll, { signal });
 }
 
 
