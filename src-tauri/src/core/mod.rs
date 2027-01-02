@@ -12,3 +12,4 @@ pub mod search;
 pub mod storage;
 pub mod syntax;
 pub mod theme;
+pub mod wikilink;

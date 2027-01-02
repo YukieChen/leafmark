@@ -105,7 +105,7 @@ pub fn read_snapshot(path: PathBuf, chunk_index: Option<u64>) -> Result<LoadedFi
     read_opened_snapshot(path, file, meta, chunk_index)
 }
 
-fn read_opened_snapshot(
+pub(super) fn read_opened_snapshot(
     path: PathBuf,
     mut file: fs::File,
     meta: fs::Metadata,

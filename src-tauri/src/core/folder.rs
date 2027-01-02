@@ -37,6 +37,14 @@ pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     }
 }
 
+pub(super) fn is_ignored_directory(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "node_modules" | "target" | "dist" | "build" | "__pycache__"
+        )
+}
+
 pub(crate) fn folder_root(root: &Path) -> Result<PathBuf, String> {
     if !root.is_absolute() {
         return Err("Expected an absolute folder path".into());
@@ -112,12 +120,7 @@ impl Scan {
             }
             let is_dir = meta.is_dir();
             if is_dir {
-                if name.starts_with('.')
-                    || matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "node_modules" | "target" | "dist" | "build" | "__pycache__"
-                    )
-                {
+                if is_ignored_directory(&name) {
                     continue;
                 }
             } else {
@@ -241,13 +244,13 @@ pub(super) fn regular_file(
 }
 
 #[cfg(target_os = "linux")]
-fn opened_path(file: &fs::File) -> Option<PathBuf> {
+pub(super) fn opened_path(file: &fs::File) -> Option<PathBuf> {
     use std::os::fd::AsRawFd;
     fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
 }
 
 #[cfg(windows)]
-fn opened_path(file: &fs::File) -> Option<PathBuf> {
+pub(super) fn opened_path(file: &fs::File) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
 
@@ -282,7 +285,7 @@ pub(crate) fn open_regular_file_inside_root(
     open_checked(canonical_root, &path, &before)
 }
 
-fn open_checked(
+pub(super) fn open_checked(
     root: &Path,
     path: &Path,
     _before: &fs::Metadata,
@@ -310,7 +313,22 @@ fn open_checked(
         } else {
             0x20000
         };
-        options.custom_flags(O_NOFOLLOW);
+        const O_NONBLOCK: i32 = if cfg!(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )) {
+            0x0004
+        } else if cfg!(any(target_arch = "mips", target_arch = "mips64", target_arch = "mips32r6", target_arch = "mips64r6")) {
+            0x0080
+        } else if cfg!(target_arch = "sparc64") {
+            0x4000
+        } else {
+            0x0800
+        };
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     }
     #[cfg(windows)]
     {
