@@ -364,6 +364,10 @@ pub fn tokenize_code<'a>(language: &str, code: &'a str) -> Vec<HighlightToken<'a
 }
 
 pub fn highlight_code_html(lang: &str, code: &str) -> String {
+    highlight_code_html_with_prefix(lang, code, "")
+}
+
+pub(super) fn highlight_code_html_with_prefix(lang: &str, code: &str, prefix: &str) -> String {
     let tokens = tokenize_code(lang, code);
     let mut out = String::with_capacity(code.len() + code.len() / 2);
     for token in tokens {
@@ -372,6 +376,7 @@ pub fn highlight_code_html(lang: &str, code: &str) -> String {
         }
         if let Some(cls) = token.kind.css_class() {
             out.push_str(r#"<span class=""#);
+            out.push_str(prefix);
             out.push_str(cls);
             out.push_str(r#"">"#);
             out.push_str(&escape_html(token.text));

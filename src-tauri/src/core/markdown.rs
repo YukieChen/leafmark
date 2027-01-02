@@ -1,8 +1,9 @@
-use crate::core::syntax::{escape_html, highlight_code_html, is_allowed_tok_class};
+use crate::core::syntax::{escape_html, highlight_code_html_with_prefix, is_allowed_tok_class};
+use crate::core::wikilink::{preview::PreviewLinks, WikiTarget};
 use ammonia::Builder;
 use pulldown_cmark::{html, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const SOURCE_LINE_TAGS: &[&str] = &[
     "h1",
@@ -322,72 +323,29 @@ enum RenderMode {
     Export,
 }
 
-// Neutralize reserved attribute names, leaving tag boundaries and values intact.
-// The document-wide sanitizer drops the renamed attributes. Never parse a
-// fragment as a DOM: its closing tag may follow intervening Markdown.
-fn strip_raw_ids(mut raw: String) -> String {
-    let mut cursor = 0;
-    while let Some(offset) = raw[cursor..].find('<') {
-        cursor += offset + 1;
-        if !raw.as_bytes().get(cursor).is_some_and(u8::is_ascii_alphabetic) {
-            continue;
+fn render_nonce() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut bytes).ok()?;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
         }
-        let delimiter = |c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>');
-        let Some(len) = raw[cursor..].find(|c| delimiter(c) || c == '<') else {
-            break;
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+        // SAFETY: This flag requires a null algorithm handle; bytes is writable for 16 bytes.
+        let status = unsafe {
+            BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
         };
-        let mut pos = cursor + len;
-        loop {
-            let attr = raw[pos..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-            pos = raw.len() - attr.len();
-            if attr.starts_with('>') {
-                // Only resume after the real tag end, never inside a quoted value.
-                cursor = pos + 1;
-                break;
-            }
-            if attr.is_empty() {
-                // An unmatched quote in a comment may hide a later real tag.
-                break;
-            }
-            // A stray '<' or leading '=' can be part of a malformed name.
-            // A new tag candidate will already be scanned by the outer loop.
-            if attr.starts_with('<') && attr.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
-                break;
-            }
-            let start = usize::from(attr.starts_with('='));
-            let end = attr[start..]
-                .find(|c| delimiter(c) || c == '=')
-                .map_or(attr.len(), |n| start + n);
-            let name = &attr[..end];
-            let rest = attr[end..].trim_ascii_start();
-            let Some(value) = rest.strip_prefix('=') else {
-                pos += end;
-                continue;
-            };
-            let value = value.trim_ascii_start();
-            let (value, tail) = match value.chars().next() {
-                Some(quote @ ('\'' | '"')) => {
-                    value[1..].split_once(quote).unwrap_or((&value[1..], ""))
-                }
-                _ => {
-                    let end = value
-                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
-                        .unwrap_or(value.len());
-                    value.split_at(end)
-                }
-            };
-            let next = raw.len() - tail.len();
-            // Only md-table-wrap is shared with raw HTML; footnote classes
-            // (including on inline sup) must still be renderer-owned.
-            if name.eq_ignore_ascii_case("id")
-                || (name.eq_ignore_ascii_case("class") && value != "md-table-wrap")
-            {
-                raw.replace_range(pos..pos + 1, "x");
-            }
-            pos = next;
+        if status < 0 {
+            return None;
         }
     }
-    raw
+    Some(format!("{:032x}:", u128::from_be_bytes(bytes)))
 }
 
 /// Render Markdown (with GFM tables, strikethrough, task lists, and syntax-highlighted
@@ -467,9 +425,20 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
     let mut events = Vec::with_capacity(raw_events.len() + 8);
     let mut in_code_block: Option<CodeBlockState> = None;
     let mut code_buf = String::new();
+    let nonce = render_nonce().unwrap_or_default();
+    let mut wiki_links = PreviewLinks::new(&nonce);
+    let mut footnotes = HashMap::new();
+    let mut image_depth = 0;
     let mut i = 0usize;
 
     while i < raw_events.len() {
+        if mode != RenderMode::Export {
+            if let Some((link, consumed)) = wiki_links.consume(body, &raw_events[i..]) {
+                events.push(link);
+                i += consumed;
+                continue;
+            }
+        }
         let (event, range) = raw_events[i].clone();
         let line = line_starts
             .as_deref()
@@ -484,13 +453,13 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
                 let label = kind.label();
                 let open_tag = if with_source_lines {
                     format!(
-                        r#"<blockquote class="md-alert md-alert-{slug}" data-source-line="{line}">"#
+                        r#"<blockquote class="{nonce}md-alert md-alert-{slug}" data-source-line="{line}">"#
                     )
                 } else {
-                    format!(r#"<blockquote class="md-alert md-alert-{slug}">"#)
+                    format!(r#"<blockquote class="{nonce}md-alert md-alert-{slug}">"#)
                 };
                 events.push(Event::Html(
-                    format!("{open_tag}\n<p class=\"md-alert-title\">{label}</p>\n").into(),
+                    format!("{open_tag}\n<p class=\"{nonce}md-alert-title\">{label}</p>\n").into(),
                 ));
                 i += 1 + skip_count;
                 if !drop_empty_para {
@@ -515,22 +484,47 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
                     block.push_str(next);
                     i += 1;
                 }
-                events.push(Event::Html(strip_raw_ids(block).into()));
-            }
-            Event::InlineHtml(raw) if raw.contains('=') => {
-                events.push(Event::InlineHtml(strip_raw_ids(raw.into_string()).into()));
+                if mode != RenderMode::Export {
+                    wiki_links.observe_html(&body[range.start..raw_events[i].1.end]);
+                }
+                events.push(Event::Html(block.into()));
             }
             Event::InlineMath(text) => events.push(Event::InlineHtml(
-                format!(r#"<span class="md-math-inline">{}</span>"#, escape_html(&text)).into(),
+                format!(r#"<span class="{nonce}md-math-inline">{}</span>"#, escape_html(&text)).into(),
             )),
             Event::DisplayMath(text) => events.push(Event::Html(
-                format!(r#"<div class="md-math-display">{}</div>"#, escape_html(&text)).into(),
+                format!(r#"<div class="{nonce}md-math-display">{}</div>"#, escape_html(&text)).into(),
             )),
             Event::FootnoteReference(label) => {
-                events.push(Event::FootnoteReference(footnote_id(&label).into()));
+                let id = footnote_id(&label);
+                let next = footnotes.len() + 1;
+                let number = *footnotes.entry(id.clone()).or_insert(next);
+                if image_depth == 0 {
+                    events.push(Event::InlineHtml(format!(
+                        r##"<sup class="{nonce}footnote-reference"><a href="#{id}">{number}</a></sup>"##
+                    ).into()));
+                } else {
+                    events.push(Event::Text(format!("[{number}]").into()));
+                }
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
-                events.push(Event::Start(Tag::FootnoteDefinition(footnote_id(&label).into())));
+                let id = footnote_id(&label);
+                let next = footnotes.len() + 1;
+                let number = *footnotes.entry(id.clone()).or_insert(next);
+                events.push(Event::Html(format!(
+                    "\n<div class=\"{nonce}footnote-definition\" id=\"{nonce}{id}\"><sup class=\"{nonce}footnote-definition-label\">{number}</sup>"
+                ).into()));
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                events.push(Event::Html("</div>\n".into()));
+            }
+            Event::Start(Tag::Image { .. }) => {
+                image_depth += 1;
+                events.push(event);
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth -= 1;
+                events.push(event);
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) => {
                 in_code_block = Some(CodeBlockState {
@@ -559,13 +553,13 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
                 let lang = block.lang.as_deref().and_then(|info| info.split_whitespace().next());
                 let html_block = match lang {
                     Some(token) if is_mermaid_fence(token) => format!(
-                        "<div class=\"md-mermaid\"{source}><pre><code>{}</code></pre></div>\n",
+                        "<div class=\"{nonce}md-mermaid\"{source}><pre><code>{}</code></pre></div>\n",
                         escape_html(&code_buf)
                     ),
                     Some(token) => format!(
-                        "<pre{source}><code class=\"language-{}\">{}</code></pre>\n",
+                        "<pre{source}><code class=\"{nonce}language-{}\">{}</code></pre>\n",
                         escape_html(token),
-                        highlight_code_html(token, &code_buf)
+                        highlight_code_html_with_prefix(token, &code_buf, &nonce)
                     ),
                     None => format!("<pre{source}><code>{}</code></pre>\n", escape_html(&code_buf)),
                 };
@@ -638,20 +632,20 @@ fn render_markdown_inner(markdown: &str, mode: RenderMode) -> String {
             RenderMode::Export => " open",
         };
         raw_html.push_str(&format!(
-            r#"<details class="md-frontmatter"{attributes}><summary>Frontmatter</summary><pre class="md-frontmatter-body">{escaped_yaml}</pre></details>"#
+            r#"<details class="{nonce}md-frontmatter"{attributes}><summary>Frontmatter</summary><pre class="{nonce}md-frontmatter-body">{escaped_yaml}</pre></details>"#
         ));
         raw_html.push('\n');
     }
     html::push_html(&mut raw_html, events.into_iter());
 
-    sanitize_html_inner(&raw_html, mode)
+    sanitize_html_inner(&raw_html, mode, Some(nonce))
 }
 
 pub fn sanitize_html(raw_html: &str) -> String {
-    sanitize_html_inner(raw_html, RenderMode::Standard)
+    sanitize_html_inner(raw_html, RenderMode::Standard, None)
 }
 
-fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
+fn sanitize_html_inner(raw_html: &str, mode: RenderMode, nonce: Option<String>) -> String {
     let allow_source_lines = mode == RenderMode::Preview;
     let mut builder = Builder::default();
     builder
@@ -674,6 +668,9 @@ fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
     if mode == RenderMode::Export {
         builder.add_tag_attributes("details", &["open"]);
     }
+    if mode != RenderMode::Export && nonce.is_some() {
+        builder.add_tag_attributes("a", &["class", "data-wikilink", "data-wl-nonce"]);
+    }
     if allow_source_lines {
         for tag in SOURCE_LINE_TAGS {
             builder.add_tag_attributes(tag, &["data-source-line"]);
@@ -682,6 +679,22 @@ fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
 
     builder
         .attribute_filter(move |element, attribute, value| {
+            // Ammonia exposes one parsed attribute at a time. Authenticate each
+            // reserved value instead of relying on sibling order or scanner state.
+            let authenticated = || nonce.as_deref()
+                .filter(|nonce| !nonce.is_empty())
+                .and_then(|nonce| value.strip_prefix(nonce));
+            if attribute == "data-wl-nonce" {
+                return None;
+            }
+            let value = match attribute {
+                "id" | "data-wikilink" => authenticated()?,
+                "class" if element == "a" => authenticated()?,
+                "class" if nonce.is_some() && !(element == "div" && value == "md-table-wrap") => {
+                    authenticated()?
+                }
+                _ => value,
+            };
             if element == "input" && attribute == "type" {
                 if value.eq_ignore_ascii_case("checkbox") {
                     Some(Cow::Borrowed("checkbox"))
@@ -694,6 +707,12 @@ fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
                 } else {
                     None
                 }
+            } else if element == "a" && attribute == "class" {
+                (value == "wikilink").then_some(Cow::Borrowed(value))
+            } else if element == "a" && attribute == "data-wikilink" {
+                WikiTarget::parse(value)
+                    .is_ok()
+                    .then_some(Cow::Borrowed(value))
             } else if attribute == "data-source-line" {
                 if allow_source_lines
                     && is_source_line_tag(element)
@@ -739,6 +758,10 @@ fn sanitize_html_inner(raw_html: &str, mode: RenderMode) -> String {
 
     builder.clean(raw_html).to_string()
 }
+
+#[cfg(test)]
+#[path = "wikilink/markdown_tests.rs"]
+mod wikilink_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1109,7 +1132,6 @@ fn main() {}
         let plain = r#"<div title="<span id=literal>">正文</div>"#;
         let with_id = r#"<div id="lm-fn-1" title="<span id=literal>">正文</div>"#;
         let single = "<div title='<span id=literal>' id='lm-fn-1'>正文</div>";
-        assert_eq!(strip_raw_ids(plain.into()), plain);
         let expected = render_markdown_safe(plain);
         assert!(expected.contains("id=literal"), "{expected}");
         for input in [with_id, single] {

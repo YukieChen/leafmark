@@ -37,6 +37,7 @@ use crate::core::storage::{
     save_tab_as as storage_save_tab_as, save_tab_with_mode, FailedSaveEntry, SaveMode, SavedTabEntry,
     UntitledTabEntry,
 };
+use crate::core::wikilink::{self, WikiLinkBases, WikiLinkError};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1034,6 +1035,73 @@ fn open_folder_file(
     Ok(snapshot)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveWikiLinkResult {
+    tab_id: u64,
+    path: String,
+    created: bool,
+    workspace_snapshot: WorkspaceSnapshot,
+}
+
+#[tauri::command]
+async fn resolve_or_create_wikilink(
+    active_tab_id: Option<String>,
+    raw_target: String,
+    app: tauri::AppHandle,
+) -> Result<ResolveWikiLinkResult, WikiLinkError> {
+    let (active_file_path, workspace_root) = {
+        let state = app.state::<AppState>();
+        // Use the backend-authorized folder, never a root supplied by the caller.
+        let workspace_root = state
+            .authorized_folder_root
+            .lock()
+            .map_err(|_| WikiLinkError::IO)?
+            .clone();
+        let active_file_path = {
+            let ws = lock_workspace(&state).map_err(|_| WikiLinkError::IO)?;
+            let active_tab = match active_tab_id {
+                Some(id) => {
+                    let id = id.parse().map_err(|_| WikiLinkError::InvalidTabId)?;
+                    Some(ws.tab(id).ok_or(WikiLinkError::InvalidTabId)?)
+                }
+                None => ws.active_tab(),
+            };
+            active_tab.and_then(|tab| tab.path.clone())
+        };
+        (active_file_path, workspace_root)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let (path, created, loaded) = {
+            let resolved = wikilink::resolve_or_create(
+                WikiLinkBases {
+                    active_file: active_file_path.as_deref(),
+                    workspace_root: workspace_root.as_deref(),
+                },
+                &raw_target,
+            )?;
+            let created = resolved.created;
+            let path = resolved.display_path();
+            (path, created, resolved.load())
+        };
+        let state = app.state::<AppState>();
+        let result = {
+            let mut ws = lock_workspace(&state).map_err(|_| WikiLinkError::IO)?;
+            let tab_id = loaded.open(&mut ws)?;
+            ResolveWikiLinkResult {
+                tab_id,
+                path,
+                created,
+                workspace_snapshot: ws.snapshot(),
+            }
+        };
+        record_recent_paths(&state, std::slice::from_ref(&result.path));
+        Ok(result)
+    })
+    .await
+    .map_err(|_| WikiLinkError::IO)?
+}
+
 #[tauri::command]
 fn create_folder_file(
     parent_rel: String,
@@ -1728,6 +1796,7 @@ pub fn run() {
             pick_open_folder,
             scan_folder,
             open_folder_file,
+            resolve_or_create_wikilink,
             create_folder_file,
             rename_folder_file,
             delete_folder_file,
